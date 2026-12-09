@@ -17,8 +17,8 @@ func TestIntegrationSmoke(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), integrationTimeout)
 	defer cancel()
 
-	if err := session.Ping(ctx, nil); err != nil {
-		t.Fatalf("ping server: %v", err)
+	if _, err := session.Discover(ctx, nil); err != nil {
+		t.Fatalf("discover server: %v", err)
 	}
 	tools, err := session.ListTools(ctx, nil)
 	if err != nil {
