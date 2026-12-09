@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 )
@@ -164,6 +165,64 @@ func TestWorkflowPolicyInputValidateNormalizesSuccessfully(t *testing.T) {
 	}
 	if len(validated.Requirements) != 1 || validated.Requirements[0].Key != "acceptance_criteria" {
 		t.Fatalf("requirements = %#v, want trimmed key", validated.Requirements)
+	}
+}
+
+func TestWorkflowPolicyCanonicalRequestsNormalizeEmptyAndPreserveOrder(t *testing.T) {
+	emptyA, err := WorkflowPolicyInput{}.Validate()
+	if err != nil {
+		t.Fatalf("empty A Validate() error = %v", err)
+	}
+	emptyB, err := (WorkflowPolicyInput{
+		Selector:     PolicySelectorInput{IssueTypes: []Type{}, LabelsAll: []string{}},
+		Requirements: []PolicyRequirementInput{},
+	}).Validate()
+	if err != nil {
+		t.Fatalf("empty B Validate() error = %v", err)
+	}
+	canonicalA, err := CanonicalCreateWorkflowPolicyRequest(emptyA)
+	if err != nil {
+		t.Fatalf("CanonicalCreate(A) error = %v", err)
+	}
+	canonicalB, err := CanonicalCreateWorkflowPolicyRequest(emptyB)
+	if err != nil {
+		t.Fatalf("CanonicalCreate(B) error = %v", err)
+	}
+	if !bytes.Equal(canonicalA, canonicalB) {
+		t.Fatalf("nil/empty create canonical payload differs: %s != %s", canonicalA, canonicalB)
+	}
+
+	normalized, err := (WorkflowPolicyInput{
+		Selector: PolicySelectorInput{
+			IssueTypes: []Type{TypeBug, TypeTask},
+			LabelsAll:  []string{"Security", "database"},
+		},
+		Requirements: []PolicyRequirementInput{
+			{Key: "second", Kind: RequirementKindReviewApproval, Purpose: "security"},
+			{Key: "first", Kind: RequirementKindIssueFieldNonblank, Field: "acceptance_criteria"},
+		},
+	}).Validate()
+	if err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+	canonical, err := CanonicalUpdateWorkflowPolicyRequest("01ARZ3NDEKTSV4RRFFQ69G5FC0", 3, normalized)
+	if err != nil {
+		t.Fatalf("CanonicalUpdate() error = %v", err)
+	}
+	if len(canonical) == 0 {
+		t.Fatal("CanonicalUpdate() returned empty payload")
+	}
+
+	archiveA, err := CanonicalArchiveWorkflowPolicyRequest("01ARZ3NDEKTSV4RRFFQ69G5FC0", 3)
+	if err != nil {
+		t.Fatalf("CanonicalArchive() error = %v", err)
+	}
+	archiveB, err := CanonicalArchiveWorkflowPolicyRequest("01ARZ3NDEKTSV4RRFFQ69G5FC0", 4)
+	if err != nil {
+		t.Fatalf("CanonicalArchive() error = %v", err)
+	}
+	if bytes.Equal(archiveA, archiveB) {
+		t.Fatal("archive canonical payload did not include target version")
 	}
 }
 

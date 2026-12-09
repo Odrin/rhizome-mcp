@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/json"
 	"slices"
 	"sort"
 	"strings"
@@ -291,6 +292,91 @@ func (input WorkflowPolicyInput) Validate() (ValidatedWorkflowPolicyInput, error
 		})
 	}
 	return ValidatedWorkflowPolicyInput{Selector: selector, Requirements: validated}, nil
+}
+
+type canonicalWorkflowPolicySelector struct {
+	IssueTypes []Type   `json:"issue_types"`
+	LabelsAll  []string `json:"labels_all"`
+}
+
+type canonicalWorkflowPolicyRequirement struct {
+	Key                string          `json:"key"`
+	Kind               RequirementKind `json:"kind"`
+	Field              string          `json:"field"`
+	EvidenceKey        string          `json:"evidence_key"`
+	Purpose            string          `json:"purpose"`
+	AllowNotApplicable bool            `json:"allow_not_applicable"`
+}
+
+func canonicalWorkflowPolicyPayload(input ValidatedWorkflowPolicyInput) (canonicalWorkflowPolicySelector, []canonicalWorkflowPolicyRequirement) {
+	issueTypes := input.Selector.IssueTypes
+	if issueTypes == nil {
+		issueTypes = []Type{}
+	}
+	labelsAll := input.Selector.LabelsAll
+	if labelsAll == nil {
+		labelsAll = []string{}
+	}
+	requirements := make([]canonicalWorkflowPolicyRequirement, len(input.Requirements))
+	for i, req := range input.Requirements {
+		requirements[i] = canonicalWorkflowPolicyRequirement{
+			Key:                req.Key,
+			Kind:               req.Kind,
+			Field:              req.Field,
+			EvidenceKey:        req.EvidenceKey,
+			Purpose:            req.Purpose,
+			AllowNotApplicable: req.AllowNotApplicable,
+		}
+	}
+	return canonicalWorkflowPolicySelector{
+		IssueTypes: issueTypes,
+		LabelsAll:  labelsAll,
+	}, requirements
+}
+
+// CanonicalCreateWorkflowPolicyRequest returns deterministic JSON for a
+// validated policy creation request, used to derive its idempotency request hash.
+func CanonicalCreateWorkflowPolicyRequest(input ValidatedWorkflowPolicyInput) ([]byte, error) {
+	selector, requirements := canonicalWorkflowPolicyPayload(input)
+	request := struct {
+		Selector     canonicalWorkflowPolicySelector      `json:"selector"`
+		Requirements []canonicalWorkflowPolicyRequirement `json:"requirements"`
+	}{
+		Selector:     selector,
+		Requirements: requirements,
+	}
+	return json.Marshal(request)
+}
+
+// CanonicalUpdateWorkflowPolicyRequest returns deterministic JSON for a
+// validated policy update request, used to derive its idempotency request hash.
+func CanonicalUpdateWorkflowPolicyRequest(policyID string, expectedVersion int64, input ValidatedWorkflowPolicyInput) ([]byte, error) {
+	selector, requirements := canonicalWorkflowPolicyPayload(input)
+	request := struct {
+		PolicyID        string                               `json:"policy_id"`
+		ExpectedVersion int64                                `json:"expected_version"`
+		Selector        canonicalWorkflowPolicySelector      `json:"selector"`
+		Requirements    []canonicalWorkflowPolicyRequirement `json:"requirements"`
+	}{
+		PolicyID:        policyID,
+		ExpectedVersion: expectedVersion,
+		Selector:        selector,
+		Requirements:    requirements,
+	}
+	return json.Marshal(request)
+}
+
+// CanonicalArchiveWorkflowPolicyRequest returns deterministic JSON for a
+// policy archive request, used to derive its idempotency request hash.
+func CanonicalArchiveWorkflowPolicyRequest(policyID string, expectedVersion int64) ([]byte, error) {
+	request := struct {
+		PolicyID        string `json:"policy_id"`
+		ExpectedVersion int64  `json:"expected_version"`
+	}{
+		PolicyID:        policyID,
+		ExpectedVersion: expectedVersion,
+	}
+	return json.Marshal(request)
 }
 
 // WorkflowPolicy is one persisted, ID-bearing policy: a matching selector

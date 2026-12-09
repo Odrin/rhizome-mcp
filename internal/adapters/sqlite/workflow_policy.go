@@ -3,6 +3,7 @@ package sqlite
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"strings"
@@ -147,10 +148,18 @@ func (repository *WorkflowPolicyRepository) CreatePolicy(ctx context.Context, co
 	if _, err := ids.ParseStrict(command.ID); err != nil {
 		return domain.WorkflowPolicy{}, domain.WrapError(err, domain.CodeIDGeneration, "cannot generate policy identifier", false)
 	}
+	if !validWorkflowPolicySessionID(command.SessionID) {
+		return domain.WorkflowPolicy{}, domain.NewError(domain.CodeInvalidArgument, "session_id must be a canonical ULID", false,
+			domain.Detail{Field: "session_id", Code: "INVALID_ULID", Message: "must be a canonical ULID"})
+	}
+	if err := validateWorkflowPolicyIdempotency(command.IdempotencyKey, command.RequestHash); err != nil {
+		return domain.WorkflowPolicy{}, err
+	}
 	now := command.CreatedAt.UTC()
 	timestamp := formatStorageTime(now)
 	var policy domain.WorkflowPolicy
 	err = repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		policy = domain.WorkflowPolicy{}
 		if command.IdempotencyKey != "" {
 			replayed, found, err := lookupWorkflowPolicyIdempotency(ctx, tx, createWorkflowPolicyOperation, command.IdempotencyKey, command.RequestHash)
 			if err != nil {
@@ -294,10 +303,26 @@ func (repository *WorkflowPolicyRepository) UpdatePolicy(ctx context.Context, co
 	if err != nil {
 		return domain.WorkflowPolicy{}, err
 	}
+	if _, err := ids.ParseStrict(command.PolicyID); err != nil {
+		return domain.WorkflowPolicy{}, domain.NewError(domain.CodeInvalidArgument, "policy_id must be a canonical ULID", false,
+			domain.Detail{Field: "policy_id", Code: "INVALID_ULID", Message: "must be a canonical ULID"})
+	}
+	if command.ExpectedVersion < 1 {
+		return domain.WorkflowPolicy{}, domain.NewError(domain.CodeInvalidArgument, "expected_version must be at least 1", false,
+			domain.Detail{Field: "expected_version", Code: "OUT_OF_RANGE", Message: "must be at least 1"})
+	}
+	if !validWorkflowPolicySessionID(command.SessionID) {
+		return domain.WorkflowPolicy{}, domain.NewError(domain.CodeInvalidArgument, "session_id must be a canonical ULID", false,
+			domain.Detail{Field: "session_id", Code: "INVALID_ULID", Message: "must be a canonical ULID"})
+	}
+	if err := validateWorkflowPolicyIdempotency(command.IdempotencyKey, command.RequestHash); err != nil {
+		return domain.WorkflowPolicy{}, err
+	}
 	now := command.UpdatedAt.UTC()
 	timestamp := formatStorageTime(now)
 	var policy domain.WorkflowPolicy
 	err = repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		policy = domain.WorkflowPolicy{}
 		if command.IdempotencyKey != "" {
 			replayed, found, err := lookupWorkflowPolicyIdempotency(ctx, tx, updateWorkflowPolicyOperation, command.IdempotencyKey, command.RequestHash)
 			if err != nil {
@@ -362,10 +387,26 @@ func (repository *WorkflowPolicyRepository) UpdatePolicy(ctx context.Context, co
 // silent no-op: retry-safety comes from idempotency_key, matching every
 // other mutation in this codebase (e.g. ArchiveIssue).
 func (repository *WorkflowPolicyRepository) ArchivePolicy(ctx context.Context, command ports.ArchiveWorkflowPolicyCommand) (domain.WorkflowPolicy, error) {
+	if _, err := ids.ParseStrict(command.PolicyID); err != nil {
+		return domain.WorkflowPolicy{}, domain.NewError(domain.CodeInvalidArgument, "policy_id must be a canonical ULID", false,
+			domain.Detail{Field: "policy_id", Code: "INVALID_ULID", Message: "must be a canonical ULID"})
+	}
+	if command.ExpectedVersion < 1 {
+		return domain.WorkflowPolicy{}, domain.NewError(domain.CodeInvalidArgument, "expected_version must be at least 1", false,
+			domain.Detail{Field: "expected_version", Code: "OUT_OF_RANGE", Message: "must be at least 1"})
+	}
+	if !validWorkflowPolicySessionID(command.SessionID) {
+		return domain.WorkflowPolicy{}, domain.NewError(domain.CodeInvalidArgument, "session_id must be a canonical ULID", false,
+			domain.Detail{Field: "session_id", Code: "INVALID_ULID", Message: "must be a canonical ULID"})
+	}
+	if err := validateWorkflowPolicyIdempotency(command.IdempotencyKey, command.RequestHash); err != nil {
+		return domain.WorkflowPolicy{}, err
+	}
 	now := command.ArchivedAt.UTC()
 	timestamp := formatStorageTime(now)
 	var policy domain.WorkflowPolicy
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		policy = domain.WorkflowPolicy{}
 		if command.IdempotencyKey != "" {
 			replayed, found, err := lookupWorkflowPolicyIdempotency(ctx, tx, archiveWorkflowPolicyOperation, command.IdempotencyKey, command.RequestHash)
 			if err != nil {
@@ -424,6 +465,32 @@ func requireSingleRowAffected(result sql.Result) error {
 	}
 	if count != 1 {
 		return domain.NewError(domain.CodeVersionConflict, "workflow policy version conflict", true)
+	}
+	return nil
+}
+
+func validWorkflowPolicySessionID(value *string) bool {
+	if value == nil {
+		return true
+	}
+	_, err := ids.ParseStrict(*value)
+	return err == nil
+}
+
+func validateWorkflowPolicyIdempotency(key string, requestHash []byte) error {
+	if key == "" {
+		if len(requestHash) != 0 {
+			return domain.NewError(domain.CodeInvalidArgument, "workflow policy idempotency command is invalid", false,
+				domain.Detail{Field: "request_hash", Code: "INVALID_LENGTH", Message: "must be empty when idempotency_key is absent"})
+		}
+		return nil
+	}
+	if err := domain.ValidateText("idempotency_key", key, domain.MaxIdempotencyKeyRunes); err != nil {
+		return err
+	}
+	if strings.TrimSpace(key) == "" || len(requestHash) != sha256.Size {
+		return domain.NewError(domain.CodeInvalidArgument, "workflow policy idempotency command is invalid", false,
+			domain.Detail{Field: "idempotency_key", Code: "REQUIRED", Message: "must be nonblank and paired with a 32-byte request hash"})
 	}
 	return nil
 }

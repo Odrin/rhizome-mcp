@@ -1470,7 +1470,14 @@ func workflowPolicyInputFromDTO(selector *workflowPolicySelectorIn, requirements
 
 func (adapter *adapter) manageWorkflowPolicy(ctx context.Context, request *sdkmcp.CallToolRequest, input manageWorkflowPolicyInput) (*sdkmcp.CallToolResult, any, error) {
 	sessionID := adapter.sessionIDForRequest(ctx, request)
-	idempotencyKey := stringValue(input.IdempotencyKey)
+	var idempotencyKey string
+	if input.IdempotencyKey != nil {
+		if strings.TrimSpace(*input.IdempotencyKey) == "" {
+			return adapter.failure(domain.NewError(domain.CodeInvalidArgument, "idempotency_key is invalid", false,
+				domain.Detail{Field: "idempotency_key", Code: "REQUIRED", Message: "must not be blank"}))
+		}
+		idempotencyKey = *input.IdempotencyKey
+	}
 	switch input.Action {
 	case "create":
 		policy, err := adapter.services.WorkflowPolicyService.CreatePolicy(ctx,

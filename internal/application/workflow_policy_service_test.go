@@ -1,9 +1,12 @@
 package application
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +14,11 @@ import (
 	"rhizome-mcp/internal/domain"
 	"rhizome-mcp/internal/ids"
 	"rhizome-mcp/internal/ports"
+)
+
+const (
+	workflowPolicyTestServiceULID  = "01ARZ3NDEKTSV4RRFFQ69G5FC0"
+	workflowPolicyTestServiceULID2 = "01ARZ3NDEKTSV4RRFFQ69G5FC1"
 )
 
 func TestWorkflowPolicyServiceConstructorValidatesRequiredDependencies(t *testing.T) {
@@ -89,6 +97,235 @@ func TestWorkflowPolicyServiceCreatePolicyAllocatesIDAndStampsTime(t *testing.T)
 	}
 	if repository.createCommand.CreatedAt != now {
 		t.Fatalf("repository CreatedAt = %v, want %v", repository.createCommand.CreatedAt, now)
+	}
+}
+
+func TestWorkflowPolicyServiceCanonicalRequestHashes(t *testing.T) {
+	now := time.Date(2026, 8, 24, 12, 0, 0, 0, time.UTC)
+	fakeClock := clock.NewFakeClock(now)
+	generator, _ := ids.NewGenerator(fakeClock, rand.Reader)
+	repository := &workflowPolicyRepositoryStub{}
+	service, _ := NewWorkflowPolicyService(repository, fakeClock, generator)
+
+	firstInput := domain.WorkflowPolicyInput{
+		Selector: domain.PolicySelectorInput{
+			IssueTypes: []domain.Type{domain.TypeTask, domain.TypeBug},
+			LabelsAll:  []string{" Security ", "database"},
+		},
+		Requirements: []domain.PolicyRequirementInput{
+			{Key: " acceptance ", Kind: domain.RequirementKindIssueFieldNonblank, Field: "acceptance_criteria"},
+		},
+	}
+	secondInput := domain.WorkflowPolicyInput{
+		Selector: domain.PolicySelectorInput{
+			IssueTypes: []domain.Type{domain.TypeTask, domain.TypeBug},
+			LabelsAll:  []string{"database", "Security"},
+		},
+		Requirements: []domain.PolicyRequirementInput{
+			{Key: "acceptance", Kind: domain.RequirementKindIssueFieldNonblank, Field: "acceptance_criteria"},
+		},
+	}
+	sessionA := workflowPolicyTestServiceULID
+	sessionB := workflowPolicyTestServiceULID2
+
+	if _, err := service.CreatePolicy(context.Background(), firstInput, &sessionA, "create-key"); err != nil {
+		t.Fatalf("CreatePolicy(first) error = %v", err)
+	}
+	firstHash := append([]byte(nil), repository.createCommand.RequestHash...)
+	if len(firstHash) != sha256.Size {
+		t.Fatalf("create request hash length = %d, want %d", len(firstHash), sha256.Size)
+	}
+	if _, err := service.CreatePolicy(context.Background(), secondInput, &sessionB, "create-key"); err != nil {
+		t.Fatalf("CreatePolicy(second) error = %v", err)
+	}
+	if !bytes.Equal(firstHash, repository.createCommand.RequestHash) {
+		t.Fatalf("equivalent create requests produced different hashes: %x != %x", firstHash, repository.createCommand.RequestHash)
+	}
+
+	if _, err := service.CreatePolicy(context.Background(), secondInput, nil, ""); err != nil {
+		t.Fatalf("CreatePolicy(no key) error = %v", err)
+	}
+	if len(repository.createCommand.RequestHash) != 0 {
+		t.Fatalf("create without key request hash = %x, want nil/empty", repository.createCommand.RequestHash)
+	}
+
+	differentInput := secondInput
+	differentInput.Requirements = []domain.PolicyRequirementInput{
+		{Key: "security", Kind: domain.RequirementKindReviewApproval, Purpose: "security"},
+	}
+	if _, err := service.CreatePolicy(context.Background(), differentInput, nil, "create-key"); err != nil {
+		t.Fatalf("CreatePolicy(different) error = %v", err)
+	}
+	if bytes.Equal(firstHash, repository.createCommand.RequestHash) {
+		t.Fatalf("different create payload reused the same request hash: %x", firstHash)
+	}
+
+	policyID := workflowPolicyTestServiceULID
+	if _, err := service.UpdatePolicy(context.Background(), policyID, 1, secondInput, nil, "update-key"); err != nil {
+		t.Fatalf("UpdatePolicy(version 1) error = %v", err)
+	}
+	versionOneHash := append([]byte(nil), repository.updateCommand.RequestHash...)
+	if len(versionOneHash) != sha256.Size {
+		t.Fatalf("update request hash length = %d, want %d", len(versionOneHash), sha256.Size)
+	}
+	if _, err := service.UpdatePolicy(context.Background(), policyID, 2, secondInput, nil, "update-key"); err != nil {
+		t.Fatalf("UpdatePolicy(version 2) error = %v", err)
+	}
+	if bytes.Equal(versionOneHash, repository.updateCommand.RequestHash) {
+		t.Fatalf("update version change reused the same request hash: %x", versionOneHash)
+	}
+	otherPolicyID := workflowPolicyTestServiceULID2
+	if _, err := service.UpdatePolicy(context.Background(), otherPolicyID, 1, secondInput, nil, "update-key"); err != nil {
+		t.Fatalf("UpdatePolicy(other target) error = %v", err)
+	}
+	if bytes.Equal(versionOneHash, repository.updateCommand.RequestHash) {
+		t.Fatalf("update target change reused the same request hash: %x", versionOneHash)
+	}
+
+	if _, err := service.ArchivePolicy(context.Background(), policyID, 1, nil, "archive-key"); err != nil {
+		t.Fatalf("ArchivePolicy(version 1) error = %v", err)
+	}
+	archiveOneHash := append([]byte(nil), repository.archiveCommand.RequestHash...)
+	if _, err := service.ArchivePolicy(context.Background(), policyID, 2, nil, "archive-key"); err != nil {
+		t.Fatalf("ArchivePolicy(version 2) error = %v", err)
+	}
+	if bytes.Equal(archiveOneHash, repository.archiveCommand.RequestHash) {
+		t.Fatalf("archive version change reused the same request hash: %x", archiveOneHash)
+	}
+}
+
+func TestWorkflowPolicyServiceValidationRejectsBeforeRepositoryWrites(t *testing.T) {
+	now := time.Date(2026, 8, 24, 12, 0, 0, 0, time.UTC)
+	fakeClock := clock.NewFakeClock(now)
+	generator, _ := ids.NewGenerator(fakeClock, rand.Reader)
+	validInput := domain.WorkflowPolicyInput{Selector: domain.PolicySelectorInput{}}
+
+	tests := []struct {
+		name     string
+		wantCode string
+		call     func(*WorkflowPolicyService, *workflowPolicyRepositoryStub) error
+	}{
+		{
+			name: "create invalid input",
+			call: func(service *WorkflowPolicyService, _ *workflowPolicyRepositoryStub) error {
+				_, err := service.CreatePolicy(context.Background(), domain.WorkflowPolicyInput{
+					Requirements: []domain.PolicyRequirementInput{{Key: "k", Kind: domain.RequirementKindIssueFieldNonblank, Field: "title"}},
+				}, nil, "")
+				return err
+			},
+		},
+		{
+			name: "create invalid session",
+			call: func(service *WorkflowPolicyService, _ *workflowPolicyRepositoryStub) error {
+				session := "bad"
+				_, err := service.CreatePolicy(context.Background(), validInput, &session, "")
+				return err
+			},
+		},
+		{
+			name: "create blank key",
+			call: func(service *WorkflowPolicyService, _ *workflowPolicyRepositoryStub) error {
+				_, err := service.CreatePolicy(context.Background(), validInput, nil, " ")
+				return err
+			},
+		},
+		{
+			name:     "create overlong key",
+			wantCode: domain.CodeLimitExceeded,
+			call: func(service *WorkflowPolicyService, _ *workflowPolicyRepositoryStub) error {
+				_, err := service.CreatePolicy(context.Background(), validInput, nil, strings.Repeat("x", domain.MaxIdempotencyKeyRunes+1))
+				return err
+			},
+		},
+		{
+			name: "update invalid policy id",
+			call: func(service *WorkflowPolicyService, _ *workflowPolicyRepositoryStub) error {
+				_, err := service.UpdatePolicy(context.Background(), "bad", 1, validInput, nil, "")
+				return err
+			},
+		},
+		{
+			name: "update invalid version",
+			call: func(service *WorkflowPolicyService, _ *workflowPolicyRepositoryStub) error {
+				_, err := service.UpdatePolicy(context.Background(), workflowPolicyTestServiceULID, 0, validInput, nil, "")
+				return err
+			},
+		},
+		{
+			name: "update invalid session",
+			call: func(service *WorkflowPolicyService, _ *workflowPolicyRepositoryStub) error {
+				session := "bad"
+				_, err := service.UpdatePolicy(context.Background(), workflowPolicyTestServiceULID, 1, validInput, &session, "")
+				return err
+			},
+		},
+		{
+			name: "update invalid input",
+			call: func(service *WorkflowPolicyService, _ *workflowPolicyRepositoryStub) error {
+				_, err := service.UpdatePolicy(context.Background(), workflowPolicyTestServiceULID, 1, domain.WorkflowPolicyInput{
+					Requirements: []domain.PolicyRequirementInput{{Key: "k", Kind: domain.RequirementKindIssueFieldNonblank, Field: "title"}},
+				}, nil, "")
+				return err
+			},
+		},
+		{
+			name: "update blank key",
+			call: func(service *WorkflowPolicyService, _ *workflowPolicyRepositoryStub) error {
+				_, err := service.UpdatePolicy(context.Background(), workflowPolicyTestServiceULID, 1, validInput, nil, " ")
+				return err
+			},
+		},
+		{
+			name: "archive invalid policy id",
+			call: func(service *WorkflowPolicyService, _ *workflowPolicyRepositoryStub) error {
+				_, err := service.ArchivePolicy(context.Background(), "bad", 1, nil, "")
+				return err
+			},
+		},
+		{
+			name: "archive invalid version",
+			call: func(service *WorkflowPolicyService, _ *workflowPolicyRepositoryStub) error {
+				_, err := service.ArchivePolicy(context.Background(), workflowPolicyTestServiceULID, 0, nil, "")
+				return err
+			},
+		},
+		{
+			name: "archive invalid session",
+			call: func(service *WorkflowPolicyService, _ *workflowPolicyRepositoryStub) error {
+				session := "bad"
+				_, err := service.ArchivePolicy(context.Background(), workflowPolicyTestServiceULID, 1, &session, "")
+				return err
+			},
+		},
+		{
+			name: "archive blank key",
+			call: func(service *WorkflowPolicyService, _ *workflowPolicyRepositoryStub) error {
+				_, err := service.ArchivePolicy(context.Background(), workflowPolicyTestServiceULID, 1, nil, " ")
+				return err
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			repository := &workflowPolicyRepositoryStub{}
+			service, _ := NewWorkflowPolicyService(repository, fakeClock, generator)
+			err := test.call(service, repository)
+			if err == nil {
+				t.Fatalf("%s succeeded", test.name)
+			}
+			var domainErr *domain.Error
+			wantCode := test.wantCode
+			if wantCode == "" {
+				wantCode = domain.CodeInvalidArgument
+			}
+			if !errors.As(err, &domainErr) || domainErr.Code != wantCode {
+				t.Fatalf("%s error = %v, want %s", test.name, err, wantCode)
+			}
+			if repository.createCommand.ID != "" || repository.updateCommand.PolicyID != "" || repository.archiveCommand.PolicyID != "" {
+				t.Fatalf("%s reached repository: create=%#v update=%#v archive=%#v", test.name, repository.createCommand, repository.updateCommand, repository.archiveCommand)
+			}
+		})
 	}
 }
 

@@ -379,6 +379,11 @@ issue, comment, decision, note, policy, or reservation set, or (for
 actually supplies one — it is not part of the unconditional invocation
 contract, so it does not change the hint.
 
+For `manage_workflow_policy`, an optional key applies separately to create,
+update, and archive. An identical normalized request replays the original
+response; reuse for a different request to the same action returns
+`IDEMPOTENCY_CONFLICT`. A supplied key must be non-blank and at most 128 runes.
+
 `create_review_request` is `idempotentHint: false` for a narrower reason: it
 does have a gate — a repeat whose content matches the target's still-live
 `open` or `claimed` request replays that request instead of opening a second

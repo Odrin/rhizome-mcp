@@ -90,6 +90,155 @@ func TestWorkflowPolicyToolsUpdateArchiveAndRequiredFields(t *testing.T) {
 	}
 }
 
+func TestWorkflowPolicyToolsIdempotencyReplayAndConflict(t *testing.T) {
+	ctx := context.Background()
+	db, source := openDatabase(t, filepath.Join(t.TempDir(), "workflow-policy-idempotency.db"))
+	defer db.Close(ctx)
+	client, stop := newClient(t, composeServices(t, db, source))
+	defer stop()
+
+	createA := map[string]any{
+		"action":   "create",
+		"selector": map[string]any{"issue_types": []string{"task"}, "labels_all": []string{" Database "}},
+		"requirements": []map[string]any{{
+			"key": " acceptance ", "kind": "issue_field_nonblank", "field": "acceptance_criteria",
+		}},
+		"idempotency_key": "create-policy-key",
+	}
+	created := call(t, client, "manage_workflow_policy", createA)
+	var original struct {
+		ID      string `json:"id"`
+		Version int64  `json:"version"`
+		Status  string `json:"status"`
+	}
+	decodeStructured(t, created, &original)
+	if created.IsError || original.ID == "" || original.Version != 1 || original.Status != "active" {
+		t.Fatalf("created policy = %#v, result = %#v", original, created)
+	}
+
+	createReplayArgs := map[string]any{
+		"action":   "create",
+		"selector": map[string]any{"issue_types": []string{"task"}, "labels_all": []string{"Database"}},
+		"requirements": []map[string]any{{
+			"key": "acceptance", "kind": "issue_field_nonblank", "field": "acceptance_criteria",
+		}},
+		"idempotency_key": "create-policy-key",
+	}
+	createReplay := call(t, client, "manage_workflow_policy", createReplayArgs)
+	var replayedCreate struct {
+		ID      string `json:"id"`
+		Version int64  `json:"version"`
+		Status  string `json:"status"`
+	}
+	decodeStructured(t, createReplay, &replayedCreate)
+	if createReplay.IsError || replayedCreate != original || !reflect.DeepEqual(createReplay.StructuredContent, created.StructuredContent) {
+		t.Fatalf("create replay = %#v, want original %#v", replayedCreate, original)
+	}
+	createCaseConflict := map[string]any{
+		"action": "create", "selector": map[string]any{"issue_types": []string{"task"}, "labels_all": []string{"database"}},
+		"requirements":    []map[string]any{{"key": "acceptance", "kind": "issue_field_nonblank", "field": "acceptance_criteria"}},
+		"idempotency_key": "create-policy-key",
+	}
+	assertDomainError(t, call(t, client, "manage_workflow_policy", createCaseConflict), domain.CodeIdempotencyConflict, false)
+
+	createConflictArgs := map[string]any{
+		"action":   "create",
+		"selector": map[string]any{"issue_types": []string{"bug"}},
+		"requirements": []map[string]any{{
+			"key": "security", "kind": "review_approval", "purpose": "security",
+		}},
+		"idempotency_key": "create-policy-key",
+	}
+	assertDomainError(t, call(t, client, "manage_workflow_policy", createConflictArgs), domain.CodeIdempotencyConflict, false)
+
+	blankKey := call(t, client, "manage_workflow_policy", map[string]any{
+		"action": "create", "selector": map[string]any{}, "requirements": []map[string]any{},
+		"idempotency_key": "   ",
+	})
+	assertDomainError(t, blankKey, domain.CodeInvalidArgument, false)
+
+	updateArgs := map[string]any{
+		"action": "update", "policy_id": original.ID, "expected_version": original.Version,
+		"selector": map[string]any{"issue_types": []string{"task"}, "labels_all": []string{" Database "}},
+		"requirements": []map[string]any{{
+			"key": " acceptance ", "kind": "issue_field_nonblank", "field": "acceptance_criteria",
+		}},
+		"idempotency_key": "update-policy-key",
+	}
+	updated := call(t, client, "manage_workflow_policy", updateArgs)
+	var updatedPolicy struct {
+		ID      string `json:"id"`
+		Version int64  `json:"version"`
+		Status  string `json:"status"`
+	}
+	decodeStructured(t, updated, &updatedPolicy)
+	if updated.IsError || updatedPolicy.ID != original.ID || updatedPolicy.Version != 2 || updatedPolicy.Status != "active" {
+		t.Fatalf("updated policy = %#v, result = %#v", updatedPolicy, updated)
+	}
+
+	updateReplayArgs := map[string]any{
+		"action": "update", "policy_id": original.ID, "expected_version": original.Version,
+		"selector": map[string]any{"issue_types": []string{"task"}, "labels_all": []string{"Database"}},
+		"requirements": []map[string]any{{
+			"key": "acceptance", "kind": "issue_field_nonblank", "field": "acceptance_criteria",
+		}},
+		"idempotency_key": "update-policy-key",
+	}
+	updateReplay := call(t, client, "manage_workflow_policy", updateReplayArgs)
+	var replayedUpdate struct {
+		ID      string `json:"id"`
+		Version int64  `json:"version"`
+		Status  string `json:"status"`
+	}
+	decodeStructured(t, updateReplay, &replayedUpdate)
+	if updateReplay.IsError || replayedUpdate != updatedPolicy || !reflect.DeepEqual(updateReplay.StructuredContent, updated.StructuredContent) {
+		t.Fatalf("update replay = %#v, want original %#v", replayedUpdate, updatedPolicy)
+	}
+
+	updatePayloadConflict := map[string]any{
+		"action": "update", "policy_id": original.ID, "expected_version": original.Version,
+		"selector": map[string]any{"issue_types": []string{"bug"}},
+		"requirements": []map[string]any{{
+			"key": "security", "kind": "review_approval", "purpose": "security",
+		}},
+		"idempotency_key": "update-policy-key",
+	}
+	assertDomainError(t, call(t, client, "manage_workflow_policy", updatePayloadConflict), domain.CodeIdempotencyConflict, false)
+	updateVersionConflict := updateReplayArgs
+	updateVersionConflict["expected_version"] = int64(2)
+	assertDomainError(t, call(t, client, "manage_workflow_policy", updateVersionConflict), domain.CodeIdempotencyConflict, false)
+
+	archiveArgs := map[string]any{
+		"action": "archive", "policy_id": original.ID, "expected_version": updatedPolicy.Version,
+		"idempotency_key": "archive-policy-key",
+	}
+	archived := call(t, client, "manage_workflow_policy", archiveArgs)
+	var archivedPolicy struct {
+		ID      string `json:"id"`
+		Version int64  `json:"version"`
+		Status  string `json:"status"`
+	}
+	decodeStructured(t, archived, &archivedPolicy)
+	if archived.IsError || archivedPolicy.ID != original.ID || archivedPolicy.Version != 3 || archivedPolicy.Status != "archived" {
+		t.Fatalf("archived policy = %#v, result = %#v", archivedPolicy, archived)
+	}
+	archiveReplay := call(t, client, "manage_workflow_policy", archiveArgs)
+	var replayedArchive struct {
+		ID      string `json:"id"`
+		Version int64  `json:"version"`
+		Status  string `json:"status"`
+	}
+	decodeStructured(t, archiveReplay, &replayedArchive)
+	if archiveReplay.IsError || replayedArchive != archivedPolicy || !reflect.DeepEqual(archiveReplay.StructuredContent, archived.StructuredContent) {
+		t.Fatalf("archive replay = %#v, want original %#v", replayedArchive, archivedPolicy)
+	}
+	archiveConflict := map[string]any{
+		"action": "archive", "policy_id": original.ID, "expected_version": int64(1),
+		"idempotency_key": "archive-policy-key",
+	}
+	assertDomainError(t, call(t, client, "manage_workflow_policy", archiveConflict), domain.CodeIdempotencyConflict, false)
+}
+
 func TestServerPublishesWorkflowGuidance(t *testing.T) {
 	ctx := context.Background()
 	db, source := openDatabase(t, filepath.Join(t.TempDir(), "project.db"))

@@ -2,6 +2,7 @@ package sqlite_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"sync"
@@ -41,6 +42,14 @@ func validPolicyInput() domain.WorkflowPolicyInput {
 			{Key: "acceptance_criteria", Kind: domain.RequirementKindIssueFieldNonblank, Field: "acceptance_criteria"},
 		},
 	}
+}
+
+func workflowPolicyRequestHash(fill byte) []byte {
+	hash := make([]byte, sha256.Size)
+	for index := range hash {
+		hash[index] = fill
+	}
+	return hash
 }
 
 func TestNewWorkflowPolicyRepositoryRejectsNilDatabase(t *testing.T) {
@@ -94,7 +103,7 @@ func TestWorkflowPolicyRepositoryCreatePolicyIdempotentReplayAndConflict(t *test
 	ctx := context.Background()
 	command := ports.CreateWorkflowPolicyCommand{
 		ID: workflowPolicyTestID, Input: validPolicyInput(), CreatedAt: now,
-		IdempotencyKey: "create-key", RequestHash: []byte("hash-a"),
+		IdempotencyKey: "create-key", RequestHash: workflowPolicyRequestHash(0xa1),
 	}
 	first, err := repository.CreatePolicy(ctx, command)
 	if err != nil {
@@ -111,9 +120,174 @@ func TestWorkflowPolicyRepositoryCreatePolicyIdempotentReplayAndConflict(t *test
 	}
 
 	conflict := command
-	conflict.RequestHash = []byte("hash-b")
+	conflict.RequestHash = workflowPolicyRequestHash(0xb2)
 	_, err = repository.CreatePolicy(ctx, conflict)
 	assertDomainCode(t, err, domain.CodeIdempotencyConflict)
+}
+
+func TestWorkflowPolicyRepositoryMutationIdempotencyGuardsBeforeWrites(t *testing.T) {
+	repository, db, now := openWorkflowPolicyRepository(t)
+	ctx := context.Background()
+
+	tests := []struct {
+		name string
+		call func() error
+	}{
+		{
+			name: "create blank key",
+			call: func() error {
+				_, err := repository.CreatePolicy(ctx, ports.CreateWorkflowPolicyCommand{
+					ID: workflowPolicyTestID, Input: validPolicyInput(), CreatedAt: now,
+					IdempotencyKey: " ", RequestHash: workflowPolicyRequestHash(0x11),
+				})
+				return err
+			},
+		},
+		{
+			name: "create short hash",
+			call: func() error {
+				_, err := repository.CreatePolicy(ctx, ports.CreateWorkflowPolicyCommand{
+					ID: workflowPolicyTestID, Input: validPolicyInput(), CreatedAt: now,
+					IdempotencyKey: "create-key", RequestHash: []byte("short"),
+				})
+				return err
+			},
+		},
+		{
+			name: "create missing hash",
+			call: func() error {
+				_, err := repository.CreatePolicy(ctx, ports.CreateWorkflowPolicyCommand{
+					ID: workflowPolicyTestID, Input: validPolicyInput(), CreatedAt: now, IdempotencyKey: "create-key",
+				})
+				return err
+			},
+		},
+		{
+			name: "create absent key with hash",
+			call: func() error {
+				_, err := repository.CreatePolicy(ctx, ports.CreateWorkflowPolicyCommand{
+					ID: workflowPolicyTestID, Input: validPolicyInput(), CreatedAt: now,
+					RequestHash: workflowPolicyRequestHash(0x12),
+				})
+				return err
+			},
+		},
+		{
+			name: "update short hash",
+			call: func() error {
+				_, err := repository.UpdatePolicy(ctx, ports.UpdateWorkflowPolicyCommand{
+					PolicyID: workflowPolicyTestID, ExpectedVersion: 1, Input: validPolicyInput(), UpdatedAt: now,
+					IdempotencyKey: "update-key", RequestHash: []byte("short"),
+				})
+				return err
+			},
+		},
+		{
+			name: "update missing hash",
+			call: func() error {
+				_, err := repository.UpdatePolicy(ctx, ports.UpdateWorkflowPolicyCommand{
+					PolicyID: workflowPolicyTestID, ExpectedVersion: 1, Input: validPolicyInput(), UpdatedAt: now,
+					IdempotencyKey: "update-key",
+				})
+				return err
+			},
+		},
+		{
+			name: "update absent key with hash",
+			call: func() error {
+				_, err := repository.UpdatePolicy(ctx, ports.UpdateWorkflowPolicyCommand{
+					PolicyID: workflowPolicyTestID, ExpectedVersion: 1, Input: validPolicyInput(), UpdatedAt: now,
+					RequestHash: workflowPolicyRequestHash(0x13),
+				})
+				return err
+			},
+		},
+		{
+			name: "archive blank key",
+			call: func() error {
+				_, err := repository.ArchivePolicy(ctx, ports.ArchiveWorkflowPolicyCommand{
+					PolicyID: workflowPolicyTestID, ExpectedVersion: 1, ArchivedAt: now,
+					IdempotencyKey: " ", RequestHash: workflowPolicyRequestHash(0x14),
+				})
+				return err
+			},
+		},
+		{
+			name: "archive missing hash",
+			call: func() error {
+				_, err := repository.ArchivePolicy(ctx, ports.ArchiveWorkflowPolicyCommand{
+					PolicyID: workflowPolicyTestID, ExpectedVersion: 1, ArchivedAt: now, IdempotencyKey: "archive-key",
+				})
+				return err
+			},
+		},
+		{
+			name: "archive absent key with hash",
+			call: func() error {
+				_, err := repository.ArchivePolicy(ctx, ports.ArchiveWorkflowPolicyCommand{
+					PolicyID: workflowPolicyTestID, ExpectedVersion: 1, ArchivedAt: now,
+					RequestHash: workflowPolicyRequestHash(0x15),
+				})
+				return err
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := test.call()
+			assertDomainCode(t, err, domain.CodeInvalidArgument)
+		})
+	}
+
+	var policies, events, records int
+	if err := db.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		if err := query.QueryRowContext(ctx, `SELECT count(*) FROM workflow_policies`).Scan(&policies); err != nil {
+			return err
+		}
+		if err := query.QueryRowContext(ctx, `SELECT count(*) FROM workflow_policy_events`).Scan(&events); err != nil {
+			return err
+		}
+		return query.QueryRowContext(ctx, `SELECT count(*) FROM idempotency_records WHERE operation IN (?, ?, ?)`,
+			"create_workflow_policy", "update_workflow_policy", "archive_workflow_policy").Scan(&records)
+	}); err != nil {
+		t.Fatalf("read mutation side effects: %v", err)
+	}
+	if policies != 0 || events != 0 || records != 0 {
+		t.Fatalf("side effects = policies %d events %d records %d, want none", policies, events, records)
+	}
+}
+
+func TestWorkflowPolicyRepositoryIdempotencyFailureRollsBackMutation(t *testing.T) {
+	repository, db, now := openWorkflowPolicyRepository(t)
+	ctx := context.Background()
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `CREATE TRIGGER reject_policy_idempotency
+			BEFORE INSERT ON idempotency_records
+			BEGIN SELECT RAISE(ABORT, 'idempotency write failed'); END`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := repository.CreatePolicy(ctx, ports.CreateWorkflowPolicyCommand{
+		ID: workflowPolicyTestID, Input: validPolicyInput(), CreatedAt: now,
+		IdempotencyKey: "create-key", RequestHash: workflowPolicyRequestHash(0x11),
+	})
+	if err == nil {
+		t.Fatal("CreatePolicy() succeeded despite failed idempotency write")
+	}
+	var policies, events int
+	if err := db.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		if err := query.QueryRowContext(ctx, `SELECT count(*) FROM workflow_policies`).Scan(&policies); err != nil {
+			return err
+		}
+		return query.QueryRowContext(ctx, `SELECT count(*) FROM workflow_policy_events`).Scan(&events)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if policies != 0 || events != 0 {
+		t.Fatalf("failed mutation left %d policies and %d events", policies, events)
+	}
 }
 
 func TestWorkflowPolicyRepositoryGetPolicyNotFound(t *testing.T) {
@@ -203,6 +377,59 @@ func TestWorkflowPolicyRepositoryUpdatePolicyOptimisticAndAudited(t *testing.T) 
 		PolicyID: created.ID, ExpectedVersion: created.Version, Input: updatedInput, UpdatedAt: now.Add(time.Duration(2) * time.Second),
 	})
 	assertDomainCode(t, err, domain.CodeVersionConflict)
+}
+
+func TestWorkflowPolicyRepositoryUpdateAndArchiveReplayAcrossAdvancedVersions(t *testing.T) {
+	repository, _, now := openWorkflowPolicyRepository(t)
+	ctx := context.Background()
+	created, err := repository.CreatePolicy(ctx, ports.CreateWorkflowPolicyCommand{
+		ID: workflowPolicyTestID, Input: validPolicyInput(), CreatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("CreatePolicy() error = %v", err)
+	}
+
+	updateHash := workflowPolicyRequestHash(0x21)
+	updateCommand := ports.UpdateWorkflowPolicyCommand{
+		PolicyID: created.ID, ExpectedVersion: created.Version, Input: validPolicyInput(),
+		UpdatedAt: now.Add(time.Second), IdempotencyKey: "update-key", RequestHash: updateHash,
+	}
+	updated, err := repository.UpdatePolicy(ctx, updateCommand)
+	if err != nil {
+		t.Fatalf("UpdatePolicy() error = %v", err)
+	}
+	replayed, err := repository.UpdatePolicy(ctx, updateCommand)
+	if err != nil {
+		t.Fatalf("UpdatePolicy() replay after version advance error = %v", err)
+	}
+	if replayed.ID != updated.ID || replayed.Version != updated.Version {
+		t.Fatalf("update replay = %#v, want original %#v", replayed, updated)
+	}
+	conflict := updateCommand
+	conflict.RequestHash = workflowPolicyRequestHash(0x22)
+	_, err = repository.UpdatePolicy(ctx, conflict)
+	assertDomainCode(t, err, domain.CodeIdempotencyConflict)
+
+	archiveHash := workflowPolicyRequestHash(0x31)
+	archiveCommand := ports.ArchiveWorkflowPolicyCommand{
+		PolicyID: created.ID, ExpectedVersion: updated.Version, ArchivedAt: now.Add(2 * time.Second),
+		IdempotencyKey: "archive-key", RequestHash: archiveHash,
+	}
+	archived, err := repository.ArchivePolicy(ctx, archiveCommand)
+	if err != nil {
+		t.Fatalf("ArchivePolicy() error = %v", err)
+	}
+	archivedReplay, err := repository.ArchivePolicy(ctx, archiveCommand)
+	if err != nil {
+		t.Fatalf("ArchivePolicy() replay after archive error = %v", err)
+	}
+	if archivedReplay.ID != archived.ID || archivedReplay.Version != archived.Version || archivedReplay.Status != domain.PolicyStatusArchived {
+		t.Fatalf("archive replay = %#v, want original %#v", archivedReplay, archived)
+	}
+	archiveConflict := archiveCommand
+	archiveConflict.RequestHash = workflowPolicyRequestHash(0x32)
+	_, err = repository.ArchivePolicy(ctx, archiveConflict)
+	assertDomainCode(t, err, domain.CodeIdempotencyConflict)
 }
 
 func TestWorkflowPolicyRepositoryUpdatePolicyRejectsArchived(t *testing.T) {
