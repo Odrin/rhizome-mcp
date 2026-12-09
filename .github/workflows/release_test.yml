@@ -105,12 +105,15 @@ jobs:
           check.call("stamp depends on release-status", stamp.fetch("needs") == ["release-status"])
           check.call("stamp requires release event", stamp.fetch("if").delete(" \t\r\n") == "github.event_name=='release'")
 
+          # Build the delimiter at runtime so Actions does not parse the test literals.
+          expression_open = "$" + "{{"
+          expression = ->(body) { "#{expression_open} #{body} }}" }
           status_step = release_status.fetch("steps").find { |step| step.fetch("name") == "Check publish job results" }
           status_script = status_step.fetch("run")
-          check.call("status shell has no untrusted expression interpolation", !status_script.include?("${{"))
+          check.call("status shell has no untrusted expression interpolation", !status_script.include?(expression_open))
           status_env = status_step.fetch("env")
-          check.call("status shell receives event as step environment", status_env.fetch("EVENT_NAME") == "${{ github.event_name }}")
-          check.call("status shell receives target as step environment", status_env.fetch("TARGET") == "${{ inputs.target }}")
+          check.call("status shell receives event as step environment", status_env.fetch("EVENT_NAME") == expression.call("github.event_name"))
+          check.call("status shell receives target as step environment", status_env.fetch("TARGET") == expression.call("inputs.target"))
 
           env_names = {
             "build-release-assets" => "BUILD_RELEASE_ASSETS_RESULT",
@@ -122,7 +125,7 @@ jobs:
             "publish-vscode-extension" => "PUBLISH_VSCODE_EXTENSION_RESULT",
             "publish-open-vsx" => "PUBLISH_OPEN_VSX_RESULT"
           }
-          check.call("status shell receives all 8 job results", env_names.all? { |job, name| status_env.fetch(name) == "${{ needs.#{job}.result }}" })
+          check.call("status shell receives all 8 job results", env_names.all? { |job, name| status_env.fetch(name) == expression.call("needs.#{job}.result") })
 
           run_status = ->(event, target, result_map, missing_job = nil) {
             env = {

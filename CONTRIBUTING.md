@@ -40,6 +40,10 @@ go run github.com/vladopajic/go-test-coverage/v2@v2.14.0 --config .testcoverage.
 
 The generated `*.out` profiles are ignored by Git.
 
+CI publishes both README coverage badges to the dedicated `badges` branch
+after coverage passes for the current tip of `main` on a push. The publisher
+creates the branch on its first run and never writes badge updates to `main`.
+
 ## Code style
 
 - Follow the conventions documented in [AGENTS.md](AGENTS.md) and [AGENT_BRIEF.md](AGENT_BRIEF.md)
@@ -117,6 +121,10 @@ Every release run (`.github/workflows/release.yml`) verifies:
 - npm launcher test suite runs before npm publish (catches regressions in the Node.js launcher wrapper)
 - VS Code extension binaries are checked out from the tagged source (not `main`) on workflow_dispatch re-publish, ensuring version lockstep
 - Aggregate release-status job fails the workflow if any publish step (npm, MCP Registry, Marketplace, Open VSX) fails, making partial failures visible
+
+The [Release publication gate tests](.github/workflows/release_test.yml) run
+when release workflows change. They check job dependencies and release-status
+behavior without publishing anything.
 
 ## Documentation
 
