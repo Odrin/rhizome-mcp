@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-09
+
+### Fixed
+
+- **Workflow-policy mutations now enforce replay-safe idempotency** — `manage_workflow_policy` validates canonical policy IDs, expected versions, attribution session IDs, and non-blank idempotency keys before mutation. Create, update, and archive requests are hashed from normalized canonical JSON, so an exact retry replays the original response while reuse of the same key for a different request returns `IDEMPOTENCY_CONFLICT`.
+
+- **Doctor checks database writability without opening the SQLite file for writing** — The writability check now combines file type and permission metadata, platform access checks, and the live connection's `PRAGMA query_only` value. This preserves SQLite's advisory locks while still detecting read-only databases; Windows checks the read-only file attribute without claiming ACL verification it cannot provide.
+
+- **Routed-project shutdown and maintenance no longer race active work** — A closing router rejects new acquisitions, lease-expiry sweeps, and ready-entry pins, waits for in-flight opens and leases, and detaches entries before cleanup. Partially composed projects are closed on open failure, while repeated or timed-out closes retain one synchronized result instead of racing cleanup.
+
+- **Failed SQLite transactions release resources safely** — Read snapshots and write transactions now clean up or roll back on early callback, begin, commit, and context failures. Rollback failures are reported without unsafe retry, and wrapped cancellation remains cancellable instead of being treated as lock contention.
+
+### Internal
+
+- **Release status now gates on every required job** — Real release events require successful build, verification, upload, npm, registry, Marketplace, and Open VSX jobs before the aggregate status succeeds or the plugin manifest is stamped. Targeted `workflow_dispatch` recovery accepts only the selected publisher pattern, with executable workflow tests covering failures, cancellations, skipped jobs, and unexpected dispatch execution.
+
+- **Orchestration keeps running through independent reviews** — The execution-plan skill now leaves ordinary review work to an independent reviewer and routes only critical-impact or explicitly human reviews to the maintainer, keeping review items out of the implementation pick order without stopping the orchestration loop.
+
+- **Runtime and extension dependencies are refreshed** — The Go toolchain and modules were updated (including MCP SDK and SQLite), as were the VS Code extension development dependencies, with Windows CI fixtures and cleanup assertions corrected for Zed paths, quoted backup paths, and temporary database teardown.
+
 ## [1.7.0] - 2026-11-15
 
 ### Added
