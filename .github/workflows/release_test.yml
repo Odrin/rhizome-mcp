@@ -25,6 +25,7 @@ jobs:
         run: |
           ruby <<'RUBY'
           require "yaml"
+          require "open3"
 
           jobs = YAML.load_file(".github/workflows/release.yml").fetch("jobs")
           check = ->(name, passed) { raise "Publication gate assertion failed: #{name}" unless passed }
@@ -84,5 +85,115 @@ jobs:
             check.call("registry dispatch target #{target}", registry_allowed.call("workflow_dispatch", target, "skipped") == (target == "mcp-registry"))
             check.call("extension dispatch target #{target}", extension_allowed.call("workflow_dispatch", target, "skipped") == (target == "vscode"))
           end
+
+          release_status = jobs.fetch("release-status")
+          status_needs = release_status.fetch("needs")
+          required_status_needs = %w[
+            build-release-assets
+            verify
+            upload-release-assets
+            npm-launcher
+            publish-npm
+            publish-mcp-registry
+            publish-vscode-extension
+            publish-open-vsx
+          ]
+          check.call("release-status exact needs set", status_needs.sort == required_status_needs.sort)
+          check.call("release-status runs always", release_status.fetch("if").delete(" \t\r\n") == "always()")
+
+          stamp = jobs.fetch("stamp-plugin-manifest")
+          check.call("stamp depends on release-status", stamp.fetch("needs") == ["release-status"])
+          check.call("stamp requires release event", stamp.fetch("if").delete(" \t\r\n") == "github.event_name=='release'")
+
+          status_step = release_status.fetch("steps").find { |step| step.fetch("name") == "Check publish job results" }
+          status_script = status_step.fetch("run")
+          check.call("status shell has no untrusted expression interpolation", !status_script.include?("${{"))
+          status_env = status_step.fetch("env")
+          check.call("status shell receives event as step environment", status_env.fetch("EVENT_NAME") == "${{ github.event_name }}")
+          check.call("status shell receives target as step environment", status_env.fetch("TARGET") == "${{ inputs.target }}")
+
+          env_names = {
+            "build-release-assets" => "BUILD_RELEASE_ASSETS_RESULT",
+            "verify" => "VERIFY_RESULT",
+            "upload-release-assets" => "UPLOAD_RELEASE_ASSETS_RESULT",
+            "npm-launcher" => "NPM_LAUNCHER_RESULT",
+            "publish-npm" => "PUBLISH_NPM_RESULT",
+            "publish-mcp-registry" => "PUBLISH_MCP_REGISTRY_RESULT",
+            "publish-vscode-extension" => "PUBLISH_VSCODE_EXTENSION_RESULT",
+            "publish-open-vsx" => "PUBLISH_OPEN_VSX_RESULT"
+          }
+          check.call("status shell receives all 8 job results", env_names.all? { |job, name| status_env.fetch(name) == "${{ needs.#{job}.result }}" })
+
+          run_status = ->(event, target, result_map, missing_job = nil) {
+            env = {
+              "EVENT_NAME" => event,
+              "TARGET" => target
+            }
+            env_names.each do |job, name|
+              env[name] = result_map.fetch(job) if job != missing_job && result_map.key?(job)
+            end
+            _stdout, stderr, process = Open3.capture3(env, "bash", "-se", stdin_data: status_script)
+            [process.success?, stderr]
+          }
+
+          baseline_release = required_status_needs.to_h { |job| [job, "success"] }
+          passed, message = run_status.call("release", "", baseline_release)
+          check.call("baseline successful real release passes", passed)
+
+          %w[failure cancelled skipped].each do |bad_result|
+            required_status_needs.each do |job|
+              passed, message = run_status.call("release", "", baseline_release.merge(job => bad_result))
+              check.call("real release rejects #{job} #{bad_result}", !passed)
+            end
+          end
+          passed, message = run_status.call("release", "", baseline_release.merge("upload-release-assets" => "failure",
+            "publish-npm" => "skipped", "publish-mcp-registry" => "skipped",
+            "publish-vscode-extension" => "skipped", "publish-open-vsx" => "skipped"))
+          check.call("real release rejects upload failure with skipped downstream jobs", !passed)
+
+          skipped = required_status_needs.to_h { |job| [job, "skipped"] }
+          vscode_dispatch = skipped.merge(
+            "publish-vscode-extension" => "success",
+            "publish-open-vsx" => "success"
+          )
+          passed, message = run_status.call("workflow_dispatch", "vscode", vscode_dispatch)
+          check.call("VS Code dispatch pattern passes", passed)
+
+          mcp_dispatch = skipped.merge("publish-mcp-registry" => "success")
+          passed, message = run_status.call("workflow_dispatch", "mcp-registry", mcp_dispatch)
+          check.call("MCP Registry dispatch pattern passes", passed)
+
+          %w[failure cancelled skipped].each do |bad_result|
+            passed, message = run_status.call("workflow_dispatch", "vscode",
+              vscode_dispatch.merge("publish-vscode-extension" => bad_result))
+            check.call("VS Code dispatch rejects publish-vscode-extension #{bad_result}", !passed)
+
+            passed, message = run_status.call("workflow_dispatch", "vscode",
+              vscode_dispatch.merge("publish-open-vsx" => bad_result))
+            check.call("VS Code dispatch rejects publish-open-vsx #{bad_result}", !passed)
+
+            passed, message = run_status.call("workflow_dispatch", "mcp-registry",
+              mcp_dispatch.merge("publish-mcp-registry" => bad_result))
+            check.call("MCP Registry dispatch rejects publish-mcp-registry #{bad_result}", !passed)
+          end
+
+          passed, message = run_status.call("workflow_dispatch", "vscode",
+            vscode_dispatch.merge("publish-mcp-registry" => "success"))
+          check.call("VS Code dispatch rejects unexpected MCP Registry execution", !passed)
+
+          passed, message = run_status.call("workflow_dispatch", "mcp-registry",
+            mcp_dispatch.merge("publish-vscode-extension" => "success"))
+          check.call("MCP Registry dispatch rejects unexpected VS Code execution", !passed)
+
+          %w[unknown another-target].each do |target|
+            passed, message = run_status.call("workflow_dispatch", target, skipped)
+            check.call("workflow_dispatch rejects unknown target #{target}", !passed)
+          end
+          passed, message = run_status.call("push", "", skipped)
+          check.call("unknown event rejects", !passed)
+          passed, message = run_status.call("release", "", baseline_release.merge("verify" => "unknown"))
+          check.call("release rejects unknown result", !passed)
+          passed, message = run_status.call("release", "", baseline_release, "verify")
+          check.call("release rejects missing result", !passed)
           puts "Release publication gate assertions passed"
           RUBY

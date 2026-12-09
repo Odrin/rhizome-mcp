@@ -804,10 +804,13 @@ jobs:
 
   release-status:
     name: Release status
-    # Aggregate job: runs after launcher validation and all publish-* jobs,
+    # Aggregate job: runs after every real-release job and every publish job,
     # making any partial release visible as an overall red run.
     if: always()
     needs:
+      - build-release-assets
+      - verify
+      - upload-release-assets
       - npm-launcher
       - publish-npm
       - publish-mcp-registry
@@ -816,31 +819,86 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check publish job results
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET: ${{ inputs.target }}
+          BUILD_RELEASE_ASSETS_RESULT: ${{ needs.build-release-assets.result }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          UPLOAD_RELEASE_ASSETS_RESULT: ${{ needs.upload-release-assets.result }}
+          NPM_LAUNCHER_RESULT: ${{ needs.npm-launcher.result }}
+          PUBLISH_NPM_RESULT: ${{ needs.publish-npm.result }}
+          PUBLISH_MCP_REGISTRY_RESULT: ${{ needs.publish-mcp-registry.result }}
+          PUBLISH_VSCODE_EXTENSION_RESULT: ${{ needs.publish-vscode-extension.result }}
+          PUBLISH_OPEN_VSX_RESULT: ${{ needs.publish-open-vsx.result }}
         run: |
           set -euo pipefail
-          declare -A results
-          results[npm-launcher]="${{ needs.npm-launcher.result }}"
-          results[publish-npm]="${{ needs.publish-npm.result }}"
-          results[publish-mcp-registry]="${{ needs.publish-mcp-registry.result }}"
-          results[publish-vscode-extension]="${{ needs.publish-vscode-extension.result }}"
-          results[publish-open-vsx]="${{ needs.publish-open-vsx.result }}"
+          job_result() {
+            case "$1" in
+              build-release-assets) echo "${BUILD_RELEASE_ASSETS_RESULT:-}" ;;
+              verify) echo "${VERIFY_RESULT:-}" ;;
+              upload-release-assets) echo "${UPLOAD_RELEASE_ASSETS_RESULT:-}" ;;
+              npm-launcher) echo "${NPM_LAUNCHER_RESULT:-}" ;;
+              publish-npm) echo "${PUBLISH_NPM_RESULT:-}" ;;
+              publish-mcp-registry) echo "${PUBLISH_MCP_REGISTRY_RESULT:-}" ;;
+              publish-vscode-extension) echo "${PUBLISH_VSCODE_EXTENSION_RESULT:-}" ;;
+              publish-open-vsx) echo "${PUBLISH_OPEN_VSX_RESULT:-}" ;;
+              *) echo "" ;;
+            esac
+          }
 
-          any_failed=false
-          for job in "${!results[@]}"; do
-            if [ "${results[$job]}" = "failure" ]; then
-              echo "FAILED: $job"
-              any_failed=true
-            elif [ "${results[$job]}" != "skipped" ] && [ "${results[$job]}" != "success" ]; then
-              echo "UNEXPECTED: $job (${results[$job]})"
-              any_failed=true
-            fi
-          done
+          case "${EVENT_NAME:-}" in
+            release)
+              for job in build-release-assets verify upload-release-assets npm-launcher publish-npm publish-mcp-registry publish-vscode-extension publish-open-vsx; do
+                result="$(job_result "$job")"
+                if [ "$result" != "success" ]; then
+                  echo "INVALID release result: $job=${result:-"(missing)"}" >&2
+                  exit 1
+                fi
+              done
+              ;;
+            workflow_dispatch)
+              case "${TARGET:-}" in
+                vscode)
+                  for job in build-release-assets verify upload-release-assets npm-launcher publish-npm publish-mcp-registry publish-vscode-extension publish-open-vsx; do
+                    if [ "$job" = "publish-vscode-extension" ] || [ "$job" = "publish-open-vsx" ]; then
+                      expected="success"
+                    else
+                      expected="skipped"
+                    fi
+                    result="$(job_result "$job")"
+                    if [ "$result" != "$expected" ]; then
+                      echo "INVALID vscode dispatch result: $job=${result:-"(missing)"} (expected $expected)" >&2
+                      exit 1
+                    fi
+                  done
+                  ;;
+                mcp-registry)
+                  for job in build-release-assets verify upload-release-assets npm-launcher publish-npm publish-mcp-registry publish-vscode-extension publish-open-vsx; do
+                    if [ "$job" = "publish-mcp-registry" ]; then
+                      expected="success"
+                    else
+                      expected="skipped"
+                    fi
+                    result="$(job_result "$job")"
+                    if [ "$result" != "$expected" ]; then
+                      echo "INVALID mcp-registry dispatch result: $job=${result:-"(missing)"} (expected $expected)" >&2
+                      exit 1
+                    fi
+                  done
+                  ;;
+                *)
+                  echo "INVALID workflow_dispatch target: ${TARGET:-"(missing)"}" >&2
+                  exit 1
+                  ;;
+              esac
+              ;;
+            *)
+              echo "INVALID event: ${EVENT_NAME:-"(missing)"}" >&2
+              exit 1
+              ;;
+          esac
 
-          if [ "$any_failed" = "true" ]; then
-            echo "One or more publish jobs failed. See above for details."
-            exit 1
-          fi
-          echo "All publish jobs succeeded."
+          echo "Release status checks passed."
 
 
   stamp-plugin-manifest:
