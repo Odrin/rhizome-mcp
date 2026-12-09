@@ -2,6 +2,8 @@ package runtime_test
 
 import (
 	"context"
+	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -49,6 +51,69 @@ func TestProjectDoctorHealthyNormalAndFull(t *testing.T) {
 	}
 	if fullReport.Checks[len(fullReport.Checks)-1].Name != "integrity_check" {
 		t.Fatalf("full doctor last check = %q", fullReport.Checks[len(fullReport.Checks)-1].Name)
+	}
+}
+
+func TestProjectDoctorDetectsReadOnlyDatabaseFileAfterOpen(t *testing.T) {
+	repository, dataRoot := initializeProject(t)
+	project, err := projectruntime.OpenProject(context.Background(), projectruntime.Options{
+		StartingPath: repository,
+		DataRoot:     dataRoot,
+		Clock:        clock.NewFakeClock(testTime),
+	})
+	if err != nil {
+		t.Fatalf("OpenProject() error = %v", err)
+	}
+	defer func() { _ = project.Close(context.Background()) }()
+
+	original, err := os.Stat(project.DatabasePath)
+	if err != nil {
+		t.Fatalf("stat database: %v", err)
+	}
+	originalMode := original.Mode().Perm()
+	if err := os.Chmod(project.DatabasePath, 0o444); err != nil {
+		t.Fatalf("chmod database read-only: %v", err)
+	}
+	defer func() {
+		_ = os.Chmod(project.DatabasePath, originalMode)
+	}()
+
+	report, err := project.Doctor(context.Background(), projectruntime.DoctorOptions{Full: false})
+	if err == nil {
+		t.Fatalf("Doctor() unexpectedly succeeded: %+v", report)
+	}
+	assertDomainCode(t, err, projectruntime.CodeHealthCheck)
+	var found bool
+	for _, check := range report.Checks {
+		if check.Name == "database_writable" {
+			found = true
+			if check.Healthy {
+				t.Fatalf("database_writable unexpectedly healthy: %+v", check)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("doctor report missing database_writable check: %+v", report.Checks)
+	}
+}
+
+func TestProjectDoctorPropagatesCancellation(t *testing.T) {
+	repository, dataRoot := initializeProject(t)
+	project, err := projectruntime.OpenProject(context.Background(), projectruntime.Options{
+		StartingPath: repository,
+		DataRoot:     dataRoot,
+		Clock:        clock.NewFakeClock(testTime),
+	})
+	if err != nil {
+		t.Fatalf("OpenProject() error = %v", err)
+	}
+	defer func() { _ = project.Close(context.Background()) }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	report, err := project.Doctor(ctx, projectruntime.DoctorOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Doctor() error = %v, want context canceled (report=%+v)", err, report)
 	}
 }
 

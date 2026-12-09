@@ -135,8 +135,7 @@ func (project *Project) collectOperationalChecks(ctx context.Context, report *Do
 		run  func(context.Context, sqlite.Queryer) (string, error)
 	}{
 		{checkDatabaseWritable, func(ctx context.Context, query sqlite.Queryer) (string, error) {
-			_ = query
-			return checkDatabaseWritableFile(project.DatabasePath)
+			return checkDatabaseWritableConnection(ctx, query, project.DatabasePath)
 		}},
 		{checkDataDirectoryWritable, func(ctx context.Context, query sqlite.Queryer) (string, error) {
 			_ = query
@@ -204,12 +203,33 @@ func (project *Project) collectOperationalChecks(ctx context.Context, report *Do
 }
 
 func checkDatabaseWritableFile(path string) (string, error) {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	info, err := os.Stat(path)
 	if err != nil {
 		return "", err
 	}
-	if err := file.Close(); err != nil {
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("database path is not a regular file")
+	}
+	if info.Mode().Perm()&0o222 == 0 {
+		return "", errors.New("database file has no write permission bits")
+	}
+	if err := checkDatabaseWritableAccess(path); err != nil {
 		return "", err
+	}
+	return "ok", nil
+}
+
+func checkDatabaseWritableConnection(ctx context.Context, query sqlite.Queryer, path string) (string, error) {
+	message, err := checkDatabaseWritableFile(path)
+	if err != nil {
+		return message, err
+	}
+	var queryOnly int
+	if err := query.QueryRowContext(ctx, "PRAGMA query_only").Scan(&queryOnly); err != nil {
+		return "", err
+	}
+	if queryOnly != 0 {
+		return "", errors.New("database connection is query_only")
 	}
 	return "ok", nil
 }

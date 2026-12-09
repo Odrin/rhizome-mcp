@@ -446,6 +446,11 @@ Also verify:
   review target has its frozen gate snapshot, and every gate evidence row
   names the same issue as its owning attempt.
 
+The database write-permission check uses file metadata, Unix access checks
+where available, and the connection's `query_only` setting without opening
+the database file. It is advisory: it cannot guarantee that a later write
+will succeed, and on Windows it does not check access-control lists.
+
 Deep mode:
 
 ```bash
