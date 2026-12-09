@@ -24,7 +24,7 @@ type it in.
 | **E** | Executor-only brief | Write scope is bounded, contracts are settled, success is judged by stated acceptance criteria and a focused test. Typical: wire an existing helper into N call sites, add a table test, rename/move code, docs edits, YAML. |
 | **O** | Orchestrator implements directly | The edit needs an unresolved public-API, domain, storage, transaction, ordering, or security decision; or discovery and editing cannot be separated (migration over live data, choke-point refactor across many paths, race tests). Decision-only items (record_decision + doc wording) are also O. |
 | **O→E** | Orchestrator decides and designs, executor implements | Most refactors: the orchestrator writes the signatures, templates, SQL, or schema and records decisions; the executor fills in bodies, call sites, and tests. Say in the note exactly which slice is which. |
-| **M** | Maintainer action | Secrets, accounts, external publishing, sign-off on `review` items, committing work that already sits uncommitted in the tree. Items routed M get a short note saying exactly what the maintainer does and what it unblocks; they are listed in the map's Tail, never in a wave. |
+| **M** | Maintainer action | Secrets, accounts, external publishing, critical-impact or explicitly human review, committing work that already sits uncommitted in the tree. Items routed M get a short note saying exactly what the maintainer does and what it unblocks; they are listed in the map's Tail, never in a wave. |
 
 Classify as O only when a concrete unresolved decision exists. If none exists, delegate. A second
 failed executor brief on the same item escalates the remaining slice to O; do not write a third

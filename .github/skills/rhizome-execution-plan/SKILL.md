@@ -36,9 +36,9 @@ its Execution notes comment".
    comments) — the read-only CLI cannot return whole comments.
 2. **Scope.** Honor exclusions the maintainer named (on-hold epics stay out; mark their open
    children `blocked` with a reason that says "on hold"). Epics are containers: plan their
-   children, close or decompose the epic at the end. Items in `review` are maintainer sign-off
-   (route M): the orchestrator's loop filters `status: ready`, so they never enter the pick order;
-   give them a short M note and list them in the map's Tail section.
+   children, close or decompose the epic at the end. Keep items in `review` out of the
+   implementation pick order. Route critical-impact or explicitly human reviews to the
+   maintainer (M); leave other required reviews for the orchestrator's independent reviewer.
 3. **Classify each remaining item** using `references/routing.md`: route (E / O / O→E / M), the
    pre-decisions the orchestrator must settle before briefing, exact write set, focused check
    command, and finish target (`done`, or `review` for migrations and public contract changes).

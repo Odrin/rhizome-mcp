@@ -193,7 +193,7 @@ def main():
     for n, i in enumerate(claimable, 1):
         print(f"{n}. {i['display_id']} {i['priority']} — {i['title'][:80]}")
     if in_review:
-        print("\n## In `review` (maintainer sign-off; excluded from the orchestrator's ready loop)\n")
+        print("\n## In `review` (independent reviewer or maintainer; outside the ready queue)\n")
         for i in in_review:
             print(f"- {i['display_id']} {i['priority']} — {i['title'][:80]}")
     missing = [i["display_id"] for i in open_items if i["type"] != "epic" and i["id"] not in noted_ulids]
