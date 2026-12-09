@@ -122,7 +122,7 @@ func (router *Router) acquire(ctx context.Context, explicitRef *string, rootPath
 	}
 
 	router.mu.Lock()
-	if router.closed {
+	if router.closed || router.closing {
 		router.mu.Unlock()
 		return nil, ErrRouterClosed
 	}
@@ -279,13 +279,37 @@ func (router *Router) openEntry(ctx context.Context, entry *routerEntry) routerR
 	}
 	bundle, project, err := router.composeFn(ctx, entry.ref, router.dataRoot, router.clock, router.sqliteOptions)
 	if err != nil {
+		closeErr := closePartialOpen(ctx, bundle, project)
+		if closeErr != nil {
+			return routerResult{err: errors.Join(err, closeErr)}
+		}
 		return routerResult{err: err}
 	}
 	if bundle == nil || project == nil {
-		return routerResult{err: fmt.Errorf("project bundle for %q was nil", entry.ref)}
+		err = fmt.Errorf("project bundle for %q was nil", entry.ref)
+		closeErr := closePartialOpen(ctx, bundle, project)
+		if closeErr != nil {
+			return routerResult{err: errors.Join(err, closeErr)}
+		}
+		return routerResult{err: err}
 	}
-	entry.bundle = bundle
 	return routerResult{bundle: bundle, rootPath: projectRootPath(project)}
+}
+
+func closePartialOpen(ctx context.Context, bundle *Services, project *runtime.Project) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var bundleErr error
+	if bundle != nil {
+		bundleErr = bundle.Close(ctx)
+	}
+	if project != nil && (bundle == nil || bundle.Project() != project) {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return errors.Join(bundleErr, project.Close(closeCtx))
+	}
+	return bundleErr
 }
 
 func projectRootPath(project *runtime.Project) string {
@@ -345,14 +369,12 @@ func (router *Router) Close(ctx context.Context) error {
 			cancel()
 		}
 	}()
-	if waitCtx.Done() != nil {
-		go func() {
-			<-waitCtx.Done()
-			router.mu.Lock()
-			router.cond.Broadcast()
-			router.mu.Unlock()
-		}()
-	}
+	stop := context.AfterFunc(waitCtx, func() {
+		router.mu.Lock()
+		router.cond.Broadcast()
+		router.mu.Unlock()
+	})
+	defer stop()
 
 	router.mu.Lock()
 	if !router.closed {
@@ -381,29 +403,28 @@ func (router *Router) Close(ctx context.Context) error {
 		if !router.closeCleanupStarted {
 			if router.openingCount == 0 && router.activeCount == 0 {
 				router.closeCleanupStarted = true
+				remaining := router.detachEntriesLocked()
 				router.mu.Unlock()
-				return router.runCleanup(waitCtx)
+				return router.finishCleanup(waitCtx, remaining)
 			}
 		}
 		router.cond.Wait()
 	}
 }
 
-func (router *Router) runCleanup(ctx context.Context) error {
-	router.mu.Lock()
-	if router.openingCount != 0 || router.activeCount != 0 {
-		router.mu.Unlock()
-		return context.DeadlineExceeded
-	}
+func (router *Router) detachEntriesLocked() []*routerEntry {
 	remaining := make([]*routerEntry, 0, len(router.entries))
 	for _, entry := range router.entries {
 		if entry != nil {
 			remaining = append(remaining, entry)
+			entry.removed = true
 		}
 	}
 	router.entries = make(map[string]*routerEntry)
-	router.mu.Unlock()
+	return remaining
+}
 
+func (router *Router) finishCleanup(ctx context.Context, remaining []*routerEntry) error {
 	var errs []error
 	for _, entry := range remaining {
 		if entry == nil || entry.bundle == nil {
@@ -417,6 +438,7 @@ func (router *Router) runCleanup(ctx context.Context) error {
 	router.mu.Lock()
 	router.closingErr = errors.Join(errs...)
 	router.closeComplete = true
+	router.closing = false
 	router.cond.Broadcast()
 	router.mu.Unlock()
 	return router.closingErr
@@ -437,6 +459,10 @@ func (router *Router) ExpireAttempts(ctx context.Context) (ports.ExpireAttemptsR
 		return ports.ExpireAttemptsResult{}, nil
 	}
 	router.mu.Lock()
+	if router.closed || router.closing {
+		router.mu.Unlock()
+		return ports.ExpireAttemptsResult{}, ErrRouterClosed
+	}
 	refs := make([]string, 0, len(router.entries))
 	for ref, entry := range router.entries {
 		if entry != nil && entry.state == "ready" && !entry.removed {
@@ -474,6 +500,9 @@ func (router *Router) ExpireAttempts(ctx context.Context) (ports.ExpireAttemptsR
 func (router *Router) pinReadyEntry(ref string) projectrouting.ProjectLease {
 	router.mu.Lock()
 	defer router.mu.Unlock()
+	if router.closed || router.closing {
+		return nil
+	}
 	entry, ok := router.entries[ref]
 	if !ok || entry == nil || entry.state != "ready" || entry.removed {
 		return nil

@@ -3,6 +3,7 @@ package compose
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -257,6 +258,130 @@ func TestProjectRouterPinReadyEntryNeverReopensAMissingEntry(t *testing.T) {
 	router.entries[openingRef] = &routerEntry{ref: openingRef, state: "opening", done: make(chan struct{})}
 	if lease := router.pinReadyEntry(openingRef); lease != nil {
 		t.Fatalf("pinReadyEntry() for a not-yet-ready entry = %v, want nil", lease)
+	}
+}
+
+func TestProjectRouterPinAndExpireRejectShutdownWithoutPins(t *testing.T) {
+	ref := "01ARZ3NDEKTSV4RRFFQ69G5FD7"
+	bundle := newTestServices(ref)
+	router := NewRouter("/tmp/data", clock.RealClock{}, sqlite.Options{}, nil)
+	router.entries[ref] = &routerEntry{ref: ref, state: "ready", bundle: bundle, lastUsed: 1}
+
+	router.mu.Lock()
+	router.closing = true
+	router.mu.Unlock()
+
+	if lease := router.pinReadyEntry(ref); lease != nil {
+		t.Fatalf("pinReadyEntry() during closing = %v, want nil", lease)
+	}
+	if _, err := router.ExpireAttempts(context.Background()); !errors.Is(err, ErrRouterClosed) {
+		t.Fatalf("ExpireAttempts() during closing error = %v, want %v", err, ErrRouterClosed)
+	}
+
+	router.mu.Lock()
+	router.closing = false
+	router.closed = true
+	router.mu.Unlock()
+	if lease := router.pinReadyEntry(ref); lease != nil {
+		t.Fatalf("pinReadyEntry() while closed = %v, want nil", lease)
+	}
+	if _, err := router.ExpireAttempts(context.Background()); !errors.Is(err, ErrRouterClosed) {
+		t.Fatalf("ExpireAttempts() while closed error = %v, want %v", err, ErrRouterClosed)
+	}
+}
+
+func TestProjectRouterCloseWaitsForAlreadyPinnedExpireLease(t *testing.T) {
+	ref := "01ARZ3NDEKTSV4RRFFQ69G5FD8"
+	bundle := newTestServices(ref)
+	bundle.bundle.AttemptService = mustNewAttemptService(t, &countingAttemptRepository{})
+	router := NewRouter("/tmp/data", clock.RealClock{}, sqlite.Options{}, nil)
+	router.entries[ref] = &routerEntry{ref: ref, state: "ready", bundle: bundle, lastUsed: 1}
+
+	lease := router.pinReadyEntry(ref)
+	if lease == nil {
+		t.Fatal("pinReadyEntry() returned nil for ready entry")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- router.Close(context.Background())
+	}()
+	select {
+	case <-router.closeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Close to begin")
+	}
+
+	if lease := router.pinReadyEntry(ref); lease != nil {
+		t.Fatalf("pinReadyEntry() after Close began = %v, want nil", lease)
+	}
+	if _, err := router.ExpireAttempts(context.Background()); !errors.Is(err, ErrRouterClosed) {
+		t.Fatalf("ExpireAttempts() after Close began error = %v, want %v", err, ErrRouterClosed)
+	}
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close completed before pinned lease release: %v", err)
+	default:
+	}
+
+	if err := lease.Release(); err != nil {
+		t.Fatalf("Release() pinned lease error = %v", err)
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Close after pinned lease release")
+	}
+}
+
+func TestProjectRouterOpenEntryClosesPartialBundleAndDoesNotPublish(t *testing.T) {
+	ref := "01ARZ3NDEKTSV4RRFFQ69G5FD9"
+	openErr := errors.New("compose failed")
+	closeErr := errors.New("partial bundle close failed")
+	bundle := newTestServices(ref)
+	bundle.closeOnce.Do(func() {
+		bundle.closeErr = closeErr
+	})
+
+	router := NewRouter("/tmp/data", clock.RealClock{}, sqlite.Options{}, nil)
+	router.composeFn = func(context.Context, string, string, clock.Clock, sqlite.Options) (*Services, *runtime.Project, error) {
+		return bundle, nil, openErr
+	}
+	entry := &routerEntry{ref: ref, state: "opening", done: make(chan struct{})}
+
+	result := router.openEntry(context.Background(), entry)
+	if entry.bundle != nil {
+		t.Fatal("openEntry published bundle directly onto entry")
+	}
+	if result.err == nil {
+		t.Fatal("openEntry() succeeded, want joined partial-open error")
+	}
+	if !errors.Is(result.err, openErr) || !errors.Is(result.err, closeErr) {
+		t.Fatalf("openEntry() error = %v, want compose and close errors", result.err)
+	}
+}
+
+func TestProjectRouterOpenEntryClosesBundleWhenProjectMissing(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "partial.db"), sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close(ctx) })
+	bundle := &Services{project: &runtime.Project{Database: db}}
+	router := NewRouter("/tmp/data", clock.RealClock{}, sqlite.Options{}, nil)
+	router.composeFn = func(context.Context, string, string, clock.Clock, sqlite.Options) (*Services, *runtime.Project, error) {
+		return bundle, nil, nil
+	}
+	result := router.openEntry(ctx, &routerEntry{ref: "01ARZ3NDEKTSV4RRFFQ69G5FD9"})
+	if result.err == nil {
+		t.Fatal("openEntry() succeeded with a nil project")
+	}
+	if err := db.Read(ctx, func(context.Context, sqlite.Queryer) error { return nil }); err == nil {
+		t.Fatal("partial bundle's database remains open")
 	}
 }
 
