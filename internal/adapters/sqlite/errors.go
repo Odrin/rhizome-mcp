@@ -30,12 +30,6 @@ func TranslateError(err error) error {
 
 	code, ok := sqliteCode(err)
 	if !ok {
-		if errors.Is(err, context.Canceled) {
-			return context.Canceled
-		}
-		if errors.Is(err, context.DeadlineExceeded) {
-			return context.DeadlineExceeded
-		}
 		return err
 	}
 	switch code & 0xff {

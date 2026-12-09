@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"sync/atomic"
 	"time"
@@ -37,6 +38,13 @@ type writeScope struct {
 	db     *DB
 	active atomic.Bool
 }
+
+type rollbackFailure struct {
+	err error
+}
+
+func (e *rollbackFailure) Error() string { return e.err.Error() }
+func (e *rollbackFailure) Unwrap() error { return e.err }
 
 func (timerSleeper) Sleep(ctx context.Context, delay time.Duration) error {
 	timer := time.NewTimer(delay)
@@ -82,7 +90,8 @@ func (db *DB) Write(ctx context.Context, fn func(context.Context, Executor) erro
 		if err == nil {
 			return nil
 		}
-		if !isLockContention(err) || attempt >= len(db.retry.delays) {
+		var rollbackErr *rollbackFailure
+		if errors.As(err, &rollbackErr) || !isLockContention(err) || attempt >= len(db.retry.delays) {
 			return TranslateError(err)
 		}
 		if err := db.retry.sleeper.Sleep(ctx, db.retry.delays[attempt]); err != nil {
@@ -114,7 +123,7 @@ func (db *DB) Read(ctx context.Context, fn func(context.Context, Queryer) error)
 
 // readSnapshot executes fn in one deferred read transaction so all of its
 // queries observe the same committed SQLite snapshot.
-func (db *DB) readSnapshot(ctx context.Context, fn func(context.Context, Queryer) error) error {
+func (db *DB) readSnapshot(ctx context.Context, fn func(context.Context, Queryer) error) (retErr error) {
 	if db == nil || db.pool == nil {
 		return errors.New("SQLite database must not be nil")
 	}
@@ -133,16 +142,27 @@ func (db *DB) readSnapshot(ctx context.Context, fn func(context.Context, Queryer
 	if _, err := conn.ExecContext(ctx, "BEGIN"); err != nil {
 		return TranslateError(err)
 	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if rollbackErr := rollback(ctx, conn); rollbackErr != nil {
+			retErr = errors.Join(retErr, rollbackErr)
+		}
+		retErr = TranslateError(retErr)
+	}()
 	if err := fn(ctx, conn); err != nil {
-		return TranslateError(errors.Join(err, rollback(ctx, conn)))
+		return err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		return TranslateError(errors.Join(err, rollback(ctx, conn)))
+		return err
 	}
+	committed = true
 	return nil
 }
 
-func (db *DB) writeOnce(ctx context.Context, fn func(context.Context, Executor) error) error {
+func (db *DB) writeOnce(ctx context.Context, fn func(context.Context, Executor) error) (retErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -164,6 +184,15 @@ func (db *DB) writeOnce(ctx context.Context, fn func(context.Context, Executor) 
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
 	}
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if rollbackErr := rollback(ctx, conn); rollbackErr != nil {
+			retErr = errors.Join(retErr, &rollbackFailure{err: rollbackErr})
+		}
+	}()
 	scope := &writeScope{db: db}
 	scope.active.Store(true)
 	callbackErr := func() error {
@@ -171,11 +200,12 @@ func (db *DB) writeOnce(ctx context.Context, fn func(context.Context, Executor) 
 		return fn(context.WithValue(ctx, writeContextKey{}, scope), conn)
 	}()
 	if callbackErr != nil {
-		return errors.Join(callbackErr, rollback(ctx, conn))
+		return callbackErr
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		return errors.Join(err, rollback(ctx, conn))
+		return err
 	}
+	committed = true
 	return nil
 }
 
@@ -183,5 +213,10 @@ func rollback(parent context.Context, conn *sql.Conn) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
 	defer cancel()
 	_, err := conn.ExecContext(ctx, "ROLLBACK")
+	if err != nil {
+		_ = conn.Raw(func(driverConn any) error {
+			return driver.ErrBadConn
+		})
+	}
 	return err
 }
