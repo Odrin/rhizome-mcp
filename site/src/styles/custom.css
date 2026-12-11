@@ -1,0 +1,67 @@
+:root {
+  --sl-color-accent-low: #dff6e7;
+  --sl-color-accent: #0a8f37;
+  --sl-color-accent-high: #075922;
+  --sl-content-width: 62rem; /* ~992px instead of 45rem (720px) */
+  --sl-sidebar-width: 16.5rem; /* 264px left nav instead of 18.75rem (300px) */
+  --rhizome-toc-width: 14.5rem; /* 232px compact right "On this page" column */
+}
+
+:root[data-theme='dark'] {
+  --sl-color-accent-low: #0a3318;
+  --sl-color-accent: #0ab444;
+  --sl-color-accent-high: #9ef0b8;
+}
+
+.sl-markdown-content img {
+  border-radius: 0.75rem;
+  box-shadow: 0 12px 30px rgba(15, 76, 129, 0.12);
+}
+
+.sl-markdown-content img[alt='rhizome-mcp logo'] {
+  max-width: 520px;
+  width: 100%;
+  height: auto;
+  box-shadow: none;
+  border-radius: 0;
+}
+
+.sl-markdown-content table {
+  display: block;
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.sl-markdown-content th,
+.sl-markdown-content td {
+  vertical-align: top;
+}
+
+.sl-markdown-content blockquote {
+  border-inline-start-color: var(--sl-color-accent);
+}
+
+@media (min-width: 72rem) {
+  .header {
+    --__toc-width: var(--rhizome-toc-width);
+  }
+
+  .right-sidebar-container {
+    width: var(--rhizome-toc-width);
+    flex-shrink: 0;
+  }
+
+  .right-sidebar {
+    width: var(--rhizome-toc-width);
+  }
+
+  .right-sidebar-panel .sl-container {
+    width: 100%;
+    max-width: none;
+  }
+
+  [data-has-sidebar][data-has-toc] .main-pane {
+    --sl-content-margin-inline: auto;
+    width: calc(100% - var(--rhizome-toc-width));
+  }
+}

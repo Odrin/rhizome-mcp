@@ -1,0 +1,21 @@
+{
+  "name": "rhizome-mcp-site",
+  "type": "module",
+  "version": "0.0.1",
+  "private": true,
+  "scripts": {
+    "sync-static": "node scripts/sync-static.mjs",
+    "predev": "npm run sync-static",
+    "dev": "astro dev",
+    "start": "astro dev",
+    "prebuild": "npm run sync-static",
+    "build": "astro build",
+    "preview": "astro preview",
+    "verify": "node scripts/verify-build.mjs"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "^0.43.3",
+    "astro": "^7.5.0",
+    "sharp": "^0.35.3"
+  }
+}

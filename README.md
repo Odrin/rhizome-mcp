@@ -62,13 +62,13 @@ Compare agent task trackers on guarantees under failure, not on feature lists �
 
 | When things go wrong | rhizome-mcp | beads | Kata | Guild |
 | --- | --- | --- | --- | --- |
-| Task frees itself after a crash | **Yes** — expiring lease | No | No | No |
+| Task frees itself after a crash | **Yes** — expiring lease, derived status | Via external `bd reclaim` | Opt-in (`--ttl`) | No |
 | Double-claim prevented at the storage layer | **Yes** | Atomic claim | Atomic claim | Atomic claim |
 | Stale review approval impossible | **Yes** — version-pinned | No | No | No |
 | Response sizes bounded by a tested contract | **Yes** — ≤ 64 KiB / 100 issues | No | No | No |
-| Interrupted attempt resumable by another session | **Yes** — checkpoints | No | No | Note only |
+| Interrupted attempt resumable by another session | **Yes** — checkpoints | Notes only | Issue metadata | Note only |
 
-Full comparison with sources, pinned versions, and honest "choose X if" guidance: **[How rhizome-mcp compares](https://odrin.github.io/rhizome-mcp/#/compare)**.
+Full comparison with sources, pinned versions, and honest "choose X if" guidance: **[How rhizome-mcp compares](https://odrin.github.io/rhizome-mcp/compare/)**.
 
 ## Quick start
 
@@ -271,7 +271,7 @@ Run `rhizome-mcp` without arguments for complete usage, `rhizome-mcp version` fo
 
 The server exposes 44 tools covering the full lifecycle: project discovery, issue CRUD with labels and relations, archive/unarchive visibility transitions, planning and dependency graphs, batch plan validation/apply, comments and decisions, claim/renew/checkpoint/finish work attempts with optional atomic resource reservations, work-context assembly, review requests, full-text search, delta changes, logical project export/import, and workflow-policy administration with gate evidence and diagnostics. The complete contract, including the MCP tool annotation matrix and the `full`/`agent`/`read-only`/`migration` exposure profile matrix, is in [docs/03-mcp-tools.md](docs/03-mcp-tools.md).
 
-By default `serve` advertises the complete `full` catalog. Pass `--profile agent|read-only|migration` (or set `RHIZOME_TOOL_PROFILE`) to narrow it — for example `serve --profile read-only` for a client that should never see a mutating tool. When no named profile fits, pass `--toolsets` (or set `RHIZOME_TOOLSETS`) with a comma-separated list of capability groups instead — for example `serve --toolsets issues,planning` — to advertise exactly those groups plus the always-on `core` pair (`open_project`, `get_project`); the two flags are mutually exclusive. Profiles and toolsets are an exposure and prompt-size control, not an authorization boundary: every tool still enforces its own server-side validation regardless of what a client can see in `tools/list`. Tool result delivery defaults to `--content-mode auto` (`RHIZOME_CONTENT_MODE`), which populates `structuredContent` alongside compact serialized JSON in `content[0].text` (up to 64 KiB, falling back to an identifier-enriched summary for oversized opt-in payloads) so both `structuredContent`-native and `content`-only MCP hosts work out of the box; pass `--content-mode structured` to omit JSON from `content[0].text` on hosts that read both channels, or `--content-mode text` to omit `structuredContent` and `outputSchema` on `content`-only hosts. See [docs/04-storage-runtime.md](docs/04-storage-runtime.md) §17.1 for the full environment-variable set and precedence, including the deprecated unprefixed fallback names.
+By default `serve` advertises the complete `full` catalog. Pass `--profile agent|read-only|migration` (or set `RHIZOME_TOOL_PROFILE`) to narrow it — for example `serve --profile read-only` for a client that should never see a mutating tool. When no named profile fits, pass `--toolsets` (or set `RHIZOME_TOOLSETS`) with a comma-separated list of capability groups instead — for example `serve --toolsets issues,planning` — to advertise exactly those groups plus the always-on `core` pair (`open_project`, `get_project`); the two flags are mutually exclusive. Profiles and toolsets are an exposure and prompt-size control, not an authorization boundary: every tool still enforces its own server-side validation regardless of what a client can see in `tools/list`. Tool result delivery defaults to `--content-mode auto` (`RHIZOME_CONTENT_MODE`), which populates `structuredContent` alongside compact serialized JSON in `content[0].text` (up to 256 KiB, falling back to an identifier-enriched summary for oversized opt-in payloads) so both `structuredContent`-native and `content`-only MCP hosts work out of the box; pass `--content-mode structured` to omit JSON from `content[0].text` on hosts that read both channels, or `--content-mode text` to omit `structuredContent` and `outputSchema` on `content`-only hosts. See [docs/04-storage-runtime.md](docs/04-storage-runtime.md) §17.1 for the full environment-variable set and precedence, including the deprecated unprefixed fallback names.
 
 ## Documentation
 
@@ -291,7 +291,7 @@ The modular files under `docs/` are the canonical specification; [SPEC.md](SPEC.
 12. [Resource reservations](docs/12-resource-reservations.md)
 13. [Status board](docs/13-status-board.md)
 
-Guides for humans (quick start, workflow, CLI) live in [site/](site/) and are published via GitHub Pages. Release history is in the [CHANGELOG](CHANGELOG.md).
+Guides for humans (quick start, workflow, project routing, architecture, comparison, CLI) live in [site/](site/) and are published as static HTML via GitHub Pages at <https://odrin.github.io/rhizome-mcp/>. Release history is in the [CHANGELOG](CHANGELOG.md).
 
 ## Development
 

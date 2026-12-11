@@ -66,6 +66,10 @@ overwrite an existing project.
 rhizome-mcp connect claude    # Claude Code
 rhizome-mcp connect codex     # Codex
 rhizome-mcp connect vscode    # VS Code (standalone binary)
+rhizome-mcp connect cursor    # Cursor
+rhizome-mcp connect windsurf  # Windsurf
+rhizome-mcp connect zed       # Zed
+rhizome-mcp connect gemini    # Gemini CLI
 rhizome-mcp connect json      # prints a template for any other client
 ```
 
@@ -109,7 +113,7 @@ stdout, logs on stderr.
 
 1. `rhizome-mcp doctor` (or `npx -y rhizome-mcp doctor`) inside the repository
    must report no errors.
-2. After the MCP client restarts, the server advertises 42 tools; call
+2. After the MCP client restarts, the server advertises 44 tools; call
    `open_project` with `project_root` (absolute repository root when sharing
    a filesystem with the server) or `project_id` (from `.agent-tracker.json`
    when the server runs on another host, e.g. stdio over SSH), or

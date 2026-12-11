@@ -33,3 +33,10 @@ lsp.json
 
 # Local DB backups
 /.backups/
+
+# Documentation site (Astro Starlight)
+/site/node_modules/
+/site/dist/
+/site/.astro/
+/site/public/assets/
+/site/public/favicon/

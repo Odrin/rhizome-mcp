@@ -1,0 +1,19 @@
+# rhizome-mcp
+
+> Local-first MCP server for crash-safe task coordination of autonomous AI coding agents, backed by one static Go binary and one SQLite database per project. Claims are renewable expiring leases, `in_progress` is derived rather than stored, and interrupted attempts hand checkpoints to the next session.
+
+## Documentation
+
+- [Overview](https://odrin.github.io/rhizome-mcp/): Why teams adopt rhizome-mcp, runtime architecture, demos, and entry points.
+- [Quick start](https://odrin.github.io/rhizome-mcp/quick-start/): Install via npx, Claude Code plugin, VS Code extension, or native binary; initialize `.agent-tracker.json`; connect 8 MCP clients.
+- [Agent workflow guide](https://odrin.github.io/rhizome-mcp/workflow/): Stateless `open_project` routing, claim/checkpoint/finish loop, resource reservations, version-pinned reviews, workflow gates, and bounded `16 KiB` brief resources.
+- [Stateless project routing](https://odrin.github.io/rhizome-mcp/project-routing/): Multi-repo routing via `project_root` or marker `project_id`, explicit `project_ref` propagation, and stale-schema migration handling.
+- [Why coding agents need leases](https://odrin.github.io/rhizome-mcp/why-agents-need-leases/): Architectural deep dive into expiring leases, derived `in_progress`, checkpoints, and SQLite concurrency.
+- [How rhizome-mcp compares](https://odrin.github.io/rhizome-mcp/compare/): Mechanism-level comparison with beads, Kata, Guild, and Backlog.md on guarantees under failure.
+- [CLI reference](https://odrin.github.io/rhizome-mcp/cli/): Complete CLI command, flag, and environment-variable reference (`init`, `serve`, `connect`, `board`, `issue`, `projects`, `search`, `graph`, `project`, `backup`, `doctor`, `maintenance`, `version`).
+
+## Machine & Repository Resources
+
+- [LLM installation guide](https://github.com/Odrin/rhizome-mcp/blob/main/llms-install.md): Non-interactive, idempotent installation steps for AI coding agents.
+- [Canonical specification index](https://github.com/Odrin/rhizome-mcp/blob/main/SPEC.md): Links to `docs/01` through `docs/13` covering domain model, MCP tools, SQLite storage, HTTP transport, review workflow, VS Code extension, routing, resource reservations, and status board.
+- [Source repository](https://github.com/Odrin/rhizome-mcp): Go implementation, integration tests, demo harness, VS Code extension, npm launcher, and Claude Code plugin.

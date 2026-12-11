@@ -1,8 +1,11 @@
-# Show HN: Rhizome MCP - a local-first task tracker built for coding agents
+---
+title: "Why Coding Agents Need Leases"
+description: "Architectural deep dive into why AI coding agents fail with static in_progress statuses, and how SQLite-enforced expiring leases and checkpoints solve crash recovery."
+---
 
-I built [rhizome-mcp](https://github.com/Odrin/rhizome-mcp), a local-first MCP server for coordinating multiple AI coding agents on one repository. It is a single Go binary backed by SQLite, with no accounts, Docker, or remote service.
+[rhizome-mcp](https://github.com/Odrin/rhizome-mcp) is a local-first MCP server for coordinating multiple AI coding agents on one repository. It ships as a single static Go binary backed by SQLite, with no accounts, Docker, or remote service.
 
-The project came from a problem I kept running into: coding agents can write code and run tests, but their shared execution state is usually a `TODO.md`, a tracker designed for people, or one chat window. That works until two sessions choose the same task, an agent crashes while marked "in progress," or a context limit erases forty minutes of useful investigation.
+Coding agents can write code and run tests, yet their shared execution state is often a `TODO.md`, a tracker designed for people, or a single chat thread. That works until two sessions choose the same task, an agent crashes while marked "in progress", or a context limit erases forty minutes of useful investigation.
 
 rhizome-mcp treats agents as unreliable workers. Tasks are claimed through renewable leases, `in_progress` is derived rather than stored, and agents leave restartable checkpoints for whichever session picks up the work next.
 
@@ -36,7 +39,7 @@ An issue is never permanently assigned to an agent. A successful `claim_issue` c
 }
 ```
 
-The agent renews the lease while it works. Every mutation on the attempt requires the attempt ID and raw lease token; only a hash of the token is stored. If the heartbeats stop, the lease expires and a later claim can create a fresh attempt.
+The agent renews the lease while it works. Every mutation on the attempt requires the attempt ID and raw lease token; only a hash of the token is stored. If heartbeats stop, the lease expires and a later claim can create a fresh attempt.
 
 The database, rather than agent etiquette, enforces exclusivity:
 
@@ -119,11 +122,10 @@ No one reassigns the issue, and no stale status has to be repaired.
 
 Leases prevent duplicate active work, but they do not prevent every race.
 
-Meaningful issue updates require an `expected_version`. If another agent changed the issue after it was read, the update fails with `VERSION_CONFLICT` instead of overwriting newer state.
-
-Mutations can also carry an idempotency key. Repeating the same key and payload returns the original result; reusing the key for a different payload is rejected. This matters because agents retry after timeouts and ambiguous responses.
-
-Review requests pin an exact issue version and event position. If the target changes, the request becomes stale rather than approving a moving target.
+- **Optimistic versioning:** Meaningful issue updates require an `expected_version`. If another agent changed the issue after it was read, the update fails with `VERSION_CONFLICT` instead of overwriting newer state.
+- **Idempotency keys:** Mutations can carry an idempotency key. Repeating the same key and payload returns the original result; reusing the key for a different payload is rejected (`IDEMPOTENCY_CONFLICT`). This matters because agents retry after timeouts and ambiguous responses.
+- **Version-pinned reviews:** Review requests pin an exact issue version and event position. If the target changes, the request becomes stale rather than approving a moving target.
+- **Leased resource reservations:** Claims can atomically reserve files, directories, globs, or logical tokens (ports, migrations) so overlapping work fails fast before edits collide.
 
 ## Context size is part of the API contract
 
@@ -133,11 +135,11 @@ rhizome-mcp therefore uses compact projections and bounded responses:
 
 - `list_issues` omits descriptions and acceptance criteria. In the project's fixture, 100 issues are about 46 KB compact versus 582 KB with full bodies; an integration test keeps the compact response under 64 KB.
 - Graph queries exclude free-text bodies at the SQL layer and enforce a node limit.
-- Search returns bounded snippets rather than documents.
+- Search returns bounded snippets rather than full documents.
 - `get_changes` provides delta sync from a monotonic event ID.
-- `get_work_context` returns the curated package an agent needs to start one issue.
+- `get_work_context` and `rhizome://.../brief` resources return curated packages bounded to strict size limits.
 
-The API makes the cheap operation the default. An agent can fetch a full body when it has chosen the one item that matters.
+The API makes the cheap operation the default. An agent fetches a full body only when it has chosen the item that matters.
 
 ## Why SQLite
 
@@ -154,28 +156,26 @@ PRAGMA synchronous = NORMAL;
 
 WAL allows readers to continue during writes. Known-write operations use `BEGIN IMMEDIATE`, transactions stay short, and genuine `SQLITE_BUSY` or `SQLITE_LOCKED` failures retry the whole transaction with bounded backoff. The driver is pure Go (`modernc.org/sqlite`), so releases remain static, CGO-free binaries.
 
-The repository contains only a small project pointer. The database lives in the platform application-data directory and is never committed.
+The repository contains only a small project pointer (`.agent-tracker.json`). The database lives in the platform application-data directory and is never committed.
 
 ## Scope and tradeoffs
 
-rhizome-mcp currently exposes 43 MCP tools for issues, dependency graphs, comments, decisions, attempts, resource reservations, reviews, workflow gates, search, context assembly, and logical import/export. Stdio is the primary transport; an optional loopback-only HTTP transport is available for local clients.
+rhizome-mcp exposes 44 MCP tools for issues, dependency graphs, comments, decisions, attempts, resource reservations, reviews, workflow gates, search, context assembly, and logical import/export. Stdio is the primary transport; an optional loopback-only HTTP transport is available for local clients, and `rhizome-mcp board` provides terminal, static HTML, and loopback live inspection without any background daemon.
 
 The narrow scope is intentional:
 
 - It has no accounts, permissions, hosted sync, or remote collaboration.
 - SQLite permits one writer at a time, so write transactions must remain short.
-- MCP clients differ in how reliably they follow a claim/checkpoint/finish workflow; the server can enforce invariants, but not force a client to call the right tool.
+- MCP clients differ in how reliably they follow a claim/checkpoint/finish workflow; the server can enforce invariants, not force a client to call the right tool.
 - A hosted tracker may still be the source of truth for product planning and human collaboration.
 
-Compared with a `TODO.md`, this adds atomic claims and crash recovery. Compared with a hosted tracker wrapper, it adds leases and attempt history but gives up shared remote access. Compared with a memory or knowledge-graph server, it models execution rather than general facts. These systems can be complementary.
+Compared with a `TODO.md`, this adds atomic claims and crash recovery. Compared with a hosted tracker wrapper, it adds leases and attempt history while giving up shared remote access. Compared with a memory or knowledge-graph server, it models execution rather than general facts. These systems can be complementary.
 
 ## Dogfooding it
 
 The rhizome-mcp backlog itself lives in rhizome-mcp. Agents used it to implement the SQLite concurrency layer, review workflow, publishing pipelines, and VS Code extension.
 
 That has exercised both clean handoffs and less flattering paths: context-limit interruptions, expired leases, concurrent claims, process crashes, stale review targets, and retries after ambiguous failures. The integration suite includes real multi-process claim races and crash/restart tests against one shared SQLite data root.
-
-Dogfooding also exposed bugs that a design document did not: a bundled-binary resolution path that reported success instead of failing, validation errors naming the wrong field, and a board view trying to open a temporary file blocked by editor trust rules.
 
 ## Try it
 
@@ -192,16 +192,14 @@ In Claude Code, a plugin installs the server and the workflow skills together:
 /plugin install rhizome-mcp@rhizome
 ```
 
-Or install the binary and connect a client:
+Or install the binary and connect any of the 8 supported clients:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Odrin/rhizome-mcp/main/scripts/install.sh | sh
 rhizome-mcp init
-rhizome-mcp connect claude   # or: codex | vscode | json
+rhizome-mcp connect claude   # or: codex | vscode | cursor | windsurf | zed | gemini | json
 ```
 
-There is also a [VS Code extension](https://marketplace.visualstudio.com/items?itemName=odrin.rhizome-mcp) that bundles the binary and registers the MCP server.
+There is also a [VS Code extension](https://marketplace.visualstudio.com/items?itemName=odrin.rhizome-mcp) that bundles the binary and registers the MCP server automatically.
 
-Source, documentation, and the full tool contract are at [github.com/Odrin/rhizome-mcp](https://github.com/Odrin/rhizome-mcp). The README has 30-second recordings of the lease-expiry, reservation-conflict, and stale-review flows, generated from real server output by a scripted [demo harness](https://github.com/Odrin/rhizome-mcp/tree/main/demo). The project is Apache-2.0.
-
-I would especially value reports from people running multiple Copilot, Claude Code, Codex, or other MCP sessions against one repository. I am curious where clients fail to follow the workflow, which coordination failures the lease model misses, and whether the context responses are compact enough in larger real projects.
+See the [Quick start](/rhizome-mcp/quick-start/) to get running in two minutes, [How rhizome-mcp compares](/rhizome-mcp/compare/) for mechanism-level tradeoffs against other trackers, or the [source repository on GitHub](https://github.com/Odrin/rhizome-mcp).
