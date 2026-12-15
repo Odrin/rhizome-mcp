@@ -361,6 +361,9 @@ func TestSkillLegacyRawParamDispatch(t *testing.T) {
 			payload[key] = value
 		}
 		response := post(t, payload)
+		if result, ok := response["result"]; ok && result != nil {
+			t.Fatalf("legacy %s params = %#v, unexpectedly returned data = %#v", method, params, result)
+		}
 		rpcError, ok := response["error"].(map[string]any)
 		if !ok || rpcError["code"] != float64(jsonrpc.CodeMethodNotFound) {
 			t.Fatalf("legacy %s params = %#v, result = %#v", method, params, response)
@@ -370,6 +373,43 @@ func TestSkillLegacyRawParamDispatch(t *testing.T) {
 	for _, method := range []string{"skills/list", "skills/get"} {
 		assertMethodNotFound(t, method, nil)
 		assertMethodNotFound(t, method, map[string]any{"params": nil})
+	}
+
+	modernMeta := map[string]any{
+		sdkmcp.MetaKeyProtocolVersion:    "2026-07-28",
+		sdkmcp.MetaKeyClientCapabilities: map[string]any{},
+	}
+	for _, method := range []string{"skills/list", "skills/get"} {
+		for _, key := range []string{"_META", "_Meta"} {
+			assertMethodNotFound(t, method, map[string]any{
+				"params": map[string]any{key: modernMeta, "uri": "skill://rhizome-task-workflow/SKILL.md"},
+			})
+		}
+		for _, meta := range []any{
+			float64(42),
+			true,
+			"modern",
+			[]any{"modern"},
+			nil,
+		} {
+			assertMethodNotFound(t, method, map[string]any{
+				"params": map[string]any{"_meta": meta},
+			})
+		}
+	}
+
+	resourceRead := post(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      202,
+		"method":  "resources/read",
+		"params": map[string]any{
+			"_META": modernMeta,
+			"uri":   "skill://rhizome-task-workflow/SKILL.md",
+		},
+	})
+	rpcError, ok := resourceRead["error"].(map[string]any)
+	if !ok || rpcError["code"] != float64(jsonrpc.CodeInvalidParams) {
+		t.Fatalf("legacy resources/read with aliased metadata result = %#v", resourceRead)
 	}
 
 	for _, cursor := range []any{float64(1), true, map[string]any{"next": "page"}, []any{"next"}} {
@@ -575,7 +615,7 @@ func TestSkillModernRawMetadataWithoutClientInfo(t *testing.T) {
 			}, true)
 			rpcError, ok := invalid["error"].(map[string]any)
 			if !ok || rpcError["code"] != float64(jsonrpc.CodeInvalidParams) {
-				t.Fatalf("modern %s params without metadata = %#v, result = %#v", method, params, invalid)
+				t.Fatalf("modern %s top-level params without metadata = %#v, result = %#v", method, params, invalid)
 			}
 		}
 	}
@@ -648,13 +688,37 @@ func TestSkillModernRawMetadataWithoutClientInfo(t *testing.T) {
 		t.Fatalf("skills/list with absent cursor result = %#v", listedAbsent)
 	}
 
+	listedAliasedCursor := post(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      8,
+		"method":  "skills/list",
+		"params":  map[string]any{"_meta": modernMeta, "Cursor": "next"},
+	})
+	if _, ok := listedAliasedCursor["result"].(map[string]any); !ok {
+		t.Fatalf("skills/list with aliased cursor result = %#v", listedAliasedCursor)
+	}
+
+	aliasedURI := post(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      9,
+		"method":  "skills/get",
+		"params": map[string]any{
+			"_meta": modernMeta,
+			"URI":   "skill://rhizome-task-workflow/SKILL.md",
+		},
+	}, true)
+	rpcError, ok := aliasedURI["error"].(map[string]any)
+	if !ok || rpcError["code"] != float64(jsonrpc.CodeInvalidParams) {
+		t.Fatalf("modern skills/get with aliased URI result = %#v", aliasedURI)
+	}
+
 	unknownGet := post(t, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      7,
 		"method":  "skills/get",
 		"params":  map[string]any{"_meta": modernMeta, "uri": "skill://unknown/SKILL.md"},
 	}, true)
-	rpcError, ok := unknownGet["error"].(map[string]any)
+	rpcError, ok = unknownGet["error"].(map[string]any)
 	if !ok || rpcError["code"] != float64(jsonrpc.CodeInvalidParams) {
 		t.Fatalf("modern unknown skills/get result = %#v", unknownGet)
 	}

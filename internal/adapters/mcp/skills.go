@@ -34,12 +34,15 @@ func (p *skillsListParams) UnmarshalJSON(data []byte) error {
 		*p = skillsListParams{}
 		return nil
 	}
-	type plain skillsListParams
-	var decoded plain
-	if err := json.Unmarshal(data, &decoded); err != nil {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(data, &object); err != nil {
 		return err
 	}
-	*p = skillsListParams(decoded)
+	*p = skillsListParams{}
+	if cursor, ok := object["cursor"]; ok {
+		p.Cursor = cursor
+	}
+	p.SetMeta(decodeSkillsMeta(object))
 	return nil
 }
 
@@ -49,13 +52,32 @@ func (p *skillsGetParams) UnmarshalJSON(data []byte) error {
 		*p = skillsGetParams{}
 		return nil
 	}
-	type plain skillsGetParams
-	var decoded plain
-	if err := json.Unmarshal(data, &decoded); err != nil {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(data, &object); err != nil {
 		return err
 	}
-	*p = skillsGetParams(decoded)
+	*p = skillsGetParams{}
+	if uri, ok := object["uri"]; ok {
+		p.URI = uri
+	}
+	p.SetMeta(decodeSkillsMeta(object))
 	return nil
+}
+
+func decodeSkillsMeta(object map[string]json.RawMessage) map[string]any {
+	raw, ok := object["_meta"]
+	if !ok {
+		return nil
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		return nil
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(raw, &meta); err != nil || meta == nil {
+		return nil
+	}
+	return meta
 }
 
 type skillsListResult struct {
