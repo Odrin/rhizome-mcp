@@ -589,6 +589,10 @@ func newMCPServer(cfg *config.Config, router projectrouting.ProjectRouter) (*mcp
 	if router == nil {
 		return nil, errors.New("project router is required")
 	}
+	skillsFS, err := embeddedSkillsFS()
+	if err != nil {
+		return nil, fmt.Errorf("embedded skills catalog could not be loaded: %w", err)
+	}
 	exportDirectory := ""
 	if rootedRouter, ok := router.(interface{ DataRoot() string }); ok {
 		exportDirectory = filepath.Join(rootedRouter.DataRoot(), "exports")
@@ -602,6 +606,7 @@ func newMCPServer(cfg *config.Config, router projectrouting.ProjectRouter) (*mcp
 		Toolsets:        cfg.Toolsets,
 		ContentMode:     cfg.ContentMode,
 		ExportDirectory: exportDirectory,
+		SkillsFS:        skillsFS,
 	})
 }
 

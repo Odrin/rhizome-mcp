@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"strings"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -38,6 +39,7 @@ type Options struct {
 	ServerVersion   string
 	ConfigVersion   int
 	ExportDirectory string
+	SkillsFS        fs.FS
 	// ToolProfile selects which capability groups of the tool catalog this
 	// server instance advertises. Blank defaults to domain.ToolProfileFull.
 	// Mutually exclusive with Toolsets.
@@ -129,6 +131,14 @@ func NewServer(options Options) (*Server, error) {
 			return nil, err
 		}
 	}
+	var skillCatalog *SkillCatalog
+	if options.SkillsFS != nil {
+		var err error
+		skillCatalog, err = NewSkillCatalog(options.SkillsFS)
+		if err != nil {
+			return nil, fmt.Errorf("skill catalog could not be initialized: %w", err)
+		}
+	}
 	adapter := &adapter{
 		router:        options.ProjectRouter,
 		services:      services,
@@ -139,17 +149,27 @@ func NewServer(options Options) (*Server, error) {
 		contentMode:   contentMode,
 		exports:       exports,
 	}
+	capabilities := &sdkmcp.ServerCapabilities{
+		Tools:     &sdkmcp.ToolCapabilities{},
+		Resources: &sdkmcp.ResourceCapabilities{},
+	}
+	if skillCatalog != nil {
+		capabilities.AddExtension(skillsExtensionName, nil)
+	}
 	server := sdkmcp.NewServer(
 		&sdkmcp.Implementation{Name: options.ServerName, Version: options.ServerVersion},
 		&sdkmcp.ServerOptions{
-			Capabilities: &sdkmcp.ServerCapabilities{
-				Tools:     &sdkmcp.ToolCapabilities{},
-				Resources: &sdkmcp.ResourceCapabilities{},
-			},
+			Capabilities: capabilities,
 			Instructions: initializeInstructions,
 		},
 	)
 	server.AddReceivingMiddleware(adapter.credentialValidationMiddleware)
+	if skillCatalog != nil {
+		if err := registerSkills(server, skillCatalog); err != nil {
+			return nil, err
+		}
+		server.AddReceivingMiddleware(skillsReceivingMiddleware(skillCatalog))
+	}
 	adapter.register(server)
 	registerGuides(server)
 	registerContextResources(server, adapter)

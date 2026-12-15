@@ -2845,14 +2845,13 @@ Every context pack enforces a strict `MaxContextPackBytes = 16384` (16 KiB) seri
 - **Missing default project on `rhizome://issues/{issue_id}/brief`:** returns JSON-RPC `-32602` reporting `code: "PROJECT_REQUIRED"` and explaining that no default project is configured.
 - **Archived issues (`archived_at != null`):** never return a brief payload; reading either issue-brief template for an archived issue returns JSON-RPC `-32602` explicitly naming `archived`, `issue_id`, and `data.code: "ISSUE_ARCHIVED"`.
 
-## 15. Planned Skills extension
+## 15. Skills extension
 
-This section specifies intended behavior; it is not an announcement that the
-extension has been implemented. The normative contract is the
+The implemented normative contract is the
 [Skills extension](https://github.com/modelcontextprotocol/ext-skills/blob/main/specification/beta/skills.mdx)
 and the [Agent Skills specification](https://agentskills.io/specification).
 
-For MCP `2026-07-28`, `server/discover` will advertise both the resources
+For MCP `2026-07-28`, `server/discover` advertises both the resources
 capability and `"io.modelcontextprotocol/skills": {}` in `extensions`.
 The empty settings object does not advertise the optional directory-read
 method. Requests use the protocol's required `params._meta`. See the
@@ -2862,13 +2861,13 @@ and Streamable HTTP, independently of tool profile or toolset; public skill
 content does not grant tool permissions. `clientInfo` is optional and its
 absence must not prevent use of Skills.
 
-`skills/list` will return a single page, sorted by URI, containing exactly
+`skills/list` returns a single page, sorted by URI, containing exactly
 these entries under `skills`, with no `nextCursor`:
 
 - `skill://rhizome-execution-plan/SKILL.md`
 - `skill://rhizome-task-workflow/SKILL.md`
 
-`skills/get` will accept either exact entry URI and return the same complete
+`skills/get` accepts either exact entry URI and returns the same complete
 entry under `skill`, without requiring an earlier list. Each entry contains
 its URI, every authored YAML frontmatter field, and a complete `resources`
 array sorted by URI. Each file appears once with its URI, raw-byte `size`,
@@ -2884,7 +2883,7 @@ URI, or a `skills/get` URI other than an entry's `SKILL.md` is JSON-RPC
 `-32602`. Internal errors are `-32603` without local filesystem paths.
 Matching is against exact approved URIs, not normalized filesystem paths.
 
-The binary will embed only the two canonical public skills and their
+The binary embeds only the two canonical public skills and their
 supporting files. `rhizome-release` is excluded. The existing guide source,
 generated workflow references and plugin synchronization remain unchanged.
 The server does not execute scripts, discover files at runtime, acquire a

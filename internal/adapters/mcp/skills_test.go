@@ -1,0 +1,513 @@
+package mcp_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"testing"
+	"testing/fstest"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	mcpadapter "rhizome-mcp/internal/adapters/mcp"
+)
+
+type testSkillsListParams struct {
+	sdkmcp.ParamsBase
+	Cursor string `json:"cursor,omitempty"`
+}
+
+type testSkillsListResult struct {
+	sdkmcp.ResultBase
+	sdkmcp.Cacheable
+	ResultType string             `json:"resultType"`
+	Skills     []mcpadapter.Skill `json:"skills"`
+}
+
+type testSkillsGetParams struct {
+	sdkmcp.ParamsBase
+	URI string `json:"uri"`
+}
+
+type testSkillsGetResult struct {
+	sdkmcp.ResultBase
+	sdkmcp.Cacheable
+	ResultType string           `json:"resultType"`
+	Skill      mcpadapter.Skill `json:"skill"`
+}
+
+func skillTestConnection(t *testing.T, options mcpadapter.Options, protocol string, impl *sdkmcp.Implementation) (*sdkmcp.ClientSession, func()) {
+	t.Helper()
+	server, err := mcpadapter.NewServer(options)
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+	if impl == nil {
+		impl = &sdkmcp.Implementation{Name: "skill-test-client", Version: "test"}
+	}
+	serverTransport, clientTransport := sdkmcp.NewInMemoryTransports()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- server.Run(ctx, serverTransport) }()
+
+	client := sdkmcp.NewClient(impl, nil)
+	if err := sdkmcp.AddSendingCustomMethod[*testSkillsListParams, *testSkillsListResult](client, "skills/list"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sdkmcp.AddSendingCustomMethod[*testSkillsGetParams, *testSkillsGetResult](client, "skills/get"); err != nil {
+		t.Fatal(err)
+	}
+	sessionOptions := &sdkmcp.ClientSessionOptions{}
+	if protocol != "" {
+		sessionOptions.ProtocolVersion = protocol
+	}
+	session, err := client.Connect(context.Background(), clientTransport, sessionOptions)
+	if err != nil {
+		cancel()
+		t.Fatalf("client.Connect() error = %v", err)
+	}
+	cleanup := func() {
+		_ = session.Close()
+		cancel()
+		<-done
+	}
+	return session, cleanup
+}
+
+func skillTestFixture() fstest.MapFS {
+	return fstest.MapFS{
+		"rhizome-task-workflow/SKILL.md":                          &fstest.MapFile{Data: []byte("---\nname: rhizome-task-workflow\ndescription: \"Task workflow\"\nargument-hint: \"Describe the task\"\n---\n")},
+		"rhizome-task-workflow/references/agent-workflow.md":      &fstest.MapFile{Data: []byte("# Agent\n")},
+		"rhizome-task-workflow/references/issue-lifecycle.md":     &fstest.MapFile{Data: []byte("# Lifecycle\n")},
+		"rhizome-task-workflow/references/multi-agent-handoff.md": &fstest.MapFile{Data: []byte("# Handoff\n")},
+		"rhizome-execution-plan/SKILL.md":                         &fstest.MapFile{Data: []byte("---\nname: rhizome-execution-plan\ndescription: \"Execution plan\"\nargument-hint: \"Plan scope\"\n---\n")},
+		"rhizome-execution-plan/references/execution-note.md":     &fstest.MapFile{Data: []byte("# Notes\n")},
+		"rhizome-execution-plan/references/plan-map.md":           &fstest.MapFile{Data: []byte("# Map\n")},
+		"rhizome-execution-plan/references/routing.md":            &fstest.MapFile{Data: []byte("# Routing\n")},
+		"rhizome-execution-plan/scripts/plan_snapshot.py":         &fstest.MapFile{Data: []byte("#!/usr/bin/env python3\n")},
+	}
+}
+
+func skillRPCErrorCode(t *testing.T, err error) int64 {
+	t.Helper()
+	var rpcErr *jsonrpc.Error
+	if !errors.As(err, &rpcErr) {
+		t.Fatalf("error = %T %v, want *jsonrpc.Error", err, err)
+	}
+	return rpcErr.Code
+}
+
+func TestSkillModernCatalogAndResourceRead(t *testing.T) {
+	db, fakeSource := openDatabase(t, filepath.Join(t.TempDir(), "skills.db"))
+	defer db.Close(context.Background())
+	options := composeServices(t, db, fakeSource)
+	options.SkillsFS = skillTestFixture()
+
+	client, cleanup := skillTestConnection(t, options, "2026-07-28", nil)
+	defer cleanup()
+	ctx := context.Background()
+
+	discover, err := client.Discover(ctx, &sdkmcp.DiscoverParams{})
+	if err != nil {
+		t.Fatalf("Discover() error = %v", err)
+	}
+	if discover.Capabilities == nil || discover.Capabilities.Resources == nil {
+		t.Fatalf("discover capabilities = %#v, want resources", discover.Capabilities)
+	}
+	settings, ok := discover.Capabilities.Extensions[skillsExtensionNameForTest]
+	if !ok {
+		t.Fatalf("discover extensions = %#v, missing Skills", discover.Capabilities.Extensions)
+	}
+	object, ok := settings.(map[string]any)
+	if !ok || len(object) != 0 {
+		t.Fatalf("Skills settings = %#v, want empty object", settings)
+	}
+
+	getURI := "skill://rhizome-task-workflow/SKILL.md"
+	gotGet, err := sdkmcp.CallCustomMethod[*testSkillsGetParams, *testSkillsGetResult](ctx, client, "skills/get", &testSkillsGetParams{URI: getURI})
+	if err != nil {
+		t.Fatalf("skills/get before list error = %v", err)
+	}
+	if gotGet.ResultType != "complete" || gotGet.TTLMs != 0 || gotGet.CacheScope != "public" {
+		t.Fatalf("skills/get cache/result = type %q ttl %d scope %q", gotGet.ResultType, gotGet.TTLMs, gotGet.CacheScope)
+	}
+
+	gotList, err := sdkmcp.CallCustomMethod[*testSkillsListParams, *testSkillsListResult](ctx, client, "skills/list", &testSkillsListParams{})
+	if err != nil {
+		t.Fatalf("skills/list error = %v", err)
+	}
+	if gotList.ResultType != "complete" || gotList.TTLMs != 0 || gotList.CacheScope != "public" {
+		t.Fatalf("skills/list cache/result = type %q ttl %d scope %q", gotList.ResultType, gotList.TTLMs, gotList.CacheScope)
+	}
+	if len(gotList.Skills) != 2 {
+		t.Fatalf("skills/list returned %d skills, want 2", len(gotList.Skills))
+	}
+	if gotList.Skills[0].URI >= gotList.Skills[1].URI {
+		t.Fatalf("skills/list is not sorted: %q then %q", gotList.Skills[0].URI, gotList.Skills[1].URI)
+	}
+	var listedGet *mcpadapter.Skill
+	for i := range gotList.Skills {
+		if gotList.Skills[i].URI == getURI {
+			listedGet = &gotList.Skills[i]
+			break
+		}
+	}
+	if listedGet == nil {
+		t.Fatalf("skills/list missing %q", getURI)
+	}
+	if !reflect.DeepEqual(*listedGet, gotGet.Skill) {
+		t.Fatalf("list/get entries differ:\nlist=%#v\nget=%#v", *listedGet, gotGet.Skill)
+	}
+
+	knownURI := "skill://rhizome-task-workflow/references/agent-workflow.md"
+	read, err := client.ReadResource(ctx, &sdkmcp.ReadResourceParams{URI: knownURI})
+	if err != nil {
+		t.Fatalf("ReadResource(%q) error = %v", knownURI, err)
+	}
+	if read.TTLMs != 0 || read.CacheScope != "public" {
+		t.Fatalf("read cache = ttl %d scope %q", read.TTLMs, read.CacheScope)
+	}
+	if len(read.Contents) != 1 {
+		t.Fatalf("read contents = %d, want 1", len(read.Contents))
+	}
+	content := read.Contents[0]
+	if content.URI != knownURI || content.MIMEType != "text/markdown" || content.Text != "# Agent\n" {
+		t.Fatalf("read content = %#v", content)
+	}
+
+	for _, params := range []*testSkillsGetParams{
+		{URI: "skill://rhizome-task-workflow/references/agent-workflow.md"},
+		{URI: "skill://rhizome-task-workflow/SKILL.md/extra"},
+		{URI: "skill://rhizome-task-workflow/../rhizome-task-workflow/SKILL.md"},
+		{URI: "skill://rhizome-task-workflow/%53KILL.md"},
+		{URI: "skill://"},
+	} {
+		_, err := sdkmcp.CallCustomMethod[*testSkillsGetParams, *testSkillsGetResult](ctx, client, "skills/get", params)
+		if code := skillRPCErrorCode(t, err); code != jsonrpc.CodeInvalidParams {
+			t.Errorf("skills/get %q code = %d, want %d", params.URI, code, jsonrpc.CodeInvalidParams)
+		}
+	}
+
+	_, err = sdkmcp.CallCustomMethod[*testSkillsListParams, *testSkillsListResult](ctx, client, "skills/list", &testSkillsListParams{Cursor: "next"})
+	if code := skillRPCErrorCode(t, err); code != jsonrpc.CodeInvalidParams {
+		t.Errorf("skills/list cursor code = %d, want %d", code, jsonrpc.CodeInvalidParams)
+	}
+
+	for _, uri := range []string{
+		"skill://rhizome-task-workflow/references/unknown.md",
+		"skill://rhizome-task-workflow/SKILL.md/extra",
+		"skill://rhizome-task-workflow/../rhizome-task-workflow/SKILL.md",
+		"skill://rhizome-task-workflow/%53KILL.md",
+		"skill://",
+	} {
+		_, err := client.ReadResource(ctx, &sdkmcp.ReadResourceParams{URI: uri})
+		if code := skillRPCErrorCode(t, err); code != jsonrpc.CodeInvalidParams {
+			t.Errorf("ReadResource(%q) code = %d, want %d", uri, code, jsonrpc.CodeInvalidParams)
+		}
+	}
+
+	resources, err := client.ListResources(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListResources() error = %v", err)
+	}
+	if len(resources.Resources) != 3 {
+		t.Fatalf("ListResources() returned %d resources, want 3", len(resources.Resources))
+	}
+	templates, err := client.ListResourceTemplates(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListResourceTemplates() error = %v", err)
+	}
+	if len(templates.ResourceTemplates) != 3 {
+		t.Fatalf("ListResourceTemplates() returned %d templates, want 3", len(templates.ResourceTemplates))
+	}
+	tools, err := client.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools() error = %v", err)
+	}
+	if len(tools.Tools) == 0 {
+		t.Fatal("ListTools() returned no tools")
+	}
+}
+
+const skillsExtensionNameForTest = "io.modelcontextprotocol/skills"
+
+func TestSkillLegacyInitializeAndMethods(t *testing.T) {
+	db, fakeSource := openDatabase(t, filepath.Join(t.TempDir(), "skills-legacy.db"))
+	defer db.Close(context.Background())
+	options := composeServices(t, db, fakeSource)
+	options.SkillsFS = skillTestFixture()
+
+	client, cleanup := skillTestConnection(t, options, "2025-11-25", &sdkmcp.Implementation{Name: "legacy-client", Version: "test"})
+	defer cleanup()
+	ctx := context.Background()
+
+	init := client.InitializeResult()
+	if init == nil || init.Capabilities == nil {
+		t.Fatal("legacy InitializeResult missing capabilities")
+	}
+	if _, ok := init.Capabilities.Extensions[skillsExtensionNameForTest]; ok {
+		t.Fatalf("legacy capabilities include Skills: %#v", init.Capabilities.Extensions)
+	}
+
+	_, err := sdkmcp.CallCustomMethod[*testSkillsListParams, *testSkillsListResult](ctx, client, "skills/list", &testSkillsListParams{})
+	if code := skillRPCErrorCode(t, err); code != jsonrpc.CodeMethodNotFound {
+		t.Errorf("legacy skills/list code = %d, want %d", code, jsonrpc.CodeMethodNotFound)
+	}
+	_, err = sdkmcp.CallCustomMethod[*testSkillsGetParams, *testSkillsGetResult](ctx, client, "skills/get", &testSkillsGetParams{URI: "skill://rhizome-task-workflow/SKILL.md"})
+	if code := skillRPCErrorCode(t, err); code != jsonrpc.CodeMethodNotFound {
+		t.Errorf("legacy skills/get code = %d, want %d", code, jsonrpc.CodeMethodNotFound)
+	}
+	_, err = client.ReadResource(ctx, &sdkmcp.ReadResourceParams{URI: "skill://rhizome-task-workflow/SKILL.md"})
+	if code := skillRPCErrorCode(t, err); code != jsonrpc.CodeInvalidParams {
+		t.Errorf("legacy skill read code = %d, want %d", code, jsonrpc.CodeInvalidParams)
+	}
+}
+
+func TestSkillProfileDoesNotGrantDisabledTools(t *testing.T) {
+	db, fakeSource := openDatabase(t, filepath.Join(t.TempDir(), "skills-profile.db"))
+	defer db.Close(context.Background())
+	for _, test := range []struct {
+		name, profile, toolsets, disabledTool string
+	}{
+		{name: "full"},
+		{name: "read-only", profile: "read-only", disabledTool: "create_issue"},
+		{name: "issues toolset", toolsets: "issues", disabledTool: "get_changes"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			options := composeServices(t, db, fakeSource)
+			options.ToolProfile = test.profile
+			options.Toolsets = test.toolsets
+			baseline, stopBaseline := skillTestConnection(t, options, "2026-07-28", nil)
+			defer stopBaseline()
+			options.SkillsFS = skillTestFixture()
+			client, cleanup := skillTestConnection(t, options, "2026-07-28", nil)
+			defer cleanup()
+			ctx := context.Background()
+
+			list, err := sdkmcp.CallCustomMethod[*testSkillsListParams, *testSkillsListResult](ctx, client, "skills/list", &testSkillsListParams{})
+			if err != nil || len(list.Skills) != 2 {
+				t.Fatalf("skills/list = %#v, error = %v", list, err)
+			}
+			if got, want := skillTestInventory(t, client), skillTestInventory(t, baseline); !reflect.DeepEqual(got, want) {
+				t.Fatalf("Skills changed tools or resource inventory:\ngot %v\nwant %v", got, want)
+			}
+			if test.disabledTool != "" {
+				_, err := client.CallTool(ctx, &sdkmcp.CallToolParams{Name: test.disabledTool, Arguments: map[string]any{}})
+				if err == nil {
+					t.Fatalf("disabled tool %q is callable", test.disabledTool)
+				}
+			}
+		})
+	}
+}
+
+func skillTestInventory(t *testing.T, client *sdkmcp.ClientSession) []string {
+	t.Helper()
+	ctx := context.Background()
+	tools, err := client.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resources, err := client.ListResources(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	templates, err := client.ListResourceTemplates(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inventory []string
+	for _, tool := range tools.Tools {
+		inventory = append(inventory, "tool:"+tool.Name)
+	}
+	for _, resource := range resources.Resources {
+		inventory = append(inventory, "resource:"+resource.URI)
+	}
+	for _, template := range templates.ResourceTemplates {
+		inventory = append(inventory, "template:"+template.URITemplate)
+	}
+	sort.Strings(inventory)
+	return inventory
+}
+
+func TestSkillSuppliedInvalidFSFailsConstruction(t *testing.T) {
+	db, fakeSource := openDatabase(t, filepath.Join(t.TempDir(), "skills-invalid.db"))
+	defer db.Close(context.Background())
+	options := composeServices(t, db, fakeSource)
+	options.SkillsFS = fstest.MapFS{
+		"rhizome-task-workflow/SKILL.md": &fstest.MapFile{Data: []byte("missing approved assets")},
+	}
+	if _, err := mcpadapter.NewServer(options); err == nil {
+		t.Fatal("NewServer() accepted invalid SkillsFS")
+	}
+}
+
+func TestSkillModernRawMetadataWithoutClientInfo(t *testing.T) {
+	db, fakeSource := openDatabase(t, filepath.Join(t.TempDir(), "skills-raw.db"))
+	defer db.Close(context.Background())
+	options := composeServices(t, db, fakeSource)
+	options.SkillsFS = skillTestFixture()
+
+	server, err := mcpadapter.NewServer(options)
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+	handler := sdkmcp.NewStreamableHTTPHandler(func(*http.Request) *sdkmcp.Server {
+		return server.SDKServer()
+	}, &sdkmcp.StreamableHTTPOptions{JSONResponse: true, Stateless: true})
+	httpServer := httptest.NewServer(handler)
+	defer httpServer.Close()
+
+	post := func(t *testing.T, payload map[string]any, allowError ...bool) map[string]any {
+		t.Helper()
+		body, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request, err := http.NewRequest(http.MethodPost, httpServer.URL, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Accept", "application/json, text/event-stream")
+		request.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+		if method, ok := payload["method"].(string); ok {
+			request.Header.Set("Mcp-Method", method)
+			if method == "resources/read" {
+				if params, ok := payload["params"].(map[string]any); ok {
+					if uri, ok := params["uri"].(string); ok {
+						request.Header.Set("Mcp-Name", uri)
+					}
+				}
+			}
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		raw, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.StatusCode != http.StatusOK && !(len(allowError) > 0 && allowError[0] && response.StatusCode == http.StatusNotFound) {
+			t.Fatalf("HTTP status = %d, body = %s", response.StatusCode, raw)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("decode response: %v; body = %s", err, raw)
+		}
+		if rpcError, ok := decoded["error"]; ok && (len(allowError) == 0 || !allowError[0]) {
+			t.Fatalf("JSON-RPC error = %#v", rpcError)
+		}
+		return decoded
+	}
+
+	modernMeta := map[string]any{
+		sdkmcp.MetaKeyProtocolVersion:    "2026-07-28",
+		sdkmcp.MetaKeyClientCapabilities: map[string]any{},
+	}
+
+	discovered := post(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "server/discover",
+		"params":  map[string]any{"_meta": modernMeta},
+	})
+	discoverResult, ok := discovered["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("server/discover result = %#v", discovered)
+	}
+	capabilities, ok := discoverResult["capabilities"].(map[string]any)
+	if !ok {
+		t.Fatalf("server/discover capabilities = %#v", discoverResult["capabilities"])
+	}
+	if capabilities["resources"] == nil {
+		t.Fatalf("server/discover capabilities = %#v, missing resources", capabilities)
+	}
+	extensions, ok := capabilities["extensions"].(map[string]any)
+	if !ok {
+		t.Fatalf("server/discover extensions = %#v", capabilities["extensions"])
+	}
+	skillsSettings, ok := extensions[skillsExtensionNameForTest].(map[string]any)
+	if !ok || len(skillsSettings) != 0 {
+		t.Fatalf("server/discover Skills settings = %#v", extensions[skillsExtensionNameForTest])
+	}
+
+	directGet := post(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "skills/get",
+		"params":  map[string]any{"_meta": modernMeta, "uri": "skill://rhizome-task-workflow/SKILL.md"},
+	})
+	getResult, ok := directGet["result"].(map[string]any)
+	if !ok || getResult["resultType"] != "complete" || getResult["ttlMs"] != float64(0) || getResult["cacheScope"] != "public" {
+		t.Fatalf("skills/get result = %#v", directGet)
+	}
+
+	listed := post(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "skills/list",
+		"params":  map[string]any{"_meta": modernMeta, "cursor": ""},
+	})
+	listResult, ok := listed["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("skills/list result = %#v", listed)
+	}
+	if listResult["resultType"] != "complete" || listResult["ttlMs"] != float64(0) || listResult["cacheScope"] != "public" {
+		t.Fatalf("skills/list cache/result = %#v", listResult)
+	}
+	if _, ok := listResult["nextCursor"]; ok {
+		t.Fatalf("skills/list unexpectedly returned nextCursor: %#v", listResult)
+	}
+	skills, ok := listResult["skills"].([]any)
+	if !ok || len(skills) != 2 || !reflect.DeepEqual(skills[1], getResult["skill"]) {
+		t.Fatalf("skills/list and direct get differ: list=%#v get=%#v", listResult, getResult)
+	}
+
+	read := post(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "resources/read",
+		"params": map[string]any{
+			"_meta": modernMeta,
+			"uri":   "skill://rhizome-task-workflow/references/agent-workflow.md",
+		},
+	})
+	readResult, ok := read["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("resources/read result = %#v", read)
+	}
+	if readResult["resultType"] != "complete" || readResult["ttlMs"] != float64(0) || readResult["cacheScope"] != "public" {
+		t.Fatalf("resources/read cache/result = %#v", readResult)
+	}
+	contents, ok := readResult["contents"].([]any)
+	if !ok || len(contents) != 1 {
+		t.Fatalf("resources/read contents = %#v", readResult["contents"])
+	}
+	content, ok := contents[0].(map[string]any)
+	if !ok || content["uri"] != "skill://rhizome-task-workflow/references/agent-workflow.md" ||
+		content["mimeType"] != "text/markdown" || content["text"] != "# Agent\n" {
+		t.Fatalf("resources/read content = %#v", content)
+	}
+
+	directory := post(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "resources/directory/read",
+		"params":  map[string]any{"_meta": modernMeta, "uri": "skill://rhizome-task-workflow"},
+	}, true)
+	rpcError, ok := directory["error"].(map[string]any)
+	if !ok || rpcError["code"] != float64(jsonrpc.CodeMethodNotFound) {
+		t.Fatalf("unsupported directory read result = %#v", directory)
+	}
+}
