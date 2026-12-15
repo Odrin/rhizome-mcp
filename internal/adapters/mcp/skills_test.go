@@ -1,6 +1,7 @@
 package mcp_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"testing"
 	"testing/fstest"
 
@@ -432,6 +434,169 @@ func TestSkillLegacyRawParamDispatch(t *testing.T) {
 	})
 	if ping["result"] == nil {
 		t.Fatalf("legacy ping after skill calls = %#v", ping)
+	}
+}
+
+func TestSkillDuplicateMetaRawWire(t *testing.T) {
+	db, fakeSource := openDatabase(t, filepath.Join(t.TempDir(), "skills-duplicate-meta.db"))
+	defer db.Close(context.Background())
+	options := composeServices(t, db, fakeSource)
+	options.SkillsFS = skillTestFixture()
+
+	server, err := mcpadapter.NewServer(options)
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	clientToServerReader, clientToServerWriter := io.Pipe()
+	serverToClientReader, serverToClientWriter := io.Pipe()
+	serverTransport := &sdkmcp.IOTransport{
+		Reader: clientToServerReader,
+		Writer: serverToClientWriter,
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- server.Run(ctx, serverTransport)
+	}()
+	t.Cleanup(func() {
+		_ = clientToServerWriter.Close()
+		_ = serverToClientReader.Close()
+		cancel()
+		<-done
+	})
+
+	responseReader := bufio.NewReader(serverToClientReader)
+	writeLine := func(t *testing.T, line string) {
+		t.Helper()
+		if _, err := io.WriteString(clientToServerWriter, line+"\n"); err != nil {
+			t.Fatalf("write raw JSON line: %v", err)
+		}
+	}
+	readResponse := func(t *testing.T) map[string]any {
+		t.Helper()
+		line, err := responseReader.ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read raw JSON line: %v", err)
+		}
+		var response map[string]any
+		if err := json.Unmarshal(line, &response); err != nil {
+			t.Fatalf("decode raw JSON response %q: %v", line, err)
+		}
+		return response
+	}
+
+	writeLine(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"legacy-duplicate-meta","version":"test"}}}`)
+	initialized := readResponse(t)
+	if initialized["result"] == nil {
+		t.Fatalf("initialize result = %#v", initialized)
+	}
+	writeLine(t, `{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}`)
+
+	assertMethodNotFound := func(t *testing.T, response map[string]any, method string) {
+		t.Helper()
+		if result, ok := response["result"]; ok && result != nil {
+			t.Fatalf("%s unexpectedly returned data = %#v", method, result)
+		}
+		rpcError, ok := response["error"].(map[string]any)
+		if !ok || rpcError["code"] != float64(jsonrpc.CodeMethodNotFound) {
+			t.Fatalf("%s result = %#v", method, response)
+		}
+	}
+
+	assertModernList := func(t *testing.T, response map[string]any) {
+		t.Helper()
+		result, ok := response["result"].(map[string]any)
+		if !ok || result["resultType"] != "complete" || result["ttlMs"] != float64(0) || result["cacheScope"] != "public" {
+			t.Fatalf("modern skills/list result = %#v", response)
+		}
+	}
+	assertModernGet := func(t *testing.T, response map[string]any) {
+		t.Helper()
+		result, ok := response["result"].(map[string]any)
+		if !ok || result["resultType"] != "complete" || result["ttlMs"] != float64(0) || result["cacheScope"] != "public" {
+			t.Fatalf("modern skills/get result = %#v", response)
+		}
+	}
+	assertLegacyResourceRead := func(t *testing.T, response map[string]any) {
+		t.Helper()
+		rpcError, ok := response["error"].(map[string]any)
+		if !ok || rpcError["code"] != float64(jsonrpc.CodeInvalidParams) {
+			t.Fatalf("legacy resources/read result = %#v", response)
+		}
+	}
+	assertModernResourceRead := func(t *testing.T, response map[string]any) {
+		t.Helper()
+		result, ok := response["result"].(map[string]any)
+		if !ok || result["resultType"] != "complete" || result["ttlMs"] != float64(0) || result["cacheScope"] != "public" {
+			t.Fatalf("modern resources/read result = %#v", response)
+		}
+	}
+
+	tests := []struct {
+		name       string
+		listParams string
+		getParams  string
+		readParams string
+		wantModern bool
+	}{
+		{
+			name:       "false_then_modern",
+			listParams: `"_meta":false,"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}`,
+			getParams:  `"_meta":false,"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"uri":"skill://rhizome-task-workflow/SKILL.md"`,
+			readParams: `"_meta":false,"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"uri":"skill://rhizome-task-workflow/references/agent-workflow.md"`,
+		},
+		{
+			name:       "split_across_duplicate_objects",
+			listParams: `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"_meta":{"io.modelcontextprotocol/clientCapabilities":{}}`,
+			getParams:  `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"_meta":{"io.modelcontextprotocol/clientCapabilities":{}},"uri":"skill://rhizome-task-workflow/SKILL.md"`,
+			readParams: `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"},"_meta":{"io.modelcontextprotocol/clientCapabilities":{}},"uri":"skill://rhizome-task-workflow/references/agent-workflow.md"`,
+			wantModern: true,
+		},
+		{
+			name:       "modern_then_empty",
+			listParams: `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"_meta":{}`,
+			getParams:  `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"_meta":{},"uri":"skill://rhizome-task-workflow/SKILL.md"`,
+			readParams: `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"_meta":{},"uri":"skill://rhizome-task-workflow/references/agent-workflow.md"`,
+			wantModern: true,
+		},
+		{
+			name:       "modern_then_false",
+			listParams: `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"_meta":false`,
+			getParams:  `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"_meta":false,"uri":"skill://rhizome-task-workflow/SKILL.md"`,
+			readParams: `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"_meta":false,"uri":"skill://rhizome-task-workflow/references/agent-workflow.md"`,
+		},
+	}
+
+	id := 100
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			id++
+			writeLine(t, `{"jsonrpc":"2.0","id":`+strconv.Itoa(id)+`,"method":"skills/list","params":{`+test.listParams+`}}`)
+			listResponse := readResponse(t)
+			id++
+			writeLine(t, `{"jsonrpc":"2.0","id":`+strconv.Itoa(id)+`,"method":"skills/get","params":{`+test.getParams+`}}`)
+			getResponse := readResponse(t)
+			id++
+			writeLine(t, `{"jsonrpc":"2.0","id":`+strconv.Itoa(id)+`,"method":"resources/read","params":{`+test.readParams+`}}`)
+			readResponseForTest := readResponse(t)
+
+			if test.wantModern {
+				assertModernList(t, listResponse)
+				assertModernGet(t, getResponse)
+				assertModernResourceRead(t, readResponseForTest)
+			} else {
+				assertMethodNotFound(t, listResponse, "skills/list")
+				assertMethodNotFound(t, getResponse, "skills/get")
+				assertLegacyResourceRead(t, readResponseForTest)
+			}
+		})
+	}
+
+	writeLine(t, `{"jsonrpc":"2.0","id":999,"method":"ping","params":{}}`)
+	ping := readResponse(t)
+	if ping["result"] == nil {
+		t.Fatalf("ping after duplicate _meta calls = %#v", ping)
 	}
 }
 

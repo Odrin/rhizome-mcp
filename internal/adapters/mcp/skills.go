@@ -10,6 +10,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+	segmentiojson "github.com/segmentio/encoding/json"
 )
 
 const (
@@ -42,7 +43,7 @@ func (p *skillsListParams) UnmarshalJSON(data []byte) error {
 	if cursor, ok := object["cursor"]; ok {
 		p.Cursor = cursor
 	}
-	p.SetMeta(decodeSkillsMeta(object))
+	p.SetMeta(decodeSkillsMeta(data))
 	return nil
 }
 
@@ -60,24 +61,20 @@ func (p *skillsGetParams) UnmarshalJSON(data []byte) error {
 	if uri, ok := object["uri"]; ok {
 		p.URI = uri
 	}
-	p.SetMeta(decodeSkillsMeta(object))
+	p.SetMeta(decodeSkillsMeta(data))
 	return nil
 }
 
-func decodeSkillsMeta(object map[string]json.RawMessage) map[string]any {
-	raw, ok := object["_meta"]
-	if !ok {
+func decodeSkillsMeta(data []byte) sdkmcp.Meta {
+	// Match the pinned SDK's metadata extraction: public Segmentio Parse,
+	// exact field names, and the SDK's anonymous Meta shape.
+	var extracted struct {
+		Meta sdkmcp.Meta `json:"_meta"`
+	}
+	if _, err := segmentiojson.Parse(data, &extracted, segmentiojson.DontMatchCaseInsensitiveStructFields); err != nil {
 		return nil
 	}
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || raw[0] != '{' {
-		return nil
-	}
-	var meta map[string]any
-	if err := json.Unmarshal(raw, &meta); err != nil || meta == nil {
-		return nil
-	}
-	return meta
+	return extracted.Meta
 }
 
 type skillsListResult struct {
