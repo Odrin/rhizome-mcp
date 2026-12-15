@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-15
+
+### Added
+
+- **Public Agent Skills over MCP** — On protocol `2026-07-28`, the server now advertises `io.modelcontextprotocol/skills` and exposes `skills/list`, `skills/get`, and exact-URI `resources/read` access to the embedded `rhizome-task-workflow` and `rhizome-execution-plan` skills. Entries preserve authored YAML frontmatter and sorted resource manifests with raw-byte sizes and `sha256:` digests; content is embedded deterministically in the binary, and no project, filesystem discovery, or script execution is performed. Modern requests require the exact Skills metadata key and protocol version, malformed or aliased URIs fail with `-32602`, and legacy clients receive the prior resource/tool behavior without the Skills capability. Restricted tool profiles still expose the public skills as content without enabling disabled tools.
+
+### Changed
+
+- **Execution planning works without an optional local script** — The planning skill now has an MCP-only fallback that pages live issue, graph, review, and work-context data, reports missing tools or incomplete evidence instead of assuming an empty queue, and treats the local `plan_snapshot.py` helper as an explicitly approved convenience rather than a server prerequisite. The server never executes the helper.
+
+- **Documentation now builds with Astro Starlight** — The project site migrated from Docsify/static Markdown to an Astro 7 + Starlight build, with generated `llms.txt` and `robots.txt`, content-link and asset verification, refreshed guides for v1.7.1, and updated GitHub Pages build/deploy wiring.
+
+### Internal
+
+- **Release and coverage CI runs match the current branch layout** — Release-gate workflow tests account for the real release job set, and badge publication moved away from the main branch's `.badges/` paths into its generated badge workflow, with documentation updated to match.
+
+- **Skills conformance is asserted over both transports** — Unit and 1,040-line stdio/HTTP integration coverage verify negotiation, exact protocol metadata and headers, capability gating, sorted single-page catalogs, exact-byte resource reads, SHA-256 manifests, legacy rejection, malformed inputs, profile/toolset independence, and bounded catalog validation (512 files, 16 MiB).
+
 ## [1.7.1] - 2026-12-09
 
 ### Fixed
