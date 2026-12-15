@@ -22,18 +22,46 @@ its Execution notes comment".
 
 ## Workflow
 
-1. **Snapshot live state** (never plan from memory or from an older plan; issues close between
-   runs). From the repository root run
-   `python3 .github/skills/rhizome-execution-plan/scripts/plan_snapshot.py --notes`
-   (requires the `rhizome-mcp` binary on PATH, built from the current checkout — a stale binary
-   fails with "database schema is newer"; rebuild with `CGO_ENABLED=0 go build -o rhizome-mcp .`).
-   It prints: previous plan dates and what closed since; every non-terminal issue grouped by epic
-   with blockers and claimability; live `blocks` edges; the claimable pick order; items in
-   `review`; items lacking an Execution notes comment; and uncommitted working-tree changes
-   (uncommitted work often belongs to an open issue and changes its route — e.g. to M).
-   The `--notes` dump shows each existing note's header and a hit-windowed excerpt; when the
-   body matters (re-planning), read it in full with the MCP `get_work_context` tool (recent
-   comments) — the read-only CLI cannot return whole comments.
+1. **Open and snapshot live state** (never plan from memory or from an older plan; issues
+   close between runs). A host with MCP is sufficient. Call
+   `open_project(project_root=... or project_id=...)` if a project has not already been opened,
+   then retain the returned `project_ref` on every subsequent call.
+
+   **MCP-only alternative (complete, no checkout or shell):**
+   - Determine the requested epic scope and exclusions. If a named epic was previously tracked,
+     inspect that scoped epic and its descendants, including nested epics.
+   - Page `list_issues(statuses:["open","ready","blocked","review"], ...)` for every relevant
+     scope with `next_cursor`/`has_more` until there are no more pages. `in_progress` is derived,
+     not a stored status to list. Include relevant terminal history only when the refresh asks
+     what closed since the prior plan.
+   - Separately query each scoped epic's children with
+     `list_issues(parent_issue_id=<epic>)`; repeat recursively for nested epics. Child membership
+     from MCP is authoritative, even if a local snapshot or older hierarchy map says otherwise.
+   - Call `get_issue_graph(root_issue_id=<epic>, include_hierarchy:true,
+     relation_types:["blocks"], project_ref=...)` for the live hierarchy and `blocks` edges.
+     For relevant issues, call `get_work_context(issue_id=..., project_ref=...,
+     include:["recent_comments","relations","related_issue_summaries"])` to inspect notes,
+     relations, blockers and reviews.
+   - Graph nodes and list/work-context responses may be truncated or capped. State the limits,
+     and do not treat a partial graph as complete or infer zero entry points from a capped graph.
+     Obtain missing details with narrower per-issue calls and paginate
+     `get_issue_activity` / `list_review_requests` where applicable. Inspect applicable decisions
+     and review targets as needed.
+   - If a restricted profile lacks any required tool or result, report exactly what is missing
+     and request access. Missing results are unknown, not empty.
+   - If there is no local shell/git access, report worktree status as unknown; never assume the
+     checkout is clean or that repository files are available. If repository access exists,
+     it is supplemental only: read files only as needed to make the note accurate.
+
+   **Optional local snapshot fast path:** if the host has an approved local checkout, a working
+   `python3`, and an existing compatible `rhizome-mcp` CLI, the host may ask for approval and
+   then run
+   `python3 .github/skills/rhizome-execution-plan/scripts/plan_snapshot.py --notes`.
+   The script and CLI are conveniences, never prerequisites; do not run or download anything,
+   rebuild a server from this repository, or assume a stale CLI is valid. The snapshot is
+   advisory: confirm child membership and live edges with scoped MCP calls. The script's
+   `--notes` output may summarize existing comments and exclusions; use `get_work_context` or
+   paged `get_issue_activity(types:["comments"])` for full note bodies.
 2. **Scope.** Honor exclusions the maintainer named (on-hold epics stay out; mark their open
    children `blocked` with a reason that says "on hold"). Epics are containers: plan their
    children, close or decompose the epic at the end. Keep items in `review` out of the
@@ -57,10 +85,19 @@ its Execution notes comment".
    because `is_claimable` already accounts for unresolved blockers and a `ready`+blocked issue
    becomes claimable the moment its blockers close with no manual flip. Use idempotency keys
    (`exec-notes-<date>-<ISSUE>`, `plan-edge-<src>-<dst>`) so a rerun is safe.
-6. **Verify.** Re-run the snapshot: the claimable pick order must read as the plan's first wave,
-   and every planned item must show a note. If the board's planning graph shows zero entry
-   points on a mature project, that is the graph node cap filling with terminal issues, not an
-   empty queue — `list_issues is_claimable:true` is the authoritative view.
+   For an atomic new plan, use `validate_issue_plan` to validate the complete proposed plan and
+   then `apply_issue_plan` to apply it. For refreshes or partial changes, use idempotent
+   `add_comment`, `manage_issue_relation`, and `update_issue` operations where appropriate.
+   Validation is read-only; apply and relation/comment/status writes are live mutations, not
+   a dry-run, and must be reported explicitly.
+6. **Verify.** Query live tracker state again. Page
+   `list_issues(statuses:["ready"], is_claimable:true, sort:"priority", ...)` until
+   `has_more:false`, retaining `project_ref`, and compare the returned ordered IDs to the
+   expected first-wave order. Independently compare planned notes, priorities, `ready` statuses,
+   and live `blocks` edges to live tracker state (narrower per-issue calls and paged activity or
+   review requests when needed). A capped planning graph is not proof of an empty queue or a
+   complete graph. If facts cannot be retrieved because tools, scope, paging, or permissions are
+   missing, report the plan as incompletely verified: do not claim verification or completeness.
 7. **Print the map** using `references/plan-map.md` — one line per item, grouped by wave, with
    route and blockers, plus release checkpoints and guardrails. Keep it under ~80 lines; the
    detail lives in the notes.
@@ -83,6 +120,8 @@ its Execution notes comment".
 
 ## Re-planning
 
-When asked to refresh: snapshot, drop terminal items, keep existing notes that are still accurate
-(append a dated correction comment instead of rewriting history), add notes for new issues, and
-re-rank. Report what closed since the previous plan before printing the new map.
+When asked to refresh: open/snapshot as above, drop terminal items, keep existing notes that are
+still accurate (append a dated correction comment instead of rewriting history), add notes for
+new issues, and re-rank. Report what closed since the previous plan before printing the new map.
+If the live scope or closure facts are unavailable, say that refresh is incomplete rather than
+assuming it is current.
