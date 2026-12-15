@@ -2855,9 +2855,11 @@ and the [Agent Skills specification](https://agentskills.io/specification).
 For MCP `2026-07-28`, `server/discover` will advertise both the resources
 capability and `"io.modelcontextprotocol/skills": {}` in `extensions`.
 The empty settings object does not advertise the optional directory-read
-method. Requests use the protocol's required `params._meta`. This contract
-applies to stdio and Streamable HTTP, independently of tool profile or
-toolset; public skill content does not grant tool permissions.
+method. Requests use the protocol's required `params._meta`. See the
+[HTTP transport contract](08-local-http-transport.md#compact-request-flow-examples)
+for the modern request metadata and headers. This contract applies to stdio
+and Streamable HTTP, independently of tool profile or toolset; public skill
+content does not grant tool permissions.
 
 `skills/list` will return a single page, sorted by URI, containing exactly
 these entries under `skills`, with no `nextCursor`:
@@ -2874,7 +2876,8 @@ must fit within 512 files and 16 MiB. Both methods return
 `resultType: "complete"`, `ttlMs: 0`, and `cacheScope: "public"`.
 
 Every manifest file is readable individually with `resources/read`, returning
-one content item with its exact URI, appropriate MIME type and embedded bytes.
+one content item with its exact URI, appropriate MIME type and embedded bytes,
+as well as `resultType: "complete"`, `ttlMs: 0`, and `cacheScope: "public"`.
 An unsupported nonempty cursor, unknown skill or file, malformed or aliased
 URI, or a `skills/get` URI other than an entry's `SKILL.md` is JSON-RPC
 `-32602`. Internal errors are `-32603` without local filesystem paths.
@@ -2886,7 +2889,10 @@ generated workflow references and plugin synchronization remain unchanged.
 The server does not execute scripts, discover files at runtime, acquire a
 project or mutate state to serve skills. The existing guide and template
 listings, tool inventory, routing and legacy protocol behavior remain
-unchanged. Legacy clients are not assumed to discover or activate skills.
+unchanged. Legacy `initialize` responses omit the Skills extension; legacy
+`skills/list` and `skills/get` return `-32601`, and legacy reads of
+`skill://` URIs return `-32602`. Only requests carrying supported modern
+protocol metadata can access the new methods or skill resources.
 
 The host is responsible for skill activation, consent, and any local script
 execution. Manifest hashes verify content consistency, not server

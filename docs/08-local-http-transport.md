@@ -2,7 +2,7 @@
 
 ## Transport
 
-Rhizome uses the pinned `github.com/modelcontextprotocol/go-sdk` v1.7.0
+Rhizome uses the pinned `github.com/modelcontextprotocol/go-sdk` v1.9.1
 Streamable HTTP transport at `POST /mcp`. The server supports both MCP
 protocol eras over that endpoint:
 
@@ -26,10 +26,14 @@ curl -X POST http://127.0.0.1:PORT/mcp \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -H 'Mcp-Protocol-Version: 2026-07-28' \
-  -d '{"jsonrpc":"2.0","id":"1","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}'
+  -H 'Mcp-Method: server/discover' \
+  -d '{"jsonrpc":"2.0","id":"1","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"example","version":"1.0.0"},"io.modelcontextprotocol/clientCapabilities":{}}}}'
 ```
 
-Then send ordinary requests to the same endpoint with the same protocol metadata.
+Then send ordinary requests to the same endpoint with the same protocol metadata
+and `Mcp-Method` matching the request method. For `resources/read`, also set
+`Mcp-Name` to the exact `params.uri`; the planned `skills/list` and
+`skills/get` methods do not require `Mcp-Name`.
 
 Legacy `2025-11-25` flow:
 
