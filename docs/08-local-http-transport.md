@@ -31,9 +31,11 @@ curl -X POST http://127.0.0.1:PORT/mcp \
 ```
 
 Then send ordinary requests to the same endpoint with the same protocol metadata
-and `Mcp-Method` matching the request method. For `resources/read`, also set
-`Mcp-Name` to the exact `params.uri`; the planned `skills/list` and
-`skills/get` methods do not require `Mcp-Name`.
+and `Mcp-Method` matching the request method. `Mcp-Name` must match
+`params.name` for `tools/call` and `prompts/get`, or `params.uri` for
+`resources/read`; the planned `skills/list` and `skills/get` methods do not
+require `Mcp-Name`. The example includes `clientInfo`, which clients should
+send but are not required to provide.
 
 Legacy `2025-11-25` flow:
 

@@ -2859,7 +2859,8 @@ method. Requests use the protocol's required `params._meta`. See the
 [HTTP transport contract](08-local-http-transport.md#compact-request-flow-examples)
 for the modern request metadata and headers. This contract applies to stdio
 and Streamable HTTP, independently of tool profile or toolset; public skill
-content does not grant tool permissions.
+content does not grant tool permissions. `clientInfo` is optional and its
+absence must not prevent use of Skills.
 
 `skills/list` will return a single page, sorted by URI, containing exactly
 these entries under `skills`, with no `nextCursor`:
