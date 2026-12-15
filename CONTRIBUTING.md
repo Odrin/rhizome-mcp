@@ -44,6 +44,47 @@ CI publishes both README coverage badges to the dedicated `badges` branch
 after coverage passes for the current tip of `main` on a push. The publisher
 creates the branch on its first run and never writes badge updates to `main`.
 
+### Skills maintenance
+
+`.github/skills/` is the canonical source for public Agent Skills. Public
+skills and plugin copies must remain consistent, while the maintainer-only
+`rhizome-release` skill is excluded from the plugin and must never be exposed
+by the MCP server.
+
+For a generated `rhizome-task-workflow` guide reference, edit the canonical
+source in `internal/adapters/mcp/guide_assets/`, not the copied file under
+`.github/skills/rhizome-task-workflow/references/`. Then generate the canonical
+workflow references:
+
+```bash
+go generate ./internal/adapters/mcp/...
+```
+
+For non-generated skill content, edit `.github/skills/` directly. After any
+guide reference generation, run plugin synchronization as the next maintenance
+step to refresh the plugin copy:
+
+```bash
+bash scripts/sync-plugin-skills.sh
+```
+
+Rebuild the server after skill or guide edits so embedded content is included:
+
+```bash
+go build .
+```
+
+The automated drift checks are:
+
+```bash
+go test . ./internal/adapters/mcp -run '^(TestPluginSkillsMatchCanonicalSkills|TestGuidesSkillReferencesMatchEmbeddedGuides)$' -count=1
+```
+
+The focused checks verify that plugin files match canonical skills (excluding
+`rhizome-release`) and that guide references match `guide_assets`.
+The generation and synchronization commands may modify files, so review their
+diffs before submitting changes.
+
 ## Code style
 
 - Follow the conventions documented in [AGENTS.md](AGENTS.md) and [AGENT_BRIEF.md](AGENT_BRIEF.md)

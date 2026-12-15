@@ -2847,53 +2847,190 @@ Every context pack enforces a strict `MaxContextPackBytes = 16384` (16 KiB) seri
 
 ## 15. Skills extension
 
-The implemented normative contract is the
-[Skills extension](https://github.com/modelcontextprotocol/ext-skills/blob/main/specification/beta/skills.mdx)
-and the [Agent Skills specification](https://agentskills.io/specification).
+The implemented normative protocol contract is the
+[Skills extension specification](https://github.com/modelcontextprotocol/ext-skills/blob/main/specification/beta/skills.mdx),
+and this repository also follows the
+[Agent Skills specification](https://agentskills.io/specification). For host
+guidance, see the
+[MCP Skills overview](https://modelcontextprotocol.io/extensions/skills/overview).
+This document does not claim that a particular third-party host or release
+has been verified: the conformance evidence is protocol-level stdio/Streamable
+HTTP testing.
 
-For MCP `2026-07-28`, `server/discover` advertises both the resources
-capability and `"io.modelcontextprotocol/skills": {}` in `extensions`.
-The empty settings object does not advertise the optional directory-read
-method. Requests use the protocol's required `params._meta`. See the
-[HTTP transport contract](08-local-http-transport.md#compact-request-flow-examples)
-for the modern request metadata and headers. This contract applies to stdio
-and Streamable HTTP, independently of tool profile or toolset; public skill
-content does not grant tool permissions. `clientInfo` is optional and its
-absence must not prevent use of Skills.
+For MCP `2026-07-28`, every modern Skills request carries `params._meta`:
 
-`skills/list` returns a single page, sorted by URI, containing exactly
-these entries under `skills`, with no `nextCursor`:
+```json
+"_meta": {
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientCapabilities": {}
+}
+```
+
+`io.modelcontextprotocol/clientInfo` is optional and may be omitted.
+For Streamable HTTP, modern requests also send `Mcp-Protocol-Version:
+2026-07-28` and `Mcp-Method: <method>`. If the transport has assigned a
+session ID, send `Mcp-Session-Id` too. For `resources/read`, send
+`Mcp-Name` equal to the exact `params.uri`. Stdio has no HTTP header fields.
+For each HTTP POST, use `Content-Type: application/json` and
+`Accept: application/json, text/event-stream`.
+
+Discovery is an abbreviated `server/discover` exchange:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{
+  "_meta":{
+    "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities":{}
+  }
+}}
+```
+
+The relevant result shape is:
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"capabilities":{
+  "resources":{},
+  "extensions":{"io.modelcontextprotocol/skills":{}}
+}}}
+```
+
+The empty Skills settings object means directory-read is not advertised.
+The exact HTTP headers for this discovery request are
+`Mcp-Protocol-Version: 2026-07-28` and
+`Mcp-Method: server/discover`.
+
+`skills/list` returns one sorted page, exactly these two full entries, with no
+`nextCursor`:
 
 - `skill://rhizome-execution-plan/SKILL.md`
 - `skill://rhizome-task-workflow/SKILL.md`
 
-`skills/get` accepts either exact entry URI and returns the same complete
-entry under `skill`, without requiring an earlier list. Each entry contains
-its URI, every authored YAML frontmatter field, and a complete `resources`
-array sorted by URI. Each file appears once with its URI, raw-byte `size`,
-and `sha256:` digest followed by 64 lowercase hexadecimal digits. Each skill
-must fit within 512 files and 16 MiB. Both methods return
+Example request:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"skills/list","params":{
+  "_meta":{
+    "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities":{}
+  }
+}}
+```
+
+Example HTTP headers: `Mcp-Protocol-Version: 2026-07-28` and
+`Mcp-Method: skills/list`.
+
+Abbreviated result (the entries include complete canonical frontmatter and
+URI-sorted resource manifests):
+
+```json
+{"jsonrpc":"2.0","id":2,"result":{
+  "resultType":"complete",
+  "ttlMs":0,
+  "cacheScope":"public",
+  "skills":[
+    {"uri":"skill://rhizome-execution-plan/SKILL.md"},
+    {"uri":"skill://rhizome-task-workflow/SKILL.md"}
+  ]
+}}
+```
+
+`skills/get` takes an exact entry URI and does not require an earlier list.
+For example:
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"skills/get","params":{
+  "uri":"skill://rhizome-execution-plan/SKILL.md",
+  "_meta":{
+    "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities":{}
+  }
+}}
+```
+
+Example HTTP headers: `Mcp-Protocol-Version: 2026-07-28` and
+`Mcp-Method: skills/get`. The same full entry returned by `skills/list` is
+returned under `skill`:
+
+```json
+{"jsonrpc":"2.0","id":3,"result":{
+  "resultType":"complete",
+  "ttlMs":0,
+  "cacheScope":"public",
+  "skill":{"uri":"skill://rhizome-execution-plan/SKILL.md"}
+}}
+```
+
+Each entry contains every authored YAML frontmatter field and a complete
+`resources` array sorted by URI. Each manifest item has one `uri`, raw-byte
+`size`, and `digest: "sha256:<64 lowercase hexadecimal digits>"`. A skill
+fits within 512 files and 16 MiB. `skills/list` and `skills/get` return
 `resultType: "complete"`, `ttlMs: 0`, and `cacheScope: "public"`.
 
-Every manifest file is readable individually with `resources/read`, returning
-one content item with its exact URI, appropriate MIME type and embedded bytes,
-as well as `resultType: "complete"`, `ttlMs: 0`, and `cacheScope: "public"`.
+Read actual embedded text with `resources/read`. For example:
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{
+  "uri":"skill://rhizome-execution-plan/SKILL.md",
+  "_meta":{
+    "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities":{}
+  }
+}}
+```
+
+Streamable HTTP headers for this request are
+`Mcp-Protocol-Version: 2026-07-28`,
+`Mcp-Method: resources/read`, and
+`Mcp-Name: skill://rhizome-execution-plan/SKILL.md`.
+Abbreviated result:
+
+```json
+{"jsonrpc":"2.0","id":4,"result":{
+  "resultType":"complete",
+  "ttlMs":0,
+  "cacheScope":"public",
+  "contents":[{
+    "uri":"skill://rhizome-execution-plan/SKILL.md",
+    "mimeType":"text/markdown",
+    "text":"---\n"
+  }]
+}}
+```
+
+The test suite reads every canonical manifest file and verifies UTF-8 text
+equals the exact embedded bytes and the manifest size/digest. See
+[`TestIntegrationSkillsStdio`, `TestIntegrationSkillsHTTP`, and profile
+coverage`](../integration/skills_test.go).
+
 An unsupported nonempty cursor, unknown skill or file, malformed or aliased
-URI, or a `skills/get` URI other than an entry's `SKILL.md` is JSON-RPC
+URI, or a `skills/get` URI other than an entry's exact `SKILL.md` is JSON-RPC
 `-32602`. Internal errors are `-32603` without local filesystem paths.
 Matching is against exact approved URIs, not normalized filesystem paths.
 
-The binary embeds only the two canonical public skills and their
-supporting files. `rhizome-release` is excluded. The existing guide source,
-generated workflow references and plugin synchronization remain unchanged.
+The binary embeds only the two canonical public skills and their supporting
+files. `rhizome-release` is excluded and must not be publicly served.
 The server does not execute scripts, discover files at runtime, acquire a
-project or mutate state to serve skills. The existing guide and template
-listings, tool inventory, routing and legacy protocol behavior remain
-unchanged. Legacy `initialize` responses omit the Skills extension; legacy
-`skills/list` and `skills/get` return `-32601`, and legacy reads of
-`skill://` URIs return `-32602`. Only requests carrying supported modern
-protocol metadata can access the new methods or skill resources.
+project, or mutate state to serve skills. All profiles expose the Skills
+catalog without granting disabled tools. Tool profile restrictions remain
+unchanged. Skills do not alter the existing guide or template listings,
+tool inventory, or project routing.
 
-The host is responsible for skill activation, consent, and any local script
-execution. Manifest hashes verify content consistency, not server
-trustworthiness. No specific third-party host compatibility is implied.
+Legacy `initialize` responses omit the Skills extension. Legacy `skills/list`
+and `skills/get` return `-32601`, and legacy `skill://` resource reads return
+`-32602`. Only requests carrying supported modern protocol metadata can access
+the extension or skill resources.
+
+The host decides skill source selection, approval, activation, and any local
+execution. Server-provided Skills, plugin copies, and skills-CLI installations
+are distinct sources; a host may encounter the same skill name in more than
+one source. Manifest hashes verify content consistency, not trust or
+provenance, and discovery alone does not guarantee that a host activates a skill.
+
+The execution-plan skill's optional snapshot script requires an approved local
+checkout, `python3`, and an existing compatible local Rhizome CLI. It is
+convenience only: never a server prerequisite or server-side script. The host
+may execute it only with appropriate prerequisites and permission. If local
+files or shell execution are unavailable, use the MCP-only fallback in
+[`rhizome-execution-plan/SKILL.md`](../.github/skills/rhizome-execution-plan/SKILL.md):
+page live issue/graph/work-context responses and report missing tools, scope,
+or truncated data rather than assuming an empty or complete plan.

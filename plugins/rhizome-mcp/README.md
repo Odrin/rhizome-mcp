@@ -21,4 +21,17 @@ The `skills/` directory here is a synchronized copy of the canonical
 [`skills` CLI](https://skills.sh/) expects it, so
 `npx skills add Odrin/rhizome-mcp` keeps working for non-plugin agents.
 
+The plugin's `skills/` files are local/plugin skill content. They are distinct
+from skills discovered from the MCP server through the
+`io.modelcontextprotocol/skills` extension. If a host sees the same skill name
+in both locations, the host decides source selection, approval, activation,
+and execution. No plugin copy or server discovery by itself guarantees that a
+host activates a skill.
+
+Public MCP skill entries and plugin copies do not grant MCP tool permissions.
+The server enforces its configured tool profiles/toolsets, while hosts govern
+their own source approval and activation/execution permissions. Legacy MCP
+clients keep the existing resources and tools and do not discover
+server-provided Skills.
+
 Full documentation: <https://odrin.github.io/rhizome-mcp/>

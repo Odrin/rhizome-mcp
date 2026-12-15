@@ -200,6 +200,43 @@ npx skills add Odrin/rhizome-mcp --skill rhizome-task-workflow
 
 Run the command in a project for a project-scoped installation, or add `--global` to make the skill available across projects. The skill teaches compatible agents how to select, claim, checkpoint, hand off, and finish Rhizome work. It complements the MCP server; it does not install the `rhizome-mcp` binary or configure an MCP connection.
 
+#### MCP server-provided skills
+
+Compatible MCP hosts on protocol `2026-07-28` can discover and retrieve two
+public skills directly from the Rhizome server. See the
+[Skills extension overview](https://modelcontextprotocol.io/extensions/skills/overview)
+and [Rhizome's wire contract](docs/03-mcp-tools.md#15-skills-extension).
+Discovery advertises `io.modelcontextprotocol/skills`, then a host may call
+`skills/list`, `skills/get`, and `resources/read` using the exact entry URIs:
+
+- `skill://rhizome-task-workflow/SKILL.md`
+- `skill://rhizome-execution-plan/SKILL.md`
+
+These entries are embedded in the server; they are separate from skills copied
+into the Claude Code plugin or installed locally by the `skills` CLI. If two
+sources use the same name, the host decides which source to select, approve,
+and activate. Activation and execution are host decisions, not server
+guarantees, and no particular third-party host or version is claimed
+compatible. Resource digests verify byte consistency; they do not establish
+trust or provenance.
+
+Skills are available under restricted tool profiles as content, but they do
+not grant disabled tools. The server enforces its configured tool
+profiles/toolsets; hosts govern their own source approval and
+activation/execution permissions.
+Legacy protocol clients retain the old resources and tools and do not discover
+the Skills extension. Details and abbreviated stdio/HTTP examples are in
+[docs/03-mcp-tools.md](docs/03-mcp-tools.md#15-skills-extension); protocol-level
+stdio/HTTP conformance is asserted by
+[`integration/skills_test.go`](integration/skills_test.go).
+
+The execution-plan skill's planning script is optional. It requires an approved
+local checkout, compatible local prerequisites (including `python3`), and
+host-side permission; the MCP server never executes it. If local files or script
+execution are unavailable, use the skill's MCP-only planning fallback: page
+live issues and graph/work-context responses, report restricted or missing tools
+and capped data instead of assuming completeness.
+
 ### Monitor your project
 
 ```bash
