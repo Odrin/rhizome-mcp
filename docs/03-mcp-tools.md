@@ -2844,3 +2844,50 @@ Every context pack enforces a strict `MaxContextPackBytes = 16384` (16 KiB) seri
 - **Unknown `project_ref` or unknown `issue_id`:** returns MCP `ResourceNotFoundError` (`-32602` JSON-RPC error carrying `data.uri`).
 - **Missing default project on `rhizome://issues/{issue_id}/brief`:** returns JSON-RPC `-32602` reporting `code: "PROJECT_REQUIRED"` and explaining that no default project is configured.
 - **Archived issues (`archived_at != null`):** never return a brief payload; reading either issue-brief template for an archived issue returns JSON-RPC `-32602` explicitly naming `archived`, `issue_id`, and `data.code: "ISSUE_ARCHIVED"`.
+
+## 15. Planned Skills extension
+
+This section specifies intended behavior; it is not an announcement that the
+extension has been implemented. The normative contract is the
+[Skills extension](https://github.com/modelcontextprotocol/ext-skills/blob/main/specification/beta/skills.mdx)
+and the [Agent Skills specification](https://agentskills.io/specification).
+
+For MCP `2026-07-28`, `server/discover` will advertise both the resources
+capability and `"io.modelcontextprotocol/skills": {}` in `extensions`.
+The empty settings object does not advertise the optional directory-read
+method. Requests use the protocol's required `params._meta`. This contract
+applies to stdio and Streamable HTTP, independently of tool profile or
+toolset; public skill content does not grant tool permissions.
+
+`skills/list` will return a single page, sorted by URI, containing exactly
+these entries under `skills`, with no `nextCursor`:
+
+- `skill://rhizome-execution-plan/SKILL.md`
+- `skill://rhizome-task-workflow/SKILL.md`
+
+`skills/get` will accept either exact entry URI and return the same complete
+entry under `skill`, without requiring an earlier list. Each entry contains
+its URI, every authored YAML frontmatter field, and a complete `resources`
+array sorted by URI. Each file appears once with its URI, raw-byte `size`,
+and `sha256:` digest followed by 64 lowercase hexadecimal digits. Each skill
+must fit within 512 files and 16 MiB. Both methods return
+`resultType: "complete"`, `ttlMs: 0`, and `cacheScope: "public"`.
+
+Every manifest file is readable individually with `resources/read`, returning
+one content item with its exact URI, appropriate MIME type and embedded bytes.
+An unsupported nonempty cursor, unknown skill or file, malformed or aliased
+URI, or a `skills/get` URI other than an entry's `SKILL.md` is JSON-RPC
+`-32602`. Internal errors are `-32603` without local filesystem paths.
+Matching is against exact approved URIs, not normalized filesystem paths.
+
+The binary will embed only the two canonical public skills and their
+supporting files. `rhizome-release` is excluded. The existing guide source,
+generated workflow references and plugin synchronization remain unchanged.
+The server does not execute scripts, discover files at runtime, acquire a
+project or mutate state to serve skills. The existing guide and template
+listings, tool inventory, routing and legacy protocol behavior remain
+unchanged. Legacy clients are not assumed to discover or activate skills.
+
+The host is responsible for skill activation, consent, and any local script
+execution. Manifest hashes verify content consistency, not server
+trustworthiness. No specific third-party host compatibility is implied.
