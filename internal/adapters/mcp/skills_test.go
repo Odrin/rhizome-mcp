@@ -271,6 +271,130 @@ func TestSkillLegacyInitializeAndMethods(t *testing.T) {
 	}
 }
 
+func TestSkillLegacyRawParamDispatch(t *testing.T) {
+	db, fakeSource := openDatabase(t, filepath.Join(t.TempDir(), "skills-legacy-raw.db"))
+	defer db.Close(context.Background())
+	options := composeServices(t, db, fakeSource)
+	options.SkillsFS = skillTestFixture()
+
+	server, err := mcpadapter.NewServer(options)
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+	handler := sdkmcp.NewStreamableHTTPHandler(func(*http.Request) *sdkmcp.Server {
+		return server.SDKServer()
+	}, &sdkmcp.StreamableHTTPOptions{JSONResponse: true})
+	httpServer := httptest.NewServer(handler)
+	defer httpServer.Close()
+
+	var sessionID string
+	post := func(t *testing.T, payload map[string]any) map[string]any {
+		t.Helper()
+		body, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request, err := http.NewRequest(http.MethodPost, httpServer.URL, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Accept", "application/json, text/event-stream")
+		request.Header.Set("Mcp-Protocol-Version", "2025-11-25")
+		if method, ok := payload["method"].(string); ok {
+			request.Header.Set("Mcp-Method", method)
+		}
+		if sessionID != "" {
+			request.Header.Set("Mcp-Session-Id", sessionID)
+		}
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		raw, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id := response.Header.Get("Mcp-Session-Id"); id != "" {
+			sessionID = id
+		}
+		if len(raw) == 0 {
+			if response.StatusCode != http.StatusAccepted {
+				t.Fatalf("HTTP status = %d, empty body", response.StatusCode)
+			}
+			return nil
+		}
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("HTTP status = %d, body = %s", response.StatusCode, raw)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("decode response: %v; body = %s", err, raw)
+		}
+		return decoded
+	}
+
+	initialized := post(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-11-25",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "legacy-raw-client", "version": "test"},
+		},
+	})
+	if initialized["result"] == nil {
+		t.Fatalf("initialize result = %#v", initialized)
+	}
+	post(t, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/initialized",
+		"params":  map[string]any{},
+	})
+
+	assertMethodNotFound := func(t *testing.T, method string, params map[string]any) {
+		t.Helper()
+		payload := map[string]any{"jsonrpc": "2.0", "id": 200, "method": method}
+		for key, value := range params {
+			payload[key] = value
+		}
+		response := post(t, payload)
+		rpcError, ok := response["error"].(map[string]any)
+		if !ok || rpcError["code"] != float64(jsonrpc.CodeMethodNotFound) {
+			t.Fatalf("legacy %s params = %#v, result = %#v", method, params, response)
+		}
+	}
+
+	for _, method := range []string{"skills/list", "skills/get"} {
+		assertMethodNotFound(t, method, nil)
+		assertMethodNotFound(t, method, map[string]any{"params": nil})
+	}
+
+	for _, cursor := range []any{float64(1), true, map[string]any{"next": "page"}, []any{"next"}} {
+		assertMethodNotFound(t, "skills/list", map[string]any{"params": map[string]any{"cursor": cursor}})
+	}
+	for _, uri := range []any{float64(1), true, map[string]any{"uri": "skill://rhizome-task-workflow/SKILL.md"}, []any{"skill://rhizome-task-workflow/SKILL.md"}} {
+		assertMethodNotFound(t, "skills/get", map[string]any{"params": map[string]any{"uri": uri}})
+	}
+	for _, params := range []any{float64(1), true, []any{"skills"}} {
+		for _, method := range []string{"skills/list", "skills/get"} {
+			assertMethodNotFound(t, method, map[string]any{"params": params})
+		}
+	}
+
+	ping := post(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      201,
+		"method":  "ping",
+		"params":  map[string]any{},
+	})
+	if ping["result"] == nil {
+		t.Fatalf("legacy ping after skill calls = %#v", ping)
+	}
+}
+
 func TestSkillProfileDoesNotGrantDisabledTools(t *testing.T) {
 	db, fakeSource := openDatabase(t, filepath.Join(t.TempDir(), "skills-profile.db"))
 	defer db.Close(context.Background())
@@ -398,7 +522,8 @@ func TestSkillModernRawMetadataWithoutClientInfo(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if response.StatusCode != http.StatusOK && !(len(allowError) > 0 && allowError[0] && response.StatusCode == http.StatusNotFound) {
+		if response.StatusCode != http.StatusOK && !(len(allowError) > 0 && allowError[0] &&
+			(response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusNotFound)) {
 			t.Fatalf("HTTP status = %d, body = %s", response.StatusCode, raw)
 		}
 		var decoded map[string]any
@@ -414,6 +539,45 @@ func TestSkillModernRawMetadataWithoutClientInfo(t *testing.T) {
 	modernMeta := map[string]any{
 		sdkmcp.MetaKeyProtocolVersion:    "2026-07-28",
 		sdkmcp.MetaKeyClientCapabilities: map[string]any{},
+	}
+
+	for _, cursor := range []any{float64(1), true, map[string]any{"next": "page"}, []any{"next"}, nil} {
+		invalid := post(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      100,
+			"method":  "skills/list",
+			"params":  map[string]any{"_meta": modernMeta, "cursor": cursor},
+		}, true)
+		rpcError, ok := invalid["error"].(map[string]any)
+		if !ok || rpcError["code"] != float64(jsonrpc.CodeInvalidParams) {
+			t.Fatalf("modern malformed skills/list cursor = %#v, result = %#v", cursor, invalid)
+		}
+	}
+	for _, uri := range []any{float64(1), true, map[string]any{"uri": "skill://rhizome-task-workflow/SKILL.md"}, []any{"skill://rhizome-task-workflow/SKILL.md"}, nil} {
+		invalid := post(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      101,
+			"method":  "skills/get",
+			"params":  map[string]any{"_meta": modernMeta, "uri": uri},
+		}, true)
+		rpcError, ok := invalid["error"].(map[string]any)
+		if !ok || rpcError["code"] != float64(jsonrpc.CodeInvalidParams) {
+			t.Fatalf("modern malformed skills/get uri = %#v, result = %#v", uri, invalid)
+		}
+	}
+	for _, params := range []any{float64(1), true, []any{"skills"}} {
+		for _, method := range []string{"skills/list", "skills/get"} {
+			invalid := post(t, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      102,
+				"method":  method,
+				"params":  params,
+			}, true)
+			rpcError, ok := invalid["error"].(map[string]any)
+			if !ok || rpcError["code"] != float64(jsonrpc.CodeInvalidParams) {
+				t.Fatalf("modern %s params without metadata = %#v, result = %#v", method, params, invalid)
+			}
+		}
 	}
 
 	discovered := post(t, map[string]any{
@@ -474,6 +638,27 @@ func TestSkillModernRawMetadataWithoutClientInfo(t *testing.T) {
 		t.Fatalf("skills/list and direct get differ: list=%#v get=%#v", listResult, getResult)
 	}
 
+	listedAbsent := post(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      6,
+		"method":  "skills/list",
+		"params":  map[string]any{"_meta": modernMeta},
+	})
+	if _, ok := listedAbsent["result"].(map[string]any); !ok {
+		t.Fatalf("skills/list with absent cursor result = %#v", listedAbsent)
+	}
+
+	unknownGet := post(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      7,
+		"method":  "skills/get",
+		"params":  map[string]any{"_meta": modernMeta, "uri": "skill://unknown/SKILL.md"},
+	}, true)
+	rpcError, ok := unknownGet["error"].(map[string]any)
+	if !ok || rpcError["code"] != float64(jsonrpc.CodeInvalidParams) {
+		t.Fatalf("modern unknown skills/get result = %#v", unknownGet)
+	}
+
 	read := post(t, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      4,
@@ -506,8 +691,8 @@ func TestSkillModernRawMetadataWithoutClientInfo(t *testing.T) {
 		"method":  "resources/directory/read",
 		"params":  map[string]any{"_meta": modernMeta, "uri": "skill://rhizome-task-workflow"},
 	}, true)
-	rpcError, ok := directory["error"].(map[string]any)
-	if !ok || rpcError["code"] != float64(jsonrpc.CodeMethodNotFound) {
+	directoryError, directoryOK := directory["error"].(map[string]any)
+	if !directoryOK || directoryError["code"] != float64(jsonrpc.CodeMethodNotFound) {
 		t.Fatalf("unsupported directory read result = %#v", directory)
 	}
 }

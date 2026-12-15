@@ -1,7 +1,9 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"maps"
 	"slices"
 	"strings"
@@ -17,12 +19,43 @@ const (
 
 type skillsListParams struct {
 	sdkmcp.ParamsBase
-	Cursor string `json:"cursor,omitempty"`
+	Cursor json.RawMessage `json:"cursor,omitempty"`
 }
 
 type skillsGetParams struct {
 	sdkmcp.ParamsBase
-	URI string `json:"uri"`
+	URI json.RawMessage `json:"uri"`
+}
+
+func (p *skillsListParams) UnmarshalJSON(data []byte) error {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || data[0] != '{' {
+		// Non-object params cannot carry the required modern request metadata.
+		*p = skillsListParams{}
+		return nil
+	}
+	type plain skillsListParams
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*p = skillsListParams(decoded)
+	return nil
+}
+
+func (p *skillsGetParams) UnmarshalJSON(data []byte) error {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || data[0] != '{' {
+		*p = skillsGetParams{}
+		return nil
+	}
+	type plain skillsGetParams
+	var decoded plain
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*p = skillsGetParams(decoded)
+	return nil
 }
 
 type skillsListResult struct {
@@ -48,10 +81,14 @@ func registerSkills(server *sdkmcp.Server, catalog *SkillCatalog) error {
 					Message: "skills/list is not supported by the legacy protocol",
 				}
 			}
-			if params.Cursor != "" {
-				return nil, &jsonrpc.Error{
-					Code:    jsonrpc.CodeInvalidParams,
-					Message: "skills/list cursor must be empty",
+			if len(params.Cursor) != 0 {
+				var cursor string
+				rawCursor := bytes.TrimSpace(params.Cursor)
+				if len(rawCursor) == 0 || rawCursor[0] != '"' || json.Unmarshal(rawCursor, &cursor) != nil || cursor != "" {
+					return nil, &jsonrpc.Error{
+						Code:    jsonrpc.CodeInvalidParams,
+						Message: "skills/list cursor must be empty",
+					}
 				}
 			}
 			return &skillsListResult{
@@ -71,7 +108,15 @@ func registerSkills(server *sdkmcp.Server, catalog *SkillCatalog) error {
 					Message: "skills/get is not supported by the legacy protocol",
 				}
 			}
-			skill, ok := catalog.Get(params.URI)
+			var uri string
+			rawURI := bytes.TrimSpace(params.URI)
+			if len(rawURI) == 0 || rawURI[0] != '"' || json.Unmarshal(rawURI, &uri) != nil {
+				return nil, &jsonrpc.Error{
+					Code:    jsonrpc.CodeInvalidParams,
+					Message: "unknown skill URI",
+				}
+			}
+			skill, ok := catalog.Get(uri)
 			if !ok {
 				return nil, &jsonrpc.Error{
 					Code:    jsonrpc.CodeInvalidParams,
@@ -113,14 +158,6 @@ func skillsReceivingMiddleware(catalog *SkillCatalog) sdkmcp.Middleware {
 					cloned.Capabilities = &capabilities
 				}
 				return &cloned, nil
-
-			case "skills/list", "skills/get":
-				if params := request.GetParams(); params == nil || !skillModernParams(params) {
-					return nil, &jsonrpc.Error{
-						Code:    jsonrpc.CodeMethodNotFound,
-						Message: "Skills methods require a supported modern protocol",
-					}
-				}
 
 			case "resources/read":
 				read, ok := request.(*sdkmcp.ReadResourceRequest)
