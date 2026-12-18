@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -37,13 +38,6 @@ import (
 // and the four review-request tools (need a review-request lifecycle that
 // doesn't disturb this file's single-issue work/review/done scenario) as
 // separate test functions with their own fixtures, for the same reason.
-//
-// Not yet covered: open_project. It opens a project by absolute
-// filesystem root rather than routing by project_ref, so it needs a second
-// real project directory on disk stood up via projectruntime/the CLI init
-// path (see main_test.go's TestNewMCPServerWithDefaultRouterStillSupportsOmittedRef
-// for that pattern) rather than anything reachable from this package's
-// existing single-project test harness (composeServices/openDatabase).
 func TestOutputSchemaConformance(t *testing.T) {
 	ctx := context.Background()
 	db, source := openDatabase(t, filepath.Join(t.TempDir(), "output-conformance.db"))
@@ -79,10 +73,12 @@ func TestOutputSchemaConformance(t *testing.T) {
 	}
 
 	state := &conformanceState{}
+	executed := make(map[string]map[string]bool)
 	for _, step := range conformanceSteps {
 		step := step
 		t.Run(step.name, func(t *testing.T) {
-			result := call(t, client, step.tool, step.args(t, state))
+			args := step.args(t, state)
+			result := call(t, client, step.tool, args)
 			if result.IsError {
 				var text string
 				if len(result.Content) > 0 {
@@ -92,6 +88,14 @@ func TestOutputSchemaConformance(t *testing.T) {
 				}
 				t.Fatalf("%s call failed: %s (structured=%#v)", step.tool, text, result.StructuredContent)
 			}
+			if executed[step.tool] == nil {
+				executed[step.tool] = make(map[string]bool)
+			}
+			viewKey := "default"
+			if view, ok := args["view"].(string); ok && view != "" {
+				viewKey = "explicit:" + view
+			}
+			executed[step.tool][viewKey] = true
 			schema, ok := resolved[step.tool]
 			if !ok {
 				t.Fatalf("no strict output schema found for tool %q (renamed or removed from the catalog?)", step.tool)
@@ -108,6 +112,37 @@ func TestOutputSchemaConformance(t *testing.T) {
 				step.capture(t, state, result)
 			}
 		})
+	}
+
+	runApplyImportConformance(t, ctx, state, executed, resolved, advertised)
+	runReviewRequestConformance(t, ctx, executed, resolved, advertised)
+
+	for _, tool := range tools.Tools {
+		variants, ok := executed[tool.Name]
+		if !ok || len(variants) == 0 {
+			t.Errorf("live catalog tool %q has no successful real conformance invocation", tool.Name)
+			continue
+		}
+		if !variants["default"] {
+			t.Errorf("live catalog tool %q lacks a successful default-view invocation", tool.Name)
+		}
+		input := decodeInputSchema(t, tool)
+		if input == nil || input.Properties == nil {
+			continue
+		}
+		view, ok := input.Properties["view"]
+		if !ok || view == nil {
+			continue
+		}
+		for _, value := range view.Enum {
+			text, ok := value.(string)
+			if !ok {
+				continue
+			}
+			if !variants["explicit:"+text] {
+				t.Errorf("live catalog tool %q view %q lacks a successful explicit invocation", tool.Name, text)
+			}
+		}
 	}
 }
 
@@ -130,6 +165,126 @@ func decodeOutputSchema(t *testing.T, tool *sdkmcp.Tool) *jsonschema.Schema {
 	return &schema
 }
 
+func validateConformanceResult(t *testing.T, name string, result *sdkmcp.CallToolResult, resolved map[string]*jsonschema.Resolved, advertised map[string]*jsonschema.Resolved) {
+	t.Helper()
+	if result.IsError {
+		t.Fatalf("%s live conformance call failed: %#v", name, result)
+	}
+	strict, ok := resolved[name]
+	if !ok {
+		t.Fatalf("no strict output schema resolved for live tool %q", name)
+	}
+	if err := strict.Validate(result.StructuredContent); err != nil {
+		t.Errorf("%s structuredContent failed strict output schema: %v\noutput: %#v", name, err, result.StructuredContent)
+	}
+	if schema, ok := advertised[name]; ok {
+		if err := schema.Validate(result.StructuredContent); err != nil {
+			t.Errorf("%s structuredContent failed advertised output schema: %v\noutput: %#v", name, err, result.StructuredContent)
+		}
+	}
+}
+
+func markConformanceInvocation(executed map[string]map[string]bool, name, variant string) {
+	if executed[name] == nil {
+		executed[name] = make(map[string]bool)
+	}
+	executed[name][variant] = true
+}
+
+func runApplyImportConformance(t *testing.T, ctx context.Context, state *conformanceState, executed map[string]map[string]bool, resolved map[string]*jsonschema.Resolved, advertised map[string]*jsonschema.Resolved) {
+	t.Helper()
+	importDB, importSource := openDatabase(t, filepath.Join(t.TempDir(), "apply-import-output-conformance.db"))
+	defer importDB.Close(ctx)
+	importClient, stop := newClient(t, composeServices(t, importDB, importSource))
+	defer stop()
+	doc, err := json.Marshal(state.exportedDocument)
+	if err != nil {
+		t.Fatalf("marshal export document for apply_import conformance: %v", err)
+	}
+	result := call(t, importClient, "apply_import", map[string]any{"document": string(doc)})
+	validateConformanceResult(t, "apply_import", result, resolved, advertised)
+	markConformanceInvocation(executed, "apply_import", "default")
+}
+
+func runReviewRequestConformance(t *testing.T, ctx context.Context, executed map[string]map[string]bool, resolved map[string]*jsonschema.Resolved, advertised map[string]*jsonschema.Resolved) {
+	t.Helper()
+	db, source := openDatabase(t, filepath.Join(t.TempDir(), "review-output-conformance.db"))
+	defer db.Close(ctx)
+	client, stop := newClient(t, composeServices(t, db, source))
+	defer stop()
+
+	created1 := call(t, client, "create_issue", map[string]any{"type": "task", "title": "Review conformance 1", "status": "review"})
+	validateConformanceResult(t, "create_issue", created1, resolved, advertised)
+	markConformanceInvocation(executed, "create_issue", "default")
+	var issue1 struct {
+		ID string `json:"id"`
+	}
+	decodeStructured(t, created1, &issue1)
+	version1, event1 := currentReviewTargetPosition(t, db, issue1.ID)
+	request1 := call(t, client, "create_review_request", map[string]any{
+		"issue_id": issue1.ID, "target_issue_version": version1, "target_event_id": event1,
+		"purposes": []string{"implementation"},
+	})
+	validateConformanceResult(t, "create_review_request", request1, resolved, advertised)
+	markConformanceInvocation(executed, "create_review_request", "default")
+	var first struct {
+		ID string `json:"id"`
+	}
+	decodeStructured(t, request1, &first)
+
+	got := call(t, client, "get_review_request", map[string]any{"review_request_id": first.ID})
+	validateConformanceResult(t, "get_review_request", got, resolved, advertised)
+	markConformanceInvocation(executed, "get_review_request", "default")
+	listed := call(t, client, "list_review_requests", map[string]any{"status": "open", "limit": 10})
+	validateConformanceResult(t, "list_review_requests", listed, resolved, advertised)
+	markConformanceInvocation(executed, "list_review_requests", "default")
+
+	created2 := call(t, client, "create_issue", map[string]any{"type": "task", "title": "Review conformance 2", "status": "review"})
+	validateConformanceResult(t, "create_issue", created2, resolved, advertised)
+	var issue2 struct {
+		ID string `json:"id"`
+	}
+	decodeStructured(t, created2, &issue2)
+	version2, event2 := currentReviewTargetPosition(t, db, issue2.ID)
+	request2 := call(t, client, "create_review_request", map[string]any{
+		"issue_id": issue2.ID, "target_issue_version": version2, "target_event_id": event2,
+	})
+	validateConformanceResult(t, "create_review_request", request2, resolved, advertised)
+	var second struct {
+		ID string `json:"id"`
+	}
+	decodeStructured(t, request2, &second)
+	cancelled := call(t, client, "cancel_review_request", map[string]any{
+		"review_request_id": second.ID, "expected_version": 1,
+	})
+	validateConformanceResult(t, "cancel_review_request", cancelled, resolved, advertised)
+	markConformanceInvocation(executed, "cancel_review_request", "default")
+
+	created3 := call(t, client, "create_issue", map[string]any{"type": "task", "title": "Review conformance 3", "status": "review"})
+	validateConformanceResult(t, "create_issue", created3, resolved, advertised)
+	var issue3 struct {
+		ID string `json:"id"`
+	}
+	decodeStructured(t, created3, &issue3)
+	version3, event3 := currentReviewTargetPosition(t, db, issue3.ID)
+	request3 := call(t, client, "create_review_request", map[string]any{
+		"issue_id": issue3.ID, "target_issue_version": version3, "target_event_id": event3,
+	})
+	validateConformanceResult(t, "create_review_request", request3, resolved, advertised)
+	var third struct {
+		ID string `json:"id"`
+	}
+	decodeStructured(t, request3, &third)
+	successorVersion, successorEventID := advanceReviewedIssueForTest(t, db, issue3.ID, source.Now().UTC())
+	replaced := call(t, client, "replace_review_request", map[string]any{
+		"predecessor_request_id": third.ID, "predecessor_expected_version": 1,
+		"target_issue_version": successorVersion, "target_event_id": successorEventID,
+		"idempotency_key": "replace-key-output-conformance",
+	})
+	validateConformanceResult(t, "replace_review_request", replaced, resolved, advertised)
+	markConformanceInvocation(executed, "replace_review_request", "default")
+}
+
 // conformanceState threads IDs and tokens captured from one step's output
 // into later steps' input, mirroring a real agent session's use of the tool
 // catalog against one issue/attempt/review lifecycle.
@@ -143,10 +298,21 @@ type conformanceState struct {
 
 	labelID string
 
-	archivableID string
+	archivableID        string
+	archivableVersion   float64
+	archivableFullID    string
+	archivableCompactID string
+
+	policyID string
 
 	attemptID  string
 	leaseToken string
+
+	claimCoverageIssueID    string
+	claimCoverageAttemptID  string
+	claimCoverageLeaseToken string
+
+	reservationID string
 
 	commentID string
 
@@ -193,10 +359,50 @@ func structuredField[T any](t *testing.T, result *sdkmcp.CallToolResult, path ..
 	panic("unreachable: empty path")
 }
 
+func structuredVersion(t *testing.T, result *sdkmcp.CallToolResult) float64 {
+	t.Helper()
+	current, ok := result.StructuredContent.(map[string]any)
+	if !ok {
+		t.Fatalf("structuredContent is not an object: %#v", result.StructuredContent)
+	}
+	value, present := current["version"]
+	if !present {
+		t.Fatalf("structuredContent missing field %q: %#v", "version", result.StructuredContent)
+	}
+	switch typed := value.(type) {
+	case float64:
+		return typed
+	case int64:
+		return float64(typed)
+	case json.Number:
+		parsed, err := typed.Float64()
+		if err != nil {
+			t.Fatalf("structuredContent version %q is not numeric", typed)
+		}
+		return parsed
+	case string:
+		parsed, err := strconv.ParseFloat(typed, 64)
+		if err != nil {
+			t.Fatalf("structuredContent version %q is not numeric", typed)
+		}
+		return parsed
+	default:
+		t.Fatalf("structuredContent version = %#v, want numeric", value)
+		return 0
+	}
+}
+
 // conformanceSteps is the fixed, ordered fixture scenario. Add new steps by
 // appending -- later steps may depend on any earlier step's captured state,
 // but never the reverse, so keep dependency order in mind when inserting.
 var conformanceSteps = []conformanceStep{
+	{
+		name: "open_project",
+		tool: "open_project",
+		args: func(_ *testing.T, _ *conformanceState) map[string]any {
+			return map[string]any{"project_id": projectID}
+		},
+	},
 	{
 		name: "create_agent_session",
 		tool: "create_agent_session",
@@ -233,6 +439,57 @@ var conformanceSteps = []conformanceStep{
 		},
 	},
 	{
+		name: "create_issue/compact",
+		tool: "create_issue",
+		args: func(_ *testing.T, _ *conformanceState) map[string]any {
+			return map[string]any{"type": "task", "title": "Conformance compact create", "priority": "medium", "view": "compact"}
+		},
+	},
+	{
+		name: "manage_workflow_policy",
+		tool: "manage_workflow_policy",
+		args: func(_ *testing.T, _ *conformanceState) map[string]any {
+			return map[string]any{
+				"action": "create",
+				"requirements": []map[string]any{
+					{"key": "acceptance", "kind": "issue_field_nonblank", "field": "acceptance_criteria"},
+					{"key": "implementation", "kind": "attempt_evidence", "evidence_key": "implementation"},
+				},
+			}
+		},
+		capture: func(t *testing.T, state *conformanceState, result *sdkmcp.CallToolResult) {
+			state.policyID = structuredField[string](t, result, "id")
+		},
+	},
+	{
+		name: "get_workflow_policy/compact",
+		tool: "get_workflow_policy",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"policy_id": state.policyID, "view": "compact"}
+		},
+	},
+	{
+		name: "get_workflow_policy/full",
+		tool: "get_workflow_policy",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"policy_id": state.policyID, "view": "full"}
+		},
+	},
+	{
+		name: "get_workflow_policy/default",
+		tool: "get_workflow_policy",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"policy_id": state.policyID}
+		},
+	},
+	{
+		name: "list_workflow_policies",
+		tool: "list_workflow_policies",
+		args: func(_ *testing.T, _ *conformanceState) map[string]any {
+			return map[string]any{}
+		},
+	},
+	{
 		name: "list_labels",
 		tool: "list_labels",
 		args: func(_ *testing.T, _ *conformanceState) map[string]any { return map[string]any{} },
@@ -245,10 +502,31 @@ var conformanceSteps = []conformanceStep{
 		},
 	},
 	{
+		name: "update_issue/full",
+		tool: "update_issue",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"issue_id": state.issueID, "expected_version": float64(2), "changes": map[string]any{"priority": "high"}, "view": "full"}
+		},
+	},
+	{
+		name: "update_issue/compact",
+		tool: "update_issue",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"issue_id": state.issueID, "expected_version": float64(3), "changes": map[string]any{"priority": "medium"}, "view": "compact"}
+		},
+	},
+	{
 		name: "get_issue/compact",
 		tool: "get_issue",
 		args: func(_ *testing.T, state *conformanceState) map[string]any {
 			return map[string]any{"issue_id": state.issueDisplayID, "view": "compact"}
+		},
+	},
+	{
+		name: "get_issue/standard",
+		tool: "get_issue",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"issue_id": state.issueDisplayID, "view": "standard"}
 		},
 	},
 	{
@@ -259,6 +537,13 @@ var conformanceSteps = []conformanceStep{
 		},
 	},
 	{
+		name: "get_issue/default",
+		tool: "get_issue",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"issue_id": state.issueDisplayID}
+		},
+	},
+	{
 		name: "list_issues",
 		tool: "list_issues",
 		args: func(_ *testing.T, _ *conformanceState) map[string]any {
@@ -266,14 +551,105 @@ var conformanceSteps = []conformanceStep{
 		},
 	},
 	{
-		name: "claim_issue",
+		name: "list_issues/full",
+		tool: "list_issues",
+		args: func(_ *testing.T, _ *conformanceState) map[string]any {
+			return map[string]any{"statuses": []string{"ready"}, "limit": float64(5), "view": "full"}
+		},
+	},
+	{
+		name: "list_issues/compact",
+		tool: "list_issues",
+		args: func(_ *testing.T, _ *conformanceState) map[string]any {
+			return map[string]any{"statuses": []string{"ready"}, "limit": float64(5), "view": "compact"}
+		},
+	},
+	{
+		name: "evaluate_gates",
+		tool: "evaluate_gates",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"issue_id": state.issueDisplayID, "enforcement_point": "claim_work"}
+		},
+	},
+	{
+		name: "claim_issue/compact",
 		tool: "claim_issue",
 		args: func(_ *testing.T, state *conformanceState) map[string]any {
-			return map[string]any{"issue_id": state.issueDisplayID, "lease_seconds": float64(900)}
+			return map[string]any{"issue_id": state.issueDisplayID, "lease_seconds": float64(900), "view": "compact"}
 		},
 		capture: func(t *testing.T, state *conformanceState, result *sdkmcp.CallToolResult) {
 			state.attemptID = structuredField[string](t, result, "attempt", "id")
 			state.leaseToken = structuredField[string](t, result, "lease_token")
+		},
+	},
+	{
+		name: "reserve_resources",
+		tool: "reserve_resources",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{
+				"attempt_id": state.attemptID, "lease_token": state.leaseToken,
+				"resources": []map[string]any{{"kind": "file", "path": "conformance.txt"}},
+			}
+		},
+		capture: func(t *testing.T, state *conformanceState, result *sdkmcp.CallToolResult) {
+			var output struct {
+				Reservations []struct {
+					ID string `json:"id"`
+				} `json:"reservations"`
+			}
+			decodeStructured(t, result, &output)
+			if len(output.Reservations) == 0 {
+				t.Fatal("reserve_resources returned no reservation")
+			}
+			state.reservationID = output.Reservations[0].ID
+		},
+	},
+	{
+		name: "list_resource_reservations",
+		tool: "list_resource_reservations",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"attempt_id": state.attemptID}
+		},
+	},
+	{
+		name: "get_resource_reservation/compact",
+		tool: "get_resource_reservation",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"reservation_id": state.reservationID, "view": "compact"}
+		},
+	},
+	{
+		name: "get_resource_reservation/full",
+		tool: "get_resource_reservation",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"reservation_id": state.reservationID, "view": "full"}
+		},
+	},
+	{
+		name: "get_resource_reservation/default",
+		tool: "get_resource_reservation",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"reservation_id": state.reservationID}
+		},
+	},
+	{
+		name: "submit_gate_evidence",
+		tool: "submit_gate_evidence",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{
+				"attempt_id": state.attemptID, "lease_token": state.leaseToken,
+				"key": "implementation", "result": "satisfied", "summary": "Implementation evidence supplied",
+			}
+		},
+	},
+	{
+		name: "release_resources",
+		tool: "release_resources",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{
+				"attempt_id": state.attemptID, "lease_token": state.leaseToken,
+				"reservation_ids": []string{},
+			}
 		},
 	},
 	{
@@ -344,6 +720,13 @@ var conformanceSteps = []conformanceStep{
 		},
 	},
 	{
+		name: "get_issue_graph/compact",
+		tool: "get_issue_graph",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"root_issue_id": state.issueDisplayID, "view": "compact"}
+		},
+	},
+	{
 		name: "get_planning_graph",
 		tool: "get_planning_graph",
 		args: func(_ *testing.T, _ *conformanceState) map[string]any { return map[string]any{} },
@@ -364,10 +747,10 @@ var conformanceSteps = []conformanceStep{
 		},
 	},
 	{
-		name: "claim_issue/review",
+		name: "claim_issue/review/full",
 		tool: "claim_issue",
 		args: func(_ *testing.T, state *conformanceState) map[string]any {
-			return map[string]any{"issue_id": state.issueDisplayID, "lease_seconds": float64(900)}
+			return map[string]any{"issue_id": state.issueDisplayID, "lease_seconds": float64(900), "view": "full"}
 		},
 		capture: func(t *testing.T, state *conformanceState, result *sdkmcp.CallToolResult) {
 			state.attemptID = structuredField[string](t, result, "attempt", "id")
@@ -385,12 +768,56 @@ var conformanceSteps = []conformanceStep{
 		},
 	},
 	{
-		name: "finish_attempt/review_to_done",
+		name: "finish_attempt/review_to_done/full",
 		tool: "finish_attempt",
 		args: func(_ *testing.T, state *conformanceState) map[string]any {
 			return map[string]any{
 				"attempt_id": state.attemptID, "lease_token": state.leaseToken,
-				"outcome": "completed", "result_summary": "approved", "review_outcome": "approved",
+				"outcome": "completed", "result_summary": "approved", "review_outcome": "approved", "view": "full",
+			}
+		},
+	},
+	{
+		name: "create_issue/claim_view_default",
+		tool: "create_issue",
+		args: func(_ *testing.T, _ *conformanceState) map[string]any {
+			return map[string]any{
+				"type": "task", "title": "Claim view coverage", "priority": "low", "status": "ready",
+				"acceptance_criteria": "coverage acceptance",
+			}
+		},
+		capture: func(t *testing.T, state *conformanceState, result *sdkmcp.CallToolResult) {
+			state.claimCoverageIssueID = structuredField[string](t, result, "id")
+		},
+	},
+	{
+		name: "claim_issue/default",
+		tool: "claim_issue",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"issue_id": state.claimCoverageIssueID, "lease_seconds": float64(900)}
+		},
+		capture: func(t *testing.T, state *conformanceState, result *sdkmcp.CallToolResult) {
+			state.claimCoverageAttemptID = structuredField[string](t, result, "attempt", "id")
+			state.claimCoverageLeaseToken = structuredField[string](t, result, "lease_token")
+		},
+	},
+	{
+		name: "submit_gate_evidence/coverage_attempt",
+		tool: "submit_gate_evidence",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{
+				"attempt_id": state.claimCoverageAttemptID, "lease_token": state.claimCoverageLeaseToken,
+				"key": "implementation", "result": "satisfied", "summary": "Implementation evidence supplied",
+			}
+		},
+	},
+	{
+		name: "finish_attempt/compact",
+		tool: "finish_attempt",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{
+				"attempt_id": state.claimCoverageAttemptID, "lease_token": state.claimCoverageLeaseToken,
+				"outcome": "completed", "result_summary": "coverage complete", "target_issue_status": "done", "view": "compact",
 			}
 		},
 	},
@@ -405,20 +832,105 @@ var conformanceSteps = []conformanceStep{
 		},
 	},
 	{
-		name: "create_issue/archivable",
+		name: "create_issue/archivable/full",
 		tool: "create_issue",
 		args: func(_ *testing.T, _ *conformanceState) map[string]any {
-			return map[string]any{"type": "task", "title": "Conformance archivable", "priority": "low"}
+			return map[string]any{"type": "task", "title": "Conformance archivable", "priority": "low", "view": "full"}
 		},
 		capture: func(t *testing.T, state *conformanceState, result *sdkmcp.CallToolResult) {
 			state.archivableID = structuredField[string](t, result, "id")
+			state.archivableVersion = structuredVersion(t, result)
+		},
+	},
+	{
+		name: "create_issue/archive_full",
+		tool: "create_issue",
+		args: func(_ *testing.T, _ *conformanceState) map[string]any {
+			return map[string]any{"type": "task", "title": "Conformance archive full", "priority": "low"}
+		},
+		capture: func(t *testing.T, state *conformanceState, result *sdkmcp.CallToolResult) {
+			state.archivableFullID = structuredField[string](t, result, "id")
+		},
+	},
+	{
+		name: "archive_issue/full",
+		tool: "archive_issue",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"issue_id": state.archivableFullID, "expected_version": float64(1), "view": "full"}
+		},
+	},
+	{
+		name: "create_issue/archive_compact",
+		tool: "create_issue",
+		args: func(_ *testing.T, _ *conformanceState) map[string]any {
+			return map[string]any{"type": "task", "title": "Conformance archive compact", "priority": "low"}
+		},
+		capture: func(t *testing.T, state *conformanceState, result *sdkmcp.CallToolResult) {
+			state.archivableCompactID = structuredField[string](t, result, "id")
+		},
+	},
+	{
+		name: "archive_issue/compact",
+		tool: "archive_issue",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"issue_id": state.archivableCompactID, "expected_version": float64(1), "view": "compact"}
 		},
 	},
 	{
 		name: "archive_issue",
 		tool: "archive_issue",
 		args: func(_ *testing.T, state *conformanceState) map[string]any {
-			return map[string]any{"issue_id": state.archivableID, "expected_version": float64(1)}
+			return map[string]any{"issue_id": state.archivableID, "expected_version": state.archivableVersion}
+		},
+		capture: func(t *testing.T, state *conformanceState, result *sdkmcp.CallToolResult) {
+			state.archivableVersion = structuredVersion(t, result)
+		},
+	},
+	{
+		name: "unarchive_issue/compact",
+		tool: "unarchive_issue",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"issue_id": state.archivableID, "expected_version": state.archivableVersion, "view": "compact"}
+		},
+		capture: func(t *testing.T, state *conformanceState, result *sdkmcp.CallToolResult) {
+			state.archivableVersion = structuredVersion(t, result)
+		},
+	},
+	{
+		name: "archive_issue/for_unarchive_full",
+		tool: "archive_issue",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"issue_id": state.archivableID, "expected_version": state.archivableVersion}
+		},
+		capture: func(t *testing.T, state *conformanceState, result *sdkmcp.CallToolResult) {
+			state.archivableVersion = structuredVersion(t, result)
+		},
+	},
+	{
+		name: "unarchive_issue/full",
+		tool: "unarchive_issue",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"issue_id": state.archivableID, "expected_version": state.archivableVersion, "view": "full"}
+		},
+		capture: func(t *testing.T, state *conformanceState, result *sdkmcp.CallToolResult) {
+			state.archivableVersion = structuredVersion(t, result)
+		},
+	},
+	{
+		name: "archive_issue/for_unarchive_default",
+		tool: "archive_issue",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"issue_id": state.archivableID, "expected_version": state.archivableVersion}
+		},
+		capture: func(t *testing.T, state *conformanceState, result *sdkmcp.CallToolResult) {
+			state.archivableVersion = structuredVersion(t, result)
+		},
+	},
+	{
+		name: "unarchive_issue/default",
+		tool: "unarchive_issue",
+		args: func(_ *testing.T, state *conformanceState) map[string]any {
+			return map[string]any{"issue_id": state.archivableID, "expected_version": state.archivableVersion}
 		},
 	},
 	{

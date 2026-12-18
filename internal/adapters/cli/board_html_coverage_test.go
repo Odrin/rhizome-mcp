@@ -157,6 +157,36 @@ func tableRowFor(t *testing.T, html, marker string) string {
 	return html[rowStart : index+rowEnd+len("</tr>")]
 }
 
+func TestEffectiveStatusForIssueUsesOnlyUnexpiredActiveAttempts(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name    string
+		attempt *domain.WorkAttempt
+		want    domain.EffectiveStatus
+	}{
+		{name: "no attempt", want: domain.EffectiveStatusReady},
+		{name: "completed", attempt: &domain.WorkAttempt{Status: domain.AttemptStatusCompleted, LeaseExpiresAt: now.Add(time.Hour)}, want: domain.EffectiveStatusReady},
+		{name: "expired", attempt: &domain.WorkAttempt{Status: domain.AttemptStatusActive, LeaseExpiresAt: now.Add(-time.Hour)}, want: domain.EffectiveStatusReady},
+		{name: "active", attempt: &domain.WorkAttempt{Status: domain.AttemptStatusActive, LeaseExpiresAt: now.Add(time.Hour)}, want: domain.EffectiveStatusInProgress},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			detail := domain.IssueDetail{Issue: domain.Issue{Status: domain.StatusReady}, LatestAttempt: tt.attempt}
+			if got := EffectiveStatusForIssue(detail); got != tt.want {
+				t.Fatalf("effective status = %q, want %q", got, tt.want)
+			}
+		})
+	}
+	detail := domain.IssueDetail{
+		Issue:               domain.Issue{ID: "issue", Status: domain.StatusReady},
+		RootIssueProjection: &domain.IssueProjection{Issue: domain.Issue{ID: "issue"}, EffectiveStatus: domain.EffectiveStatusInProgress},
+		LatestAttempt:       &domain.WorkAttempt{Status: domain.AttemptStatusCompleted},
+	}
+	if got := EffectiveStatusForIssue(detail); got != domain.EffectiveStatusInProgress {
+		t.Fatalf("snapshot effective status = %q, want in_progress", got)
+	}
+}
+
 func TestRenderIssueDetailHTMLCoverage(t *testing.T) {
 	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 	rootID := "01ARZ3NDEKTSV4RRFFQ69G5FAV2"

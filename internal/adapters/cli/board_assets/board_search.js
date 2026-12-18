@@ -46,12 +46,30 @@
       const params = new URLSearchParams(this.windowImpl.location.search || "");
       const query = (params.get("q") || "").trim();
       const entityType = params.get("entity_type") || "";
+      this.restoreFormState(query, entityType);
       if (!query) {
         this.resetState();
         this.renderInitialState();
         return;
       }
       this.runSearch(query, {entityType: entityType || "", append: false, replace: true});
+    }
+
+    restoreFormState(query, entityType){
+      if (!this.root) {
+        return;
+      }
+      const input = this.root.querySelector("input[name=search]");
+      if (input) {
+        input.value = query || "";
+      }
+      const select = this.root.querySelector("select[name=entity_type]");
+      if (select) {
+        select.value = entityType || "all";
+        if (!select.value) {
+          select.value = "all";
+        }
+      }
     }
 
     submitForm(){
@@ -86,12 +104,18 @@
       if (this.historyImpl && typeof this.historyImpl.pushState === "function") {
         this.historyImpl.pushState({query, entityType}, "", nextUrl);
       }
-      if (this.windowImpl && this.windowImpl.location) {
-        this.windowImpl.location.search = suffix ? "?" + suffix : "";
-      }
     }
 
     resetState(){
+      this.requestId += 1;
+      if (this.activeController) {
+        try {
+          this.activeController.abort();
+        } catch (error) {
+          // ignore abort errors
+        }
+      }
+      this.activeController = null;
       this.currentQuery = "";
       this.currentEntityType = "";
       this.results = [];

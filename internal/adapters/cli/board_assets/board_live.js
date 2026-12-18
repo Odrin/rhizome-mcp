@@ -151,9 +151,10 @@
           this.lastWatermark = watermark;
         }
         // The ready watermark was captured before open started its catch-up.
-        const shouldRefresh = !refreshedOnOpen && (watermarkChanged ||
+        const shouldRefresh = !refreshedOnOpen && (watermarkChanged || reconnecting ||
           (this.needsReconnectRefresh && this.timer === null && !this.refreshPromise));
         refreshedOnOpen = false;
+        reconnecting = false;
         if (shouldRefresh) {
           this.refresh(true);
         }
@@ -190,6 +191,7 @@
         es.addEventListener("open", onOpen);
         es.addEventListener("ready", onReady);
         es.addEventListener("board_changed", onBoardChanged);
+        es.addEventListener("board_error", onError);
         es.addEventListener("error", onError);
       } else {
         es.onopen = onOpen;
@@ -295,30 +297,50 @@
       if (!newMain || !this.root) {
         return;
       }
-      const previousOpenDetails = [];
+      const previousDetailStates = new Map();
       this.root.querySelectorAll("details[id]").forEach((detail) => {
-        if (detail.open) {
-          previousOpenDetails.push(detail.id);
-        }
+        previousDetailStates.set(detail.id, !!detail.open);
       });
       const activeElement = this.documentImpl.activeElement;
       const focusedID = activeElement && activeElement.id ? activeElement.id : "";
+      const selectionStart = activeElement && typeof activeElement.selectionStart === "number" ? activeElement.selectionStart : null;
+      const selectionEnd = activeElement && typeof activeElement.selectionEnd === "number" ? activeElement.selectionEnd : null;
+      const selectionDirection = activeElement && typeof activeElement.selectionDirection === "string" ? activeElement.selectionDirection : null;
       const previousScrollY = this.windowImpl.scrollY;
-      this.root.innerHTML = newMain.innerHTML;
+
+      const existingSearch = this.root.querySelector("[data-board-search-section]");
+      const replacementSearch = newMain.querySelector("[data-board-search-section]");
+      if (existingSearch && replacementSearch) {
+        replacementSearch.parentNode.replaceChild(existingSearch, replacementSearch);
+      }
+      this.root.replaceChildren(...newMain.childNodes);
       this.root.querySelectorAll("details[id]").forEach((detail) => {
-        if (previousOpenDetails.includes(detail.id)) {
-          detail.open = true;
+        if (previousDetailStates.has(detail.id)) {
+          detail.open = previousDetailStates.get(detail.id);
         }
       });
-      if (focusedID) {
+      if (activeElement && existingSearch && this.root.contains(existingSearch) && existingSearch.contains(activeElement)) {
+        activeElement.focus();
+        this.restoreSelection(activeElement, selectionStart, selectionEnd, selectionDirection);
+      } else if (focusedID) {
         const nextFocusTarget = this.root.querySelector("#" + focusedID);
         if (nextFocusTarget) {
           nextFocusTarget.focus();
+          this.restoreSelection(nextFocusTarget, selectionStart, selectionEnd, selectionDirection);
         }
       }
       this.windowImpl.scrollTo(0, previousScrollY);
       this.lastSuccessfulRefreshAt = this.nowImpl();
       this.renderStaleStatus();
+    }
+
+    restoreSelection(element, start, end, direction){
+      if (!element || start === null || end === null) {
+        return;
+      }
+      if (typeof element.setSelectionRange === "function") {
+        element.setSelectionRange(start, end, direction || "none");
+      }
     }
 
     markStale(){

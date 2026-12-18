@@ -1054,6 +1054,15 @@ func schemaEvaluateGates() *jsonschema.Schema {
 }
 
 func schemaWorkflowPolicyOutput() *jsonschema.Schema { return typedSchema[workflowPolicyDTO]() }
+func schemaGetWorkflowPolicyOutput() *jsonschema.Schema {
+	return &jsonschema.Schema{
+		Type: "object",
+		OneOf: []*jsonschema.Schema{
+			typedSchema[workflowPolicySummaryDTO](),
+			typedSchema[workflowPolicyDTO](),
+		},
+	}
+}
 func schemaWorkflowPolicyListOutput() *jsonschema.Schema {
 	return typedSchema[workflowPolicyListOutput]()
 }

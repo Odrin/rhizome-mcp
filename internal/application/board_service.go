@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
 
 	"rhizome-mcp/internal/clock"
@@ -176,6 +178,24 @@ func (service *BoardService) GetBoard(ctx context.Context) (domain.BoardResult, 
 	for index, item := range reviewPage.Items {
 		reviewRequests[index] = item.Request
 	}
+	issueDisplayIDs := make(map[string]string)
+	for _, request := range reviewRequests {
+		issue, err := service.issueService.GetIssue(ctx, request.IssueID)
+		if err != nil {
+			return domain.BoardResult{}, err
+		}
+		displayID := strings.TrimSpace(issue.DisplayID)
+		if displayID == "" && issue.SequenceNo > 0 {
+			identifier, err := domain.ParseIssueIdentifier(fmt.Sprintf("ISSUE-%d", issue.SequenceNo))
+			if err != nil {
+				return domain.BoardResult{}, err
+			}
+			displayID = identifier.Value
+		}
+		if displayID != "" {
+			issueDisplayIDs[request.IssueID] = displayID
+		}
+	}
 
 	// The board answers "what can I work on", so finished work (done/cancelled)
 	// must not consume the node budget. Request the graph without terminal nodes.
@@ -196,6 +216,7 @@ func (service *BoardService) GetBoard(ctx context.Context) (domain.BoardResult, 
 		BlockedIssues:      blockedPage.Items,
 		ReviewRequests:     reviewRequests,
 		PlanningGraph:      planningGraph,
+		IssueDisplayIDs:    issueDisplayIDs,
 		Truncation: domain.BoardTruncation{
 			BlockedIssues:      blockedPage.HasMore,
 			ActiveAttempts:     activeAttemptList.HasMore,

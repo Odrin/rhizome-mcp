@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	mcpadapter "rhizome-mcp/internal/adapters/mcp"
@@ -32,6 +33,86 @@ import (
 )
 
 const projectID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+
+func TestWorkflowPolicyGetCompactFullOutputSchemas(t *testing.T) {
+	ctx := context.Background()
+	db, source := openDatabase(t, filepath.Join(t.TempDir(), "workflow-policy-output.db"))
+	defer db.Close(ctx)
+	client, stop := newClient(t, composeServices(t, db, source))
+	defer stop()
+
+	created := call(t, client, "manage_workflow_policy", map[string]any{
+		"action": "create",
+		"requirements": []map[string]any{
+			{"key": "acceptance", "kind": "issue_field_nonblank", "field": "acceptance_criteria"},
+		},
+	})
+	if created.IsError {
+		t.Fatalf("manage_workflow_policy create failed: %#v", created)
+	}
+	var policy struct {
+		ID string `json:"id"`
+	}
+	decodeStructured(t, created, &policy)
+
+	strict := mcpadapter.StrictOutputSchemaForTest("get_workflow_policy")
+	if strict == nil {
+		t.Fatal("get_workflow_policy strict output schema missing")
+	}
+	strictResolved, err := strict.Resolve(nil)
+	if err != nil {
+		t.Fatalf("resolve get_workflow_policy strict schema: %v", err)
+	}
+
+	for _, view := range []string{"compact", "full"} {
+		result := call(t, client, "get_workflow_policy", map[string]any{"policy_id": policy.ID, "view": view})
+		if result.IsError {
+			t.Fatalf("get_workflow_policy %s failed: %#v", view, result)
+		}
+		if err := strictResolved.Validate(result.StructuredContent); err != nil {
+			t.Fatalf("get_workflow_policy %s failed strict schema: %v", view, err)
+		}
+		payload, err := json.Marshal(result.StructuredContent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(payload, &object); err != nil {
+			t.Fatal(err)
+		}
+		_, hasRequirements := object["requirements"]
+		if view == "compact" && hasRequirements {
+			t.Fatalf("compact policy result unexpectedly contains requirements: %s", payload)
+		}
+		if view == "full" && !hasRequirements {
+			t.Fatalf("full policy result lacks requirements: %s", payload)
+		}
+	}
+
+	tools, err := client.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := toolNamed(t, tools.Tools, "get_workflow_policy")
+	data, err := json.Marshal(tool.OutputSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var advertised jsonschema.Schema
+	if err := json.Unmarshal(data, &advertised); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := advertised.Resolve(nil)
+	if err != nil {
+		t.Fatalf("resolve get_workflow_policy advertised schema: %v", err)
+	}
+	for _, view := range []string{"compact", "full"} {
+		result := call(t, client, "get_workflow_policy", map[string]any{"policy_id": policy.ID, "view": view})
+		if err := resolved.Validate(result.StructuredContent); err != nil {
+			t.Fatalf("get_workflow_policy %s failed advertised schema: %v", view, err)
+		}
+	}
+}
 
 func TestWorkflowPolicyToolsUpdateArchiveAndRequiredFields(t *testing.T) {
 	ctx := context.Background()

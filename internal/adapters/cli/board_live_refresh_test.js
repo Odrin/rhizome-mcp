@@ -8,6 +8,10 @@ function extractBoardLiveRefreshScript() {
   return fs.readFileSync(path.join(__dirname, "board_assets", "board_live.js"), "utf8");
 }
 
+function extractBoardSearchScript() {
+  return fs.readFileSync(path.join(__dirname, "board_assets", "board_search.js"), "utf8");
+}
+
 class FakeElement {
   constructor(tagName, attrs = {}) {
     this.tagName = tagName.toUpperCase();
@@ -24,6 +28,10 @@ class FakeElement {
     this.isFocused = false;
     this.dataset = {};
     this.ownerDocument = null;
+    this.value = attrs.value || "";
+    this.selectionStart = this.value.length;
+    this.selectionEnd = this.value.length;
+    this.selectionDirection = "none";
   }
 
   setAttribute(name, value) {
@@ -40,10 +48,41 @@ class FakeElement {
     return this.attributes[name] ?? null;
   }
 
+  get childNodes() {
+    return this.children;
+  }
+
   appendChild(child) {
     child.parentNode = this;
     child.ownerDocument = this.ownerDocument;
     this.children.push(child);
+  }
+
+  replaceChild(child, ref) {
+    child.parentNode = this;
+    child.ownerDocument = this.ownerDocument;
+    const index = this.children.indexOf(ref);
+    if (index >= 0) {
+      this.children[index] = child;
+    } else {
+      this.children.push(child);
+    }
+    if (ref && ref.parentNode === this) {
+      ref.parentNode = null;
+    }
+  }
+
+  replaceChildren(...children) {
+    for (const child of this.children) {
+      if (child && child.parentNode === this) child.parentNode = null;
+    }
+    this.children = [];
+    for (const child of children) {
+      if (!child) continue;
+      child.parentNode = this;
+      child.ownerDocument = this.ownerDocument;
+      this.children.push(child);
+    }
   }
 
   insertBefore(child, ref) {
@@ -64,6 +103,12 @@ class FakeElement {
     }
   }
 
+  setSelectionRange(start, end, direction) {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+    this.selectionDirection = direction || "none";
+  }
+
   addEventListener(event, handler) {
     this.listeners[event] ||= [];
     this.listeners[event].push(handler);
@@ -78,6 +123,33 @@ class FakeElement {
   querySelector(selector) {
     if (selector === "main[data-board-main]") {
       return this.findDescendant((child) => child.tagName === "MAIN" && child.getAttribute("data-board-main") !== null);
+    }
+    if (selector === "[data-board-search-section]") {
+      return this.findDescendant((child) => child.getAttribute("data-board-search-section") !== null);
+    }
+    if (selector === "form[data-board-search-form]") {
+      return this.findDescendant((child) => child.tagName === "FORM" && child.getAttribute("data-board-search-form") !== null);
+    }
+    if (selector === "input[name=search]") {
+      return this.findDescendant((child) => child.tagName === "INPUT" && child.getAttribute("name") === "search");
+    }
+    if (selector === "select[name=entity_type]") {
+      return this.findDescendant((child) => child.tagName === "SELECT" && child.getAttribute("name") === "entity_type");
+    }
+    if (selector === "button[type=submit]") {
+      return this.findDescendant((child) => child.tagName === "BUTTON" && child.getAttribute("type") === "submit");
+    }
+    if (selector === "[data-board-search-results]") {
+      return this.findDescendant((child) => child.getAttribute("data-board-search-results") !== null);
+    }
+    if (selector === "[data-board-search-status]") {
+      return this.findDescendant((child) => child.getAttribute("data-board-search-status") !== null);
+    }
+    if (selector === "[data-board-search-result]") {
+      return this.findDescendant((child) => child.getAttribute("data-board-search-result") !== null);
+    }
+    if (selector === "button[data-board-search-load-more]") {
+      return this.findDescendant((child) => child.tagName === "BUTTON" && child.getAttribute("data-board-search-load-more") !== null);
     }
     if (selector === "details[id]") {
       return this.findDescendant((child) => child.tagName === "DETAILS" && child.id !== "");
@@ -99,7 +171,31 @@ class FakeElement {
       });
       return results;
     }
+    if (selector === "option") {
+      this.walk((child) => {
+        if (child.tagName === "OPTION") results.push(child);
+      });
+      return results;
+    }
+    if (selector === "[data-board-search-result]" || selector === "button[data-board-search-load-more]" || selector === "button[type=submit]" || selector === "button") {
+      this.walk((child) => {
+        if (selector === "[data-board-search-result]" && child.getAttribute("data-board-search-result") !== null) results.push(child);
+        if (selector === "button[data-board-search-load-more]" && child.tagName === "BUTTON" && child.getAttribute("data-board-search-load-more") !== null) results.push(child);
+        if (selector === "button[type=submit]" && child.tagName === "BUTTON" && child.getAttribute("type") === "submit") results.push(child);
+        if (selector === "button" && child.tagName === "BUTTON") results.push(child);
+      });
+      return results;
+    }
     return results;
+  }
+
+  contains(node) {
+    if (this === node) return true;
+    let found = false;
+    this.walk((child) => {
+      if (child === node) found = true;
+    });
+    return found;
   }
 
   findDescendant(predicate) {
@@ -165,6 +261,41 @@ class FakeElement {
   }
 }
 
+class FakeHistory {
+  constructor(location, windowListeners) {
+    this.state = null;
+    this.entries = [];
+    this.index = -1;
+    this.location = location;
+    this.windowListeners = windowListeners;
+  }
+  pushState(state, _, url) {
+    this.state = state;
+    this.entries.push({ url, state });
+    this.index = this.entries.length - 1;
+    this.updateLocation(url);
+  }
+  replaceState(state, _, url) {
+    this.state = state;
+    if (this.entries.length === 0) this.entries.push({ url, state });
+    else this.entries[this.index] = { url, state };
+    this.updateLocation(url);
+  }
+  updateLocation(url) {
+    const question = url.indexOf("?");
+    this.location.search = question >= 0 ? url.slice(question) : "";
+    this.location.href = "http://example.test" + url;
+  }
+  back() {
+    if (this.index > 0) {
+      this.index -= 1;
+      const entry = this.entries[this.index];
+      this.updateLocation(entry.url);
+      for (const handler of this.windowListeners.popstate || []) handler({});
+    }
+  }
+}
+
 class FakeDOMParser {
   parseFromString(body) {
     const document = new FakeElement("document");
@@ -209,7 +340,11 @@ function createHarness({ initialTestHooks = null, randomValue = 0.2, boardRespon
   };
   document.ownerDocument = document;
 
+  const location = { href: "http://example.test/search", search: "" };
+  const windowListeners = {};
   const window = {
+    location,
+    history: null,
     scrollY: 0,
     scrollTo: (x, y) => {
       window.scrollY = y;
@@ -218,7 +353,8 @@ function createHarness({ initialTestHooks = null, randomValue = 0.2, boardRespon
     __rhizomeBoardLiveClient: undefined,
     __rhizomeBoardLiveTestHooks: initialTestHooks,
   };
-  window.listeners = {};
+  window.history = new FakeHistory(location, windowListeners);
+  window.listeners = windowListeners;
   window.addEventListener = (event, handler) => {
     window.listeners[event] ||= [];
     window.listeners[event].push(handler);
@@ -261,6 +397,16 @@ function createHarness({ initialTestHooks = null, randomValue = 0.2, boardRespon
     document,
     DOMParser: FakeDOMParser,
     fetch: fetchImpl,
+    URLSearchParams,
+    URL,
+    AbortController: class AbortController {
+      constructor() {
+        this.signal = { aborted: false };
+      }
+      abort() {
+        this.signal.aborted = true;
+      }
+    },
     setTimeout: setTimeoutImpl,
     clearTimeout: clearTimeoutImpl,
     Math,
@@ -626,6 +772,41 @@ test("SSE ready and board_changed pause idle polling and refresh on demand", asy
   assert.equal(client.timer, null);
 });
 
+test("watermark polling failure falls back to polling and recovery catches up", async () => {
+  FakeEventSource.instances = [];
+  const harness = createHarness({
+    initialTestHooks: {},
+    boardResponses: [{ status: 304, ok: true, headers: { get: () => "ETAG-1" } }],
+  });
+  const Client = loadClient(extractBoardLiveRefreshScript(), harness);
+  const client = new Client(createTestRoot(harness), {
+    eventsEndpoint: "/api/events",
+    EventSource: FakeEventSource,
+    fetch: harness.fetchImpl,
+    setTimeout: harness.setTimeoutImpl,
+    clearTimeout: harness.clearTimeoutImpl,
+    random: harness.randomImpl,
+    now: harness.nowImpl,
+    document: harness.document,
+    window: harness.window,
+    DOMParser: FakeDOMParser,
+  });
+  const es = FakeEventSource.instances[0];
+  es.readyState = 1;
+  es.dispatch("ready", { data: JSON.stringify({ watermark: "wm-1" }) });
+  es.dispatch("board_error");
+  assert.equal(client.sseConnected, false);
+  assert.equal(client.staleStatus, "stale");
+  assert.equal(harness.timers.size, 1);
+  es.dispatch("ready", { data: JSON.stringify({ watermark: "wm-1" }) });
+  await flushMicrotasks();
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 1);
+  assert.equal(client.sseConnected, true);
+  assert.equal(client.staleStatus, null);
+  assert.equal(harness.timers.size, 0);
+  client.close();
+});
+
 test("SSE error falls back to exponential backoff polling until SSE reconnects", async () => {
   FakeEventSource.instances = [];
   const harness = createHarness({
@@ -880,6 +1061,126 @@ test("SSE changes during an HTML refresh queue a later refresh without overlappi
   assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 2);
   assert.equal(root.children[0].id, "newer");
   client.stop();
+});
+
+test("integrated search, live refresh, second search, and back preserve DOM and state", async () => {
+  const harness = createHarness({
+    initialTestHooks: {},
+    boardResponses: [
+      { status: 200, ok: true, headers: { get: () => "ETAG-SEARCH-1" }, text: "<main data-board-main></main>" },
+    ],
+    pageResponses: [
+      {
+        status: 200,
+        ok: true,
+        headers: { get: () => "ETAG-SEARCH-1" },
+        text: '<main data-board-main><section data-board-search-section><h2>Replacement placeholder</h2></section><details id="open-one"></details><details id="closed-one" open></details></main>',
+      },
+    ],
+  });
+
+  const root = new FakeElement("main", { id: "root-main", "data-board-main": "" });
+  root.ownerDocument = harness.document;
+  const searchSection = new FakeElement("section", { "data-board-search-section": "" });
+  searchSection.ownerDocument = harness.document;
+  const form = new FakeElement("form", { "data-board-search-form": "" });
+  const input = new FakeElement("input", { id: "board-search-query", name: "search", value: "" });
+  const select = new FakeElement("select", { name: "entity_type" });
+  for (const value of ["all", "issue", "comment"]) {
+    select.appendChild(new FakeElement("option", { value }));
+  }
+  select.value = "all";
+  const submit = new FakeElement("button", { type: "submit" });
+  const status = new FakeElement("div", { "data-board-search-status": "" });
+  const results = new FakeElement("div", { "data-board-search-results": "" });
+  form.appendChild(input);
+  form.appendChild(select);
+  form.appendChild(submit);
+  searchSection.appendChild(form);
+  searchSection.appendChild(status);
+  searchSection.appendChild(results);
+  root.appendChild(searchSection);
+
+  const openDetail = new FakeElement("details", { id: "open-one" });
+  openDetail.open = true;
+  const closedDetail = new FakeElement("details", { id: "closed-one" });
+  closedDetail.open = false;
+  root.appendChild(openDetail);
+  root.appendChild(closedDetail);
+
+  harness.document.children = [root];
+  harness.document.querySelector = (selector) => (selector === "main[data-board-main]" ? root : null);
+  harness.document.querySelectorAll = () => [];
+  harness.document.activeElement = input;
+  input.selectionStart = 1;
+  input.selectionEnd = 4;
+  input.selectionDirection = "forward";
+  harness.window.scrollY = 88;
+
+  loadClient(extractBoardLiveRefreshScript(), harness);
+  const searchContext = vm.createContext(harness.context);
+  vm.runInContext(extractBoardSearchScript(), searchContext, { filename: "board_search.js" });
+  const liveClient = harness.window.__rhizomeBoardLiveClient;
+  const searchClient = harness.window.__rhizomeBoardSearchClient;
+  assert.ok(liveClient);
+  assert.ok(searchClient);
+
+  let searchRequests = 0;
+  searchClient.fetchImpl = async (url) => {
+    searchRequests += 1;
+    const isAlpha = url.includes("q=alpha");
+    const isBeta = url.includes("q=beta");
+    const title = isAlpha ? "Alpha result" : (isBeta ? "Beta result" : "Back result");
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => "" },
+      json: async () => ({
+        results: [{ entity_type: "issue", entity_id: title, issue_id: "ISSUE-1", title, snippet: title }],
+        next_cursor: null,
+        has_more: false,
+      }),
+    };
+  };
+
+  input.value = "alpha";
+  select.value = "issue";
+  let prevented = 0;
+  form.listeners.submit[0]({ preventDefault: () => { prevented += 1; } });
+  await flushMicrotasks();
+  assert.equal(prevented, 1);
+  assert.equal(searchRequests, 1);
+  assert.equal(results.querySelector("[data-board-search-result]").children[0].textContent, "Alpha result");
+
+  await liveClient.refresh(false);
+  assert.equal(root.querySelector("[data-board-search-section]"), searchSection);
+  assert.equal(form.listeners.submit.length, 1);
+  assert.equal(root.querySelectorAll("details[id]").length, 2);
+  assert.equal(root.querySelector("#open-one").open, true);
+  assert.equal(root.querySelector("#closed-one").open, false);
+  assert.equal(harness.document.activeElement, input);
+  assert.equal(input.selectionStart, 1);
+  assert.equal(input.selectionEnd, 4);
+  assert.equal(harness.window.scrollY, 88);
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/search").length, 0);
+
+  input.value = "beta";
+  select.value = "comment";
+  form.listeners.submit[0]({ preventDefault: () => {} });
+  await flushMicrotasks();
+  assert.equal(searchRequests, 2);
+  assert.equal(results.querySelector("[data-board-search-result]").children[0].textContent, "Beta result");
+
+  harness.window.history.back();
+  await flushMicrotasks();
+  assert.equal(searchRequests, 3);
+  assert.equal(input.value, "alpha");
+  assert.equal(select.value, "issue");
+  assert.equal(results.querySelector("[data-board-search-result]").children[0].textContent, "Alpha result");
+  assert.equal(harness.window.location.search, "?q=alpha&entity_type=issue");
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 1);
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/search").length, 0);
+  liveClient.stop();
 });
 
 for (const failure of ["api", "page"]) {

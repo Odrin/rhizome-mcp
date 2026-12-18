@@ -225,6 +225,15 @@ type issueDetailActivityItemViewModel struct {
 
 func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewModel {
 	mapping := issueDisplayIDMap(result.PlanningGraph.Nodes)
+	reviewMapping := make(map[string]string, len(mapping)+len(result.IssueDisplayIDs))
+	for issueID, displayID := range mapping {
+		reviewMapping[issueID] = displayID
+	}
+	for issueID, displayID := range result.IssueDisplayIDs {
+		if candidate := strings.TrimSpace(displayID); candidate != "" {
+			reviewMapping[issueID] = candidate
+		}
+	}
 	vm := boardStaticPageViewModel{
 		Title:                       "Rhizome status board",
 		GeneratedAt:                 result.GeneratedAt.Format(time.RFC3339),
@@ -275,7 +284,7 @@ func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewM
 	for _, request := range result.ReviewRequests {
 		vm.ReviewRequests = append(vm.ReviewRequests, boardReviewRequestViewModel{
 			ID:            request.ID,
-			IssueLabel:    issueDisplayLabel(request.IssueID, "", mapping),
+			IssueLabel:    issueDisplayLabel(request.IssueID, "", reviewMapping),
 			Status:        string(request.Status),
 			TargetVersion: int(request.TargetIssueVersion),
 			CreatedAt:     request.CreatedAt.Format(time.RFC3339),
@@ -286,6 +295,15 @@ func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewM
 
 func newBoardServedPageViewModel(result domain.BoardResult, state servedBoardSearchState) boardServedPageViewModel {
 	mapping := issueDisplayIDMap(result.PlanningGraph.Nodes)
+	reviewMapping := make(map[string]string, len(mapping)+len(result.IssueDisplayIDs))
+	for issueID, displayID := range mapping {
+		reviewMapping[issueID] = displayID
+	}
+	for issueID, displayID := range result.IssueDisplayIDs {
+		if candidate := strings.TrimSpace(displayID); candidate != "" {
+			reviewMapping[issueID] = candidate
+		}
+	}
 	vm := boardServedPageViewModel{
 		Title:                       "Rhizome status board",
 		GeneratedAt:                 result.GeneratedAt.Format(time.RFC3339),
@@ -349,7 +367,7 @@ func newBoardServedPageViewModel(result domain.BoardResult, state servedBoardSea
 		})
 	}
 	for _, request := range result.ReviewRequests {
-		label := issueDisplayLabel(request.IssueID, "", mapping)
+		label := issueDisplayLabel(request.IssueID, "", reviewMapping)
 		vm.ReviewRequests = append(vm.ReviewRequests, boardReviewRequestViewModel{
 			ID:            request.ID,
 			IssueLabel:    label,
@@ -579,12 +597,10 @@ func boardReservationsByAttempt(reservations []domain.Reservation) map[string][]
 func issueDisplayLabel(identifier string, displayID string, mapping map[string]string) string {
 	candidate := strings.TrimSpace(displayID)
 	if candidate == "" {
-		candidate = strings.TrimSpace(identifier)
+		candidate = strings.TrimSpace(mapping[identifier])
 	}
-	if candidate == "" && mapping != nil {
-		if value, ok := mapping[identifier]; ok {
-			candidate = strings.TrimSpace(value)
-		}
+	if candidate == "" {
+		candidate = strings.TrimSpace(identifier)
 	}
 	return candidate
 }

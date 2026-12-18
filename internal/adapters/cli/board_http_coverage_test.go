@@ -18,6 +18,67 @@ type captureBoardService struct {
 	boardCalls  int
 }
 
+type issuePathCapture struct {
+	stubBoardService
+	identifier string
+}
+
+func (s *issuePathCapture) GetIssueDetail(_ context.Context, identifier string) (domain.IssueDetail, error) {
+	s.identifier = identifier
+	return s.detail, nil
+}
+
+type noFlushWriter struct{ header http.Header }
+
+func (w *noFlushWriter) Header() http.Header { return w.header }
+func (w *noFlushWriter) WriteHeader(int)     {}
+func (w *noFlushWriter) Write(p []byte) (int, error) {
+	return len(p), nil
+}
+
+func TestBoardHTTPEdgeCases(t *testing.T) {
+	t.Run("head errors never include a body", func(t *testing.T) {
+		service := &stubBoardService{err: errors.New("unavailable")}
+		for _, path := range []string{"/missing", "/", "/issues/", "/api/board", "/api/issues/ISSUE-1"} {
+			recorder := httptest.NewRecorder()
+			NewBoardHTTPHandler(service).ServeHTTP(recorder, httptest.NewRequest(http.MethodHead, path, nil))
+			if recorder.Body.Len() != 0 || recorder.Code < 400 {
+				t.Fatalf("HEAD %s: status=%d body=%q", path, recorder.Code, recorder.Body.String())
+			}
+		}
+	})
+	t.Run("issue path is decoded once", func(t *testing.T) {
+		service := &issuePathCapture{}
+		recorder := httptest.NewRecorder()
+		NewBoardHTTPHandler(service).ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/issues/%2549SSUE-1", nil))
+		if service.identifier != "%49SSUE-1" {
+			t.Fatalf("identifier = %q, want once-decoded value", service.identifier)
+		}
+	})
+	t.Run("if-none-match lists and malformed values", func(t *testing.T) {
+		for _, tc := range []struct {
+			candidate string
+			want      bool
+		}{
+			{`"other", W/"abc"`, true},
+			{`"other,abc"`, false},
+			{`abc`, false},
+			{`""abc""`, false},
+			{`*`, true},
+		} {
+			if got := etagMatches(tc.candidate, `"abc"`); got != tc.want {
+				t.Errorf("etagMatches(%q) = %v, want %v", tc.candidate, got, tc.want)
+			}
+		}
+	})
+	t.Run("SSE cannot ignore unsupported flushing", func(t *testing.T) {
+		w := &noFlushWriter{header: make(http.Header)}
+		if err := writeAndFlushSSE(w, http.NewResponseController(w), "data: test\n\n"); !errors.Is(err, http.ErrNotSupported) {
+			t.Fatalf("writeAndFlushSSE error = %v, want ErrNotSupported", err)
+		}
+	})
+}
+
 func (s *captureBoardService) GetBoard(context.Context) (domain.BoardResult, error) {
 	s.boardCalls++
 	return s.stubBoardService.GetBoard(context.Background())
@@ -108,10 +169,8 @@ func TestBoardHTTPHandlerCoversHeadAndConditionalRequestBranches(t *testing.T) {
 						t.Fatal("expected initial etag")
 					}
 					switch tc.name {
-					case "wildcard":
-						tc.ifNone = etag
 					case "quoted":
-						tc.ifNone = fmt.Sprintf("\"%s\"", etag)
+						tc.ifNone = etag
 					}
 				} else {
 					recorder := httptest.NewRecorder()

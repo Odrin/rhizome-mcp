@@ -1,16 +1,143 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"rhizome-mcp/internal/domain"
 	"rhizome-mcp/internal/projectrouting"
 )
+
+func TestResourceHandlersRejectNilRequests(t *testing.T) {
+	target := &adapter{}
+	handlers := map[string]func(context.Context, *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error){
+		"issue":   target.handleIssueBriefResource,
+		"default": target.handleDefaultProjectIssueBriefResource,
+		"project": target.handleProjectBriefResource,
+	}
+	for name, handler := range handlers {
+		for _, request := range []*sdkmcp.ReadResourceRequest{nil, {}} {
+			t.Run(name, func(t *testing.T) {
+				_, err := handler(context.Background(), request)
+				var rpcErr *jsonrpc.Error
+				if !errors.As(err, &rpcErr) || rpcErr.Code != jsonrpc.CodeInvalidParams {
+					t.Fatalf("nil request error = %v, want invalid params", err)
+				}
+			})
+		}
+	}
+}
+
+func TestSkillsMiddlewareHandlesTypedNilResourceRequest(t *testing.T) {
+	nextCalled := false
+	handler := skillsReceivingMiddleware(&SkillCatalog{})(func(context.Context, string, sdkmcp.Request) (sdkmcp.Result, error) {
+		nextCalled = true
+		return nil, nil
+	})
+	var request *sdkmcp.ReadResourceRequest
+	if _, err := handler(context.Background(), "resources/read", request); err != nil || !nextCalled {
+		t.Fatalf("handler error = %v, next called = %v", err, nextCalled)
+	}
+}
+
+func TestPanicRecoveryMiddlewareSanitizesAndContinues(t *testing.T) {
+	var logs bytes.Buffer
+	original := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(original)
+	target := &adapter{contentMode: domain.ContentModeStructured}
+	const secret = "secret-in-panic-value"
+	for _, method := range []string{"tools/call", "resources/read"} {
+		handler := target.panicRecoveryMiddleware(func(context.Context, string, sdkmcp.Request) (sdkmcp.Result, error) {
+			panic(secret)
+		})
+		result, err := handler(context.Background(), method, nil)
+		if method == "tools/call" {
+			call, ok := result.(*sdkmcp.CallToolResult)
+			if err != nil || !ok || !call.IsError {
+				t.Fatalf("tool panic result = %#v, error = %v", result, err)
+			}
+		} else {
+			var rpcErr *jsonrpc.Error
+			if result != nil || !errors.As(err, &rpcErr) || rpcErr.Code != jsonrpc.CodeInternalError {
+				t.Fatalf("resource panic result = %#v, error = %v", result, err)
+			}
+		}
+		encoded, marshalErr := json.Marshal(result)
+		if marshalErr != nil || strings.Contains(string(encoded), secret) || (err != nil && strings.Contains(err.Error(), secret)) {
+			t.Fatalf("panic result leaked secret or failed encoding")
+		}
+	}
+	if strings.Contains(logs.String(), secret) || logs.Len() == 0 {
+		t.Fatal("panic log leaked secret or was missing")
+	}
+	handler := target.panicRecoveryMiddleware(func(context.Context, string, sdkmcp.Request) (sdkmcp.Result, error) {
+		return &sdkmcp.ListToolsResult{}, nil
+	})
+	if result, err := handler(context.Background(), "tools/list", nil); err != nil || result == nil {
+		t.Fatalf("subsequent handler result = %#v, error = %v", result, err)
+	}
+}
+
+type panicOnceRouter struct {
+	lease     projectrouting.ProjectLease
+	panicNext bool
+}
+
+func (router *panicOnceRouter) Acquire(context.Context, *string) (projectrouting.ProjectLease, error) {
+	if router.panicNext {
+		router.panicNext = false
+		panic("private-router-data")
+	}
+	return router.lease, nil
+}
+
+func (router *panicOnceRouter) OpenProject(context.Context, string) (projectrouting.ProjectLease, error) {
+	return router.Acquire(context.Background(), nil)
+}
+
+func TestServerRecoversHandlerPanicAndContinues(t *testing.T) {
+	router := &panicOnceRouter{lease: projectrouting.NewStaticLease(projectID, completeProjectServices())}
+	server, err := NewServer(Options{ProjectRouter: router, ServerName: "test", ServerVersion: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverTransport, clientTransport := sdkmcp.NewInMemoryTransports()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- server.Run(ctx, serverTransport) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test", Version: "1"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	router.panicNext = true
+	result, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: "get_project", Arguments: map[string]any{}})
+	if err != nil || result == nil || !result.IsError {
+		t.Fatalf("panic result = %#v, error = %v", result, err)
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil || strings.Contains(string(encoded), "private-router-data") {
+		t.Fatalf("panic result leaked private data or failed encoding")
+	}
+	if _, err := session.ListTools(ctx, nil); err != nil {
+		t.Fatalf("subsequent request failed: %v", err)
+	}
+}
 
 func TestRouteProjectRequestRejectsWrongProjectRefTypeBeforeAcquire(t *testing.T) {
 	router := &requestRouter{lease: projectrouting.NewStaticLease(projectID, completeProjectServices())}

@@ -85,6 +85,7 @@ type BoardResult struct {
 	ReviewRequests     []ReviewRequest        `json:"review_requests"`
 	PlanningGraph      GraphResult            `json:"planning_graph"`
 	Truncation         BoardTruncation        `json:"truncation"`
+	IssueDisplayIDs    map[string]string      `json:"-"`
 }
 
 // FilterReservationsByActiveAttempts drops any reservation whose owning

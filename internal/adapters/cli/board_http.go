@@ -68,6 +68,9 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 			writeBoardHTTPResponse(w, http.StatusBadRequest, "text/plain; charset=utf-8", []byte("bad request"), true)
 			return
 		}
+		if request.Method == http.MethodHead {
+			w = headResponseWriter{ResponseWriter: w}
+		}
 		if request.Method != http.MethodGet && request.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			writeBoardHTTPResponse(w, http.StatusMethodNotAllowed, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusMethodNotAllowed)), true)
@@ -89,13 +92,21 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 		case path == "/search":
 			serveSearchPage(w, request.Method, boardService, request.Context(), request.URL)
 		case strings.HasPrefix(path, "/issues/"):
-			serveIssueDetailPage(w, request.Method, boardService, request.Context(), path)
+			serveIssueDetailPage(w, request.Method, boardService, request.Context(), request.URL.EscapedPath())
 		case path == "/api/issues" || strings.HasPrefix(path, "/api/issues/"):
-			serveIssueDetailAPI(w, request.Method, boardService, request.Context(), request.Header.Get("If-None-Match"), path)
+			serveIssueDetailAPI(w, request.Method, boardService, request.Context(), request.Header.Get("If-None-Match"), request.URL.EscapedPath())
 		default:
 			writeBoardHTTPResponse(w, http.StatusNotFound, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusNotFound)), true)
 		}
 	})
+}
+
+type headResponseWriter struct {
+	http.ResponseWriter
+}
+
+func (w headResponseWriter) Write(p []byte) (int, error) {
+	return len(p), nil
 }
 
 func serveBoardPage(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context) {
@@ -317,10 +328,7 @@ func parseIssueDetailRoute(path string) (string, int, error) {
 		return "", http.StatusBadRequest, errors.New(http.StatusText(http.StatusBadRequest))
 	}
 	identifier, err := url.PathUnescape(rest)
-	if err != nil || identifier == "" || strings.Contains(identifier, "/") {
-		return "", http.StatusBadRequest, errors.New(http.StatusText(http.StatusBadRequest))
-	}
-	if strings.Contains(identifier, "%2F") || strings.Contains(identifier, "%5C") {
+	if err != nil || identifier == "" || strings.ContainsAny(identifier, `/\`) {
 		return "", http.StatusBadRequest, errors.New(http.StatusText(http.StatusBadRequest))
 	}
 	return identifier, http.StatusOK, nil
@@ -469,12 +477,34 @@ func etagMatches(candidate string, actual string) bool {
 		return true
 	}
 	actual = strings.TrimSpace(actual)
-	if strings.HasPrefix(candidate, "W/\"") || strings.HasPrefix(candidate, "w/\"") {
-		candidate = strings.TrimPrefix(strings.TrimPrefix(candidate, "W/"), "w/")
+	matched := false
+	for candidate != "" {
+		candidate = strings.TrimSpace(candidate)
+		if strings.HasPrefix(candidate, "W/") || strings.HasPrefix(candidate, "w/") {
+			candidate = candidate[2:]
+		}
+		if !strings.HasPrefix(candidate, `"`) {
+			return false
+		}
+		end := strings.IndexByte(candidate[1:], '"')
+		if end < 0 {
+			return false
+		}
+		end += 2
+		matched = matched || candidate[:end] == actual
+		candidate = strings.TrimSpace(candidate[end:])
+		if candidate == "" {
+			return matched
+		}
+		if candidate[0] != ',' {
+			return false
+		}
+		candidate = strings.TrimSpace(candidate[1:])
+		if candidate == "" {
+			return false
+		}
 	}
-	candidate = strings.Trim(candidate, `"`)
-	actual = strings.Trim(actual, `"`)
-	return candidate == actual
+	return matched
 }
 
 type boardETagPayload struct {
@@ -577,7 +607,7 @@ func writeAndFlushSSE(w http.ResponseWriter, controller *http.ResponseController
 	if _, err := w.Write([]byte(frame)); err != nil {
 		return err
 	}
-	if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	if err := controller.Flush(); err != nil {
 		return err
 	}
 	return nil
@@ -640,6 +670,7 @@ func serveBoardEventsSSE(w http.ResponseWriter, request *http.Request, boardServ
 	defer pollTicker.Stop()
 	keepaliveTicker := time.NewTicker(keepaliveInterval)
 	defer keepaliveTicker.Stop()
+	pollFailed := false
 
 	for {
 		select {
@@ -662,6 +693,21 @@ func serveBoardEventsSSE(w http.ResponseWriter, request *http.Request, boardServ
 					return
 				default:
 				}
+				if !pollFailed {
+					if err := writeAndFlushSSE(w, controller, "event: board_error\ndata: {}\n\n"); err != nil {
+						return
+					}
+					pollFailed = true
+				}
+				continue
+			}
+			if pollFailed {
+				if err := writeAndFlushSSE(w, controller, formatSSEWatermarkEvent("ready", nextWatermark)); err != nil {
+					return
+				}
+				currentWatermark = nextWatermark
+				pollFailed = false
+				keepaliveTicker.Reset(keepaliveInterval)
 				continue
 			}
 			if nextWatermark == currentWatermark {

@@ -44,15 +44,15 @@ type legacyProjectRootLease interface {
 }
 
 type issueBriefOutput struct {
-	ProjectRef       string                   `json:"project_ref"`
-	Issue            issueBriefIssueDTO       `json:"issue"`
-	Gates            issueBriefGatesDTO       `json:"gates"`
-	Blockers         []issueBriefBlockerDTO   `json:"blockers"`
-	Decisions        []issueBriefDecisionDTO  `json:"decisions"`
-	Reviews          []issueBriefReviewDTO    `json:"reviews"`
-	Warnings         []string                 `json:"warnings"`
-	Truncated        bool                     `json:"truncated"`
-	TruncationReason *string                  `json:"truncation_reason"`
+	ProjectRef       string                  `json:"project_ref"`
+	Issue            issueBriefIssueDTO      `json:"issue"`
+	Gates            issueBriefGatesDTO      `json:"gates"`
+	Blockers         []issueBriefBlockerDTO  `json:"blockers"`
+	Decisions        []issueBriefDecisionDTO `json:"decisions"`
+	Reviews          []issueBriefReviewDTO   `json:"reviews"`
+	Warnings         []string                `json:"warnings"`
+	Truncated        bool                    `json:"truncated"`
+	TruncationReason *string                 `json:"truncation_reason"`
 }
 
 type issueBriefIssueDTO struct {
@@ -185,6 +185,9 @@ func registerContextResources(server *sdkmcp.Server, a *adapter) {
 }
 
 func (a *adapter) handleIssueBriefResource(ctx context.Context, request *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
+	if request == nil || request.Params == nil {
+		return nil, invalidResourceParamsError("", "params", "resource read request params are required")
+	}
 	rawURI := request.Params.URI
 	params, err := parseTemplateURI(rawURI, []string{"projects", "", "issues", "", "brief"}, "project_ref", "issue_id")
 	if err != nil {
@@ -198,6 +201,9 @@ func (a *adapter) handleIssueBriefResource(ctx context.Context, request *sdkmcp.
 }
 
 func (a *adapter) handleDefaultProjectIssueBriefResource(ctx context.Context, request *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
+	if request == nil || request.Params == nil {
+		return nil, invalidResourceParamsError("", "params", "resource read request params are required")
+	}
 	rawURI := request.Params.URI
 	params, err := parseTemplateURI(rawURI, []string{"issues", "", "brief"}, "issue_id")
 	if err != nil {
@@ -207,6 +213,9 @@ func (a *adapter) handleDefaultProjectIssueBriefResource(ctx context.Context, re
 }
 
 func (a *adapter) handleProjectBriefResource(ctx context.Context, request *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
+	if request == nil || request.Params == nil {
+		return nil, invalidResourceParamsError("", "params", "resource read request params are required")
+	}
 	rawURI := request.Params.URI
 	params, err := parseTemplateURI(rawURI, []string{"projects", "", "brief"}, "project_ref")
 	if err != nil {

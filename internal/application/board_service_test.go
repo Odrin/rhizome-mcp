@@ -121,6 +121,90 @@ func TestBoardServiceGetBoardAggregatesBoundedCollectionsAndGraph(t *testing.T) 
 	}
 }
 
+func TestBoardServiceMapsReviewIssueOutsidePlanningGraph(t *testing.T) {
+	now := time.Date(2026, 8, 7, 13, 14, 15, 0, time.UTC)
+	issueRepo := &boardRecordingIssueRepository{
+		getResult: map[string]domain.Issue{
+			"01ARZ3NDEKTSV4RRFFQ69G5FB0": {ID: "01ARZ3NDEKTSV4RRFFQ69G5FB0", DisplayID: "ISSUE-367", SequenceNo: 367},
+		},
+		getErr: map[string]error{},
+	}
+	reviewRepo := &boardRecordingReviewRepository{listResult: ports.ListReviewRequestsResult{Items: []domain.ReviewRequest{{
+		ID: "review-367", IssueID: "01ARZ3NDEKTSV4RRFFQ69G5FB0", Status: domain.ReviewRequestStatusOpen,
+	}}}}
+	graphRepo := &boardRecordingGraphRepository{snapshot: domain.GraphSnapshot{Nodes: []domain.IssueProjection{}}}
+
+	issueService, attemptService, reservationService, reviewService, graphService, source := newBoardServiceDependenciesWithRepos(t, issueRepo, &boardRecordingAttemptRepository{}, &boardRecordingReservationRepository{}, reviewRepo, graphRepo, now)
+	service, err := NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
+	if err != nil {
+		t.Fatalf("NewBoardService() error = %v", err)
+	}
+	result, err := service.GetBoard(context.Background())
+	if err != nil {
+		t.Fatalf("GetBoard() error = %v", err)
+	}
+	if got := result.IssueDisplayIDs["01ARZ3NDEKTSV4RRFFQ69G5FB0"]; got != "ISSUE-367" {
+		t.Fatalf("IssueDisplayIDs = %#v, want ISSUE-367 for retained review issue", result.IssueDisplayIDs)
+	}
+	if len(result.PlanningGraph.Nodes) != 0 {
+		t.Fatalf("PlanningGraph.Nodes = %#v, want empty graph", result.PlanningGraph.Nodes)
+	}
+}
+
+func TestBoardServiceMapsReviewIssueSequenceWhenDisplayIDIsMissing(t *testing.T) {
+	now := time.Date(2026, 8, 7, 13, 14, 15, 0, time.UTC)
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FB1"
+	issueRepo := &boardRecordingIssueRepository{
+		getResult: map[string]domain.Issue{
+			issueID: {ID: issueID, SequenceNo: 368},
+		},
+		getErr: map[string]error{},
+	}
+	reviewRepo := &boardRecordingReviewRepository{listResult: ports.ListReviewRequestsResult{Items: []domain.ReviewRequest{{
+		ID: "review-368", IssueID: issueID, Status: domain.ReviewRequestStatusOpen,
+	}}}}
+
+	issueService, attemptService, reservationService, reviewService, graphService, source := newBoardServiceDependenciesWithRepos(t, issueRepo, &boardRecordingAttemptRepository{}, &boardRecordingReservationRepository{}, reviewRepo, &boardRecordingGraphRepository{}, now)
+	service, err := NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
+	if err != nil {
+		t.Fatalf("NewBoardService() error = %v", err)
+	}
+	result, err := service.GetBoard(context.Background())
+	if err != nil {
+		t.Fatalf("GetBoard() error = %v", err)
+	}
+	if got := result.IssueDisplayIDs[issueID]; got != "ISSUE-368" {
+		t.Fatalf("IssueDisplayIDs = %#v, want ISSUE-368", result.IssueDisplayIDs)
+	}
+}
+
+func TestBoardServicePropagatesReviewIssueLookupError(t *testing.T) {
+	now := time.Date(2026, 8, 7, 13, 14, 15, 0, time.UTC)
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FB2"
+	lookupErr := errors.New("review issue lookup failed")
+	issueRepo := &boardRecordingIssueRepository{
+		getResult: map[string]domain.Issue{},
+		getErr:    map[string]error{issueID: lookupErr},
+	}
+	reviewRepo := &boardRecordingReviewRepository{listResult: ports.ListReviewRequestsResult{Items: []domain.ReviewRequest{{
+		ID: "review-error", IssueID: issueID, Status: domain.ReviewRequestStatusOpen,
+	}}}}
+	graphRepo := &boardRecordingGraphRepository{}
+
+	issueService, attemptService, reservationService, reviewService, graphService, source := newBoardServiceDependenciesWithRepos(t, issueRepo, &boardRecordingAttemptRepository{}, &boardRecordingReservationRepository{}, reviewRepo, graphRepo, now)
+	service, err := NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
+	if err != nil {
+		t.Fatalf("NewBoardService() error = %v", err)
+	}
+	_, err = service.GetBoard(context.Background())
+	if !errors.Is(err, lookupErr) {
+		t.Fatalf("GetBoard() error = %v, want %v", err, lookupErr)
+	}
+	if graphRepo.called {
+		t.Fatal("planning graph should not be loaded after review issue lookup failure")
+	}
+}
+
 func TestBoardServiceShortCircuitsAtEachDependencyBoundary(t *testing.T) {
 	now := time.Date(2026, 8, 7, 13, 14, 15, 0, time.UTC)
 	tests := []struct {
@@ -265,6 +349,9 @@ type boardRecordingIssueRepository struct {
 	listResult   domain.IssueList
 	countErr     error
 	listErr      error
+	getResult    map[string]domain.Issue
+	getErr       map[string]error
+	getCalls     []domain.IssueIdentifier
 	countCalled  bool
 	listCalled   bool
 }
@@ -301,8 +388,12 @@ func (repository *boardRecordingIssueRepository) LookupUnarchiveIssue(context.Co
 	return ports.UnarchiveIssueResult{}, false, nil
 }
 
-func (repository *boardRecordingIssueRepository) GetIssue(context.Context, domain.IssueIdentifier) (domain.Issue, error) {
-	return domain.Issue{}, nil
+func (repository *boardRecordingIssueRepository) GetIssue(_ context.Context, identifier domain.IssueIdentifier) (domain.Issue, error) {
+	repository.getCalls = append(repository.getCalls, identifier)
+	if err := repository.getErr[identifier.Value]; err != nil {
+		return domain.Issue{}, err
+	}
+	return repository.getResult[identifier.Value], nil
 }
 
 func (repository *boardRecordingIssueRepository) GetIssueProjection(context.Context, ports.GetIssueProjectionCommand) (domain.IssueProjection, error) {
@@ -660,7 +751,7 @@ func TestBoardServiceGetBoardReportsPerCollectionTruncation(t *testing.T) {
 			}
 			reviewPage := ports.ListReviewRequestsResult{HasMore: tt.reviewsHasMore}
 			if tt.reviewsHasMore {
-				reviewPage.Items = []domain.ReviewRequest{{ID: "00000000000000000000000001", CreatedAt: now}}
+				reviewPage.Items = []domain.ReviewRequest{{ID: "00000000000000000000000001", IssueID: "01ARZ3NDEKTSV4RRFFQ69G5FB3", CreatedAt: now}}
 				reviewPage.LastID, reviewPage.LastCreatedAt = reviewPage.Items[0].ID, now
 			}
 			reviewRepo := &boardRecordingReviewRepository{listResult: reviewPage}

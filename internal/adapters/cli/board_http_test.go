@@ -1111,6 +1111,12 @@ func (s *sseWatermarkBoardService) SetWatermark(watermark string) {
 	s.watermark = watermark
 }
 
+func (s *sseWatermarkBoardService) SetWatermarkError(err error) {
+	s.wmMu.Lock()
+	defer s.wmMu.Unlock()
+	s.wmErr = err
+}
+
 type sqliteBoardSSEHTTPService struct {
 	boardService *application.BoardService
 }
@@ -1400,6 +1406,33 @@ func TestBoardHTTPHandlerEventsHeadersMethodAndServiceUnavailable(t *testing.T) 
 }
 
 func TestBoardHTTPHandlerEventsSSEStreamingAndFallback(t *testing.T) {
+	t.Run("reports watermark polling failure and recovery", func(t *testing.T) {
+		svc := &sseWatermarkBoardService{watermark: "wm-1"}
+		server := httptest.NewServer(newBoardHTTPHandlerWithOptions(svc, boardHTTPOptions{
+			pollInterval:      10 * time.Millisecond,
+			keepaliveInterval: time.Second,
+		}))
+		defer server.Close()
+
+		resp, err := server.Client().Get(server.URL + "/api/events")
+		if err != nil {
+			t.Fatalf("GET events: %v", err)
+		}
+		defer resp.Body.Close()
+		chunks := startSSEChunkReader(t, resp)
+		waitForSSEChunk(t, chunks, "event: ready\n", 2*time.Second)
+		svc.SetWatermarkError(errors.New("sensitive underlying failure"))
+		failure := waitForSSEChunk(t, chunks, "event: board_error\n", 2*time.Second)
+		if strings.Contains(failure, "sensitive underlying failure") {
+			t.Fatalf("error frame exposes underlying error: %q", failure)
+		}
+		svc.SetWatermarkError(nil)
+		recovered := waitForSSEChunk(t, chunks, "event: ready\n", 2*time.Second)
+		if !strings.Contains(recovered, `"watermark":"wm-1"`) {
+			t.Fatalf("recovery frame = %q, want current watermark", recovered)
+		}
+	})
+
 	t.Run("streams ready, keepalive, board_changed and exits promptly on disconnect", func(t *testing.T) {
 		svc := &sseWatermarkBoardService{watermark: "wm-1"}
 		handlerExited := make(chan struct{}, 4)

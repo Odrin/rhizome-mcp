@@ -2,12 +2,57 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"rhizome-mcp/internal/domain"
 )
+
+func TestBoardReviewLabelsUsePlanningGraphDisplayID(t *testing.T) {
+	id := "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+	board := domain.BoardResult{
+		ReviewRequests: []domain.ReviewRequest{{IssueID: id}},
+		PlanningGraph: domain.GraphResult{Nodes: []domain.IssueProjection{
+			{Issue: domain.Issue{ID: id, DisplayID: "ISSUE-42"}},
+		}},
+	}
+	static := newBoardStaticPageViewModel(board)
+	served := newBoardServedPageViewModel(board, servedBoardSearchState{})
+	if static.ReviewRequests[0].IssueLabel != "ISSUE-42" || served.ReviewRequests[0].IssueLabel != "ISSUE-42" {
+		t.Fatalf("review labels = %q, %q, want ISSUE-42", static.ReviewRequests[0].IssueLabel, served.ReviewRequests[0].IssueLabel)
+	}
+}
+
+func TestBoardReviewLabelsUseBoardMappingWhenIssueAbsentFromPlanningGraph(t *testing.T) {
+	id := "01ARZ3NDEKTSV4RRFFQ69G5FB0"
+	board := domain.BoardResult{
+		ReviewRequests:  []domain.ReviewRequest{{IssueID: id}},
+		PlanningGraph:   domain.GraphResult{Nodes: []domain.IssueProjection{}},
+		IssueDisplayIDs: map[string]string{id: "ISSUE-367"},
+	}
+	static := newBoardStaticPageViewModel(board)
+	served := newBoardServedPageViewModel(board, servedBoardSearchState{})
+	if static.ReviewRequests[0].IssueLabel != "ISSUE-367" || served.ReviewRequests[0].IssueLabel != "ISSUE-367" {
+		t.Fatalf("review labels = %q, %q, want ISSUE-367", static.ReviewRequests[0].IssueLabel, served.ReviewRequests[0].IssueLabel)
+	}
+}
+
+func TestBoardJSONDoesNotSerializeIssueDisplayIDMapping(t *testing.T) {
+	board := domain.BoardResult{
+		ReviewRequests:  []domain.ReviewRequest{{IssueID: "issue-367"}},
+		IssueDisplayIDs: map[string]string{"issue-367": "ISSUE-367"},
+	}
+	payload, err := json.Marshal(board)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	text := string(payload)
+	if strings.Contains(text, "IssueDisplayIDs") || strings.Contains(text, "issue_display_ids") {
+		t.Fatalf("BoardResult JSON unexpectedly contains issue display-ID mapping: %s", text)
+	}
+}
 
 func TestBoardViewModelShowsTruncationMarkerWhenTruncated(t *testing.T) {
 	truncated := true

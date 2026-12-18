@@ -280,6 +280,10 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 		if err != nil {
 			return err
 		}
+		issueDisplayIDs, err := loadBoardReviewIssueDisplayIDs(ctx, query, reviewRequests)
+		if err != nil {
+			return err
+		}
 
 		planningGraph, err := loadBoardPlanningGraphSnapshot(ctx, query, now)
 		if err != nil {
@@ -295,6 +299,7 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 			BlockedIssues:      blockedIssues,
 			ReviewRequests:     reviewRequests,
 			PlanningGraph:      planningGraph,
+			IssueDisplayIDs:    issueDisplayIDs,
 			Truncation: domain.BoardTruncation{
 				BlockedIssues:      hasMoreBlocked,
 				ActiveAttempts:     activeAttempts.HasMore,
@@ -564,6 +569,54 @@ func loadOpenReviewRequestsSnapshot(ctx context.Context, query Queryer, limit in
 		items = items[:limit]
 	}
 	return items, hasMore, nil
+}
+
+func loadBoardReviewIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests []domain.ReviewRequest) (map[string]string, error) {
+	mapping := make(map[string]string)
+	if len(reviewRequests) == 0 {
+		return mapping, nil
+	}
+
+	issueIDs := make([]string, 0, len(reviewRequests))
+	seen := make(map[string]struct{}, len(reviewRequests))
+	for _, request := range reviewRequests {
+		if _, exists := seen[request.IssueID]; exists {
+			continue
+		}
+		seen[request.IssueID] = struct{}{}
+		issueIDs = append(issueIDs, request.IssueID)
+	}
+
+	args := make([]any, len(issueIDs))
+	for index, issueID := range issueIDs {
+		args[index] = issueID
+	}
+	rows, err := query.QueryContext(
+		ctx,
+		`SELECT id, sequence_no FROM issues WHERE id IN (`+graphPlaceholders(len(issueIDs))+`)`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var issueID string
+		var sequenceNo int64
+		if err := rows.Scan(&issueID, &sequenceNo); err != nil {
+			return nil, err
+		}
+		identifier, err := domain.ParseIssueIdentifier(fmt.Sprintf("ISSUE-%d", sequenceNo))
+		if err != nil {
+			return nil, err
+		}
+		mapping[issueID] = identifier.Value
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return mapping, nil
 }
 
 func loadBoardPlanningGraphSnapshot(ctx context.Context, query Queryer, now time.Time) (domain.GraphResult, error) {

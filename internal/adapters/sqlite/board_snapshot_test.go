@@ -210,6 +210,9 @@ func TestBoardSnapshotRepositoryGetBoardParityWithComposedServiceAndSingleConnec
 	if len(snapshotResult.ReviewRequests) != 1 || snapshotResult.ReviewRequests[0].IssueID != reviewTask.ID {
 		t.Fatalf("ReviewRequests = %#v, want open review for reviewTask", snapshotResult.ReviewRequests)
 	}
+	if got := snapshotResult.IssueDisplayIDs[reviewTask.ID]; got != reviewTask.DisplayID {
+		t.Fatalf("IssueDisplayIDs[%q] = %q, want %q", reviewTask.ID, got, reviewTask.DisplayID)
+	}
 
 	// Pin the database pool to a single open connection: if any sub-query opens a
 	// second read transaction while readSnapshot holds the connection, it blocks.
@@ -222,6 +225,43 @@ func TestBoardSnapshotRepositoryGetBoardParityWithComposedServiceAndSingleConnec
 	}
 	if !reflect.DeepEqual(singleConnResult, composedResult) {
 		t.Fatalf("single-conn GetBoard mismatch: got %#v, want %#v", singleConnResult, composedResult)
+	}
+}
+
+func TestBoardSnapshotMapsReviewIssueAbsentFromEmptyPlanningGraph(t *testing.T) {
+	db, _, now, fakeClock, bundle := openBoardSnapshotFixture(t)
+	ctx := context.Background()
+
+	doneReviewIssue, err := bundle.IssueService.CreateIssue(ctx, domain.CreateIssueInput{
+		Type: domain.TypeBug, Title: "Done Review Target", Status: domain.StatusDone, Priority: domain.PriorityMedium,
+	})
+	if err != nil {
+		t.Fatalf("CreateIssue(done review target) error = %v", err)
+	}
+	targetEventID := latestEventIDForIssue(t, db, doneReviewIssue.ID)
+	if _, err := bundle.ReviewService.CreateReviewRequest(ctx, application.CreateReviewRequestInput{
+		IssueID: doneReviewIssue.ID, TargetIssueVersion: doneReviewIssue.Issue.Version, TargetEventID: targetEventID,
+	}); err != nil {
+		t.Fatalf("CreateReviewRequest() error = %v", err)
+	}
+
+	repository, err := sqlite.NewBoardSnapshotRepository(db)
+	if err != nil {
+		t.Fatalf("NewBoardSnapshotRepository() error = %v", err)
+	}
+	repository.WithClock(fakeClock)
+	result, err := repository.LoadBoardSnapshot(ctx, now)
+	if err != nil {
+		t.Fatalf("LoadBoardSnapshot() error = %v", err)
+	}
+	if len(result.PlanningGraph.Nodes) != 0 {
+		t.Fatalf("PlanningGraph.Nodes = %#v, want empty graph", result.PlanningGraph.Nodes)
+	}
+	if len(result.ReviewRequests) != 1 {
+		t.Fatalf("ReviewRequests = %#v, want one retained review", result.ReviewRequests)
+	}
+	if got := result.IssueDisplayIDs[doneReviewIssue.ID]; got != doneReviewIssue.DisplayID {
+		t.Fatalf("IssueDisplayIDs[%q] = %q, want %q", doneReviewIssue.ID, got, doneReviewIssue.DisplayID)
 	}
 }
 

@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"strings"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"rhizome-mcp/internal/application"
@@ -163,13 +165,14 @@ func NewServer(options Options) (*Server, error) {
 			Instructions: initializeInstructions,
 		},
 	)
-	server.AddReceivingMiddleware(adapter.credentialValidationMiddleware)
 	if skillCatalog != nil {
 		if err := registerSkills(server, skillCatalog); err != nil {
 			return nil, err
 		}
 		server.AddReceivingMiddleware(skillsReceivingMiddleware(skillCatalog))
 	}
+	server.AddReceivingMiddleware(adapter.credentialValidationMiddleware)
+	server.AddReceivingMiddleware(adapter.panicRecoveryMiddleware)
 	adapter.register(server)
 	registerGuides(server)
 	registerContextResources(server, adapter)
@@ -178,14 +181,62 @@ func NewServer(options Options) (*Server, error) {
 
 func (adapter *adapter) credentialValidationMiddleware(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
 	return func(ctx context.Context, method string, request sdkmcp.Request) (sdkmcp.Result, error) {
+		if method == "resources/read" {
+			read, ok := request.(*sdkmcp.ReadResourceRequest)
+			if ok && (read == nil || read.Params == nil) {
+				return nil, &jsonrpc.Error{
+					Code:    jsonrpc.CodeInvalidParams,
+					Message: "resource read request params are required",
+				}
+			}
+		}
 		if method == "tools/call" {
-			if call, ok := request.(*sdkmcp.CallToolRequest); ok && call.Params != nil {
+			call, ok := request.(*sdkmcp.CallToolRequest)
+			if ok && call == nil {
+				result, _, failureErr := adapter.failure(domain.NewError(domain.CodeInvalidArgument, "tool call request is required", false,
+					domain.Detail{Field: "request", Code: "INVALID"}))
+				return result, failureErr
+			}
+			if ok && call.Params == nil {
+				result, _, failureErr := adapter.failure(domain.NewError(domain.CodeInvalidArgument, "tool call params are required", false,
+					domain.Detail{Field: "params", Code: "INVALID"}))
+				return result, failureErr
+			}
+			if ok {
 				if err := validateCredentialArguments(call.Params.Name, call.Params.Arguments); err != nil {
 					result, _, failureErr := adapter.failure(err)
 					return result, failureErr
 				}
 			}
 		}
+		return next(ctx, method, request)
+	}
+}
+
+// panicRecoveryMiddleware is the outer receiving boundary for every normal
+// tool, resource, and protocol method. It deliberately never records the
+// recovered panic value, request arguments, or stack.
+func (adapter *adapter) panicRecoveryMiddleware(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+	return func(ctx context.Context, method string, request sdkmcp.Request) (result sdkmcp.Result, err error) {
+		defer func() {
+			if recover() == nil {
+				return
+			}
+			slog.Error("MCP receiving handler recovered from panic")
+			if method == "tools/call" {
+				result, _, err = adapter.failure(domain.NewError(
+					domain.CodeStorageFailure,
+					"request could not be completed",
+					false,
+				))
+				return
+			}
+			result = nil
+			err = &jsonrpc.Error{
+				Code:    jsonrpc.CodeInternalError,
+				Message: "internal error",
+			}
+		}()
 		return next(ctx, method, request)
 	}
 }
@@ -335,7 +386,7 @@ func (target *adapter) register(server *sdkmcp.Server) {
 	// in the read-only profile: read-only membership is decided before the
 	// group check, so an inspector sees the policy set without being able to
 	// change it.
-	target.registerTool(server, groupGovernance, tool("get_workflow_policy", "Read one workflow policy; compact omits requirement bodies.", schemaGetWorkflowPolicy(), schemaWorkflowPolicyOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupGovernance, tool("get_workflow_policy", "Read one workflow policy; compact omits requirement bodies.", schemaGetWorkflowPolicy(), schemaGetWorkflowPolicyOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[getWorkflowPolicyInput, any](target, t, (*adapter).getWorkflowPolicy))
 	})
 	target.registerTool(server, groupGovernance, tool("list_workflow_policies", "List workflow policies as compact summaries without requirement bodies.", schemaListWorkflowPolicies(), schemaWorkflowPolicyListOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {

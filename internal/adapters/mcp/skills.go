@@ -180,7 +180,7 @@ func skillsReceivingMiddleware(catalog *SkillCatalog) sdkmcp.Middleware {
 
 			case "resources/read":
 				read, ok := request.(*sdkmcp.ReadResourceRequest)
-				if ok && read.Params != nil && strings.HasPrefix(read.Params.URI, "skill://") {
+				if ok && read != nil && read.Params != nil && strings.HasPrefix(read.Params.URI, "skill://") {
 					if !skillModernParams(read.Params) {
 						return nil, &jsonrpc.Error{
 							Code:    jsonrpc.CodeInvalidParams,

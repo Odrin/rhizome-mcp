@@ -23,6 +23,10 @@ class FakeElement {
     this.isFocused = false;
     this.dataset = {};
     this.ownerDocument = null;
+    this.value = attrs.value || "";
+    this.selectionStart = this.value.length;
+    this.selectionEnd = this.value.length;
+    this.selectionDirection = "none";
   }
 
   get textContent() {
@@ -78,13 +82,19 @@ class FakeElement {
     if (this.ownerDocument) this.ownerDocument.activeElement = this;
   }
 
+  setSelectionRange(start, end, direction) {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+    this.selectionDirection = direction || "none";
+  }
+
   addEventListener(event, handler) {
     this.listeners[event] ||= [];
     this.listeners[event].push(handler);
   }
 
   dispatchEvent(event) {
-    for (const handler of this.listeners[event] || []) handler();
+    for (const handler of this.listeners[event] || []) handler(event);
   }
 
   querySelector(selector) {
@@ -96,6 +106,12 @@ class FakeElement {
     }
     if (selector === "form[data-board-search-form]") {
       return this.findDescendant((child) => child.tagName === "FORM" && child.getAttribute("data-board-search-form") !== null);
+    }
+    if (selector === "select[name=entity_type]") {
+      return this.findDescendant((child) => child.tagName === "SELECT" && child.getAttribute("name") === "entity_type");
+    }
+    if (selector === "[data-board-search-section]") {
+      return this.findDescendant((child) => child.getAttribute("data-board-search-section") !== null);
     }
     if (selector === "button[data-board-search-load-more]") {
       return this.findDescendant((child) => child.tagName === "BUTTON" && child.getAttribute("data-board-search-load-more") !== null);
@@ -125,6 +141,7 @@ class FakeElement {
       if (selector === "button" && child.tagName === "BUTTON") results.push(child);
       if (selector === "[data-board-search-result]" && child.getAttribute("data-board-search-result") !== null) results.push(child);
       if (selector === "button[type=submit]" && child.tagName === "BUTTON" && child.getAttribute("type") === "submit") results.push(child);
+      if (selector === "option" && child.tagName === "OPTION") results.push(child);
     });
     return results;
   }
@@ -152,18 +169,40 @@ class FakeHistory {
     this.state = null;
     this.entries = [];
     this.index = -1;
+    this.location = null;
+    this.windowListeners = null;
   }
 
   pushState(state, _, url) {
     this.state = state;
     this.entries.push({ url, state });
     this.index = this.entries.length - 1;
+    this.updateLocation(url);
   }
 
   replaceState(state, _, url) {
     this.state = state;
     if (this.entries.length === 0) this.entries.push({ url, state });
     else this.entries[this.index] = { url, state };
+    this.updateLocation(url);
+  }
+
+  updateLocation(url) {
+    if (!this.location) return;
+    const question = url.indexOf("?");
+    this.location.search = question >= 0 ? url.slice(question) : "";
+    this.location.href = "http://example.test" + url;
+  }
+
+  back() {
+    if (this.index > 0) {
+      this.index -= 1;
+      const entry = this.entries[this.index];
+      this.updateLocation(entry.url);
+      if (this.windowListeners && this.windowListeners.popstate) {
+        for (const handler of this.windowListeners.popstate) handler({});
+      }
+    }
   }
 }
 
@@ -173,6 +212,13 @@ function createHarness({ fetchResponses = [], initialQuery = "" } = {}) {
   document.activeElement = null;
   document.createElement = (tagName) => new FakeElement(tagName);
   const history = new FakeHistory();
+  const windowListeners = {};
+  const location = {
+    href: "http://example.test/search" + (initialQuery ? "?q=" + encodeURIComponent(initialQuery) : ""),
+    search: initialQuery ? "?q=" + encodeURIComponent(initialQuery) : "",
+  };
+  history.location = location;
+  history.windowListeners = windowListeners;
   const fetchCalls = [];
   const timers = new Map();
   const abortControllers = [];
@@ -203,7 +249,17 @@ function createHarness({ fetchResponses = [], initialQuery = "" } = {}) {
     timers.delete(id);
   };
   const context = {
-    window: { history, location: { href: "http://example.test/search?q=" + encodeURIComponent(initialQuery), search: "" }, addEventListener: () => {} },
+    window: {
+      history,
+      location,
+      addEventListener: (event, handler) => {
+        windowListeners[event] ||= [];
+        windowListeners[event].push(handler);
+      },
+      dispatchEvent: (event) => {
+        for (const handler of windowListeners[event.type] || []) handler(event);
+      },
+    },
     document,
     fetch: fetchImpl,
     setTimeout: setTimeoutImpl,
@@ -339,6 +395,99 @@ test("handles empty, error, and paginated append states without mixing cursors",
   await client.runSearch("one", { append: true, cursor: "cursor-1" });
   assert.equal(client.activeCursor, "cursor-1");
   assert.ok(client.results.length >= 1);
+});
+
+test("popstate restores query and entity type, invalidates stale requests, and submit performs one search", async () => {
+  const harness = createHarness();
+  harness.context.window.__rhizomeBoardSearchTestHooks = {};
+  const scriptSource = extractBoardSearchScript();
+  const context = vm.createContext(harness.context);
+  vm.runInContext(scriptSource, context, { filename: "board_html.go" });
+  const Client = context.window.__rhizomeBoardSearchTestHooks?.BoardSearchClient;
+  assert.ok(Client);
+
+  const root = new FakeElement("div");
+  root.ownerDocument = harness.document;
+  const section = new FakeElement("section", { "data-board-search-section": "" });
+  const form = new FakeElement("form", { "data-board-search-form": "" });
+  const input = new FakeElement("input", { name: "search", id: "board-search-query", value: "" });
+  const select = new FakeElement("select", { name: "entity_type" });
+  for (const value of ["all", "issue", "comment"]) {
+    select.appendChild(new FakeElement("option", { value }));
+  }
+  select.value = "all";
+  const submit = new FakeElement("button", { type: "submit" });
+  submit.ownerDocument = harness.document;
+  const results = new FakeElement("div", { "data-board-search-results": "" });
+  const status = new FakeElement("div", { "data-board-search-status": "" });
+  form.appendChild(input);
+  form.appendChild(select);
+  form.appendChild(submit);
+  section.appendChild(form);
+  section.appendChild(status);
+  section.appendChild(results);
+  root.appendChild(section);
+  harness.document.children = [root];
+
+  let searchRequests = 0;
+  let resolveOld = null;
+  const client = new Client(root, {
+    fetch: async (url) => {
+      searchRequests += 1;
+      if (url.includes("q=old")) {
+        return await new Promise((resolve) => {
+          resolveOld = () => resolve({
+            ok: true,
+            status: 200,
+            headers: { get: () => "" },
+            json: async () => ({ results: [{ entity_type: "issue", entity_id: "old", issue_id: "ISSUE-OLD", title: "Old", snippet: "old" }], next_cursor: null, has_more: false }),
+          });
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => "" },
+        json: async () => ({ results: [{ entity_type: "issue", entity_id: "fresh", issue_id: "ISSUE-FRESH", title: "Fresh", snippet: "fresh" }], next_cursor: null, has_more: false }),
+      };
+    },
+    document: harness.document,
+    window: harness.context.window,
+    history: harness.history,
+  });
+
+  let prevented = 0;
+  input.value = "alpha";
+  select.value = "issue";
+  form.listeners.submit ||= [];
+  // Exercise the already-bound form listener as the browser would.
+  for (const handler of form.listeners.submit) {
+    handler({ preventDefault: () => { prevented += 1; } });
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(prevented, 1);
+  assert.equal(searchRequests, 1);
+  assert.equal(harness.history.entries.at(-1).url, "/search?q=alpha&entity_type=issue");
+  assert.equal(harness.context.window.location.search, "?q=alpha&entity_type=issue");
+
+  // Make a stale request, then back and ensure it cannot repopulate the UI.
+  const stale = client.runSearch("old", { entityType: "comment", append: false });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(resolveOld);
+  harness.history.pushState({ query: "alpha", entityType: "issue" }, "", "/search?q=alpha&entity_type=issue");
+  harness.history.pushState({ query: "beta", entityType: "comment" }, "", "/search?q=beta&entity_type=comment");
+  harness.history.back();
+  resolveOld();
+  await stale;
+  assert.equal(input.value, "alpha");
+  assert.equal(select.value, "issue");
+  assert.equal(harness.context.window.location.search, "?q=alpha&entity_type=issue");
+
+  harness.context.window.location.search = "";
+  harness.context.window.dispatchEvent({ type: "popstate" });
+  assert.equal(input.value, "");
+  assert.equal(select.value, "all");
+  assert.match(status.textContent, /initial/i);
 });
 
 test("default window fetch is bound to window to avoid illegal invocation", async () => {
