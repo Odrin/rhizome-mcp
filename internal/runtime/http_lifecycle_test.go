@@ -22,6 +22,24 @@ type lockedBuffer struct {
 	bytes.Buffer
 }
 
+type pausedHijackWriter struct {
+	header  http.Header
+	conn    net.Conn
+	entered chan struct{}
+	resume  <-chan struct{}
+}
+
+func (w *pausedHijackWriter) Header() http.Header { return w.header }
+func (w *pausedHijackWriter) WriteHeader(int)     {}
+func (w *pausedHijackWriter) Write(data []byte) (int, error) {
+	return len(data), nil
+}
+func (w *pausedHijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	close(w.entered)
+	<-w.resume
+	return w.conn, bufio.NewReadWriter(bufio.NewReader(w.conn), bufio.NewWriter(w.conn)), nil
+}
+
 type trackedReadCloser struct {
 	data          []byte
 	readErr       error
@@ -834,6 +852,65 @@ func TestServeHTTPServerShutdownWaitsForRejectedConnection(t *testing.T) {
 				t.Fatal("shutdown did not finish")
 			}
 		})
+	}
+}
+
+func TestRejectedConnectionShutdownDuringHijack(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	tracker := newRejectedConnections()
+	tracker.writeTimeout = 50 * time.Millisecond
+	resume := make(chan struct{})
+	writer := &pausedHijackWriter{header: make(http.Header), conn: conn, entered: make(chan struct{}), resume: resume}
+	ctx := context.WithValue(context.Background(), rejectedConnectionsContextKey{}, tracker)
+	ctx = context.WithValue(ctx, acceptedConnectionContextKey{}, conn)
+	request := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	done := make(chan struct{})
+	go func() {
+		rejectRequestBody(&statusRecorder{ResponseWriter: writer}, request, http.StatusRequestEntityTooLarge, logger)
+		close(done)
+	}()
+	<-writer.entered
+	if err := peer.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	tracker.close(logger)
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Errorf("connection not closed during hijack handoff: %v", err)
+	}
+	peer.Close()
+	close(resume)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("rejection handler did not finish")
+	}
+}
+
+func TestRejectedConnectionWriteDeadline(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	tracker := newRejectedConnections()
+	tracker.writeTimeout = 50 * time.Millisecond
+	resume := make(chan struct{})
+	close(resume)
+	writer := &pausedHijackWriter{header: make(http.Header), conn: conn, entered: make(chan struct{}), resume: resume}
+	ctx := context.WithValue(context.Background(), rejectedConnectionsContextKey{}, tracker)
+	ctx = context.WithValue(ctx, acceptedConnectionContextKey{}, conn)
+	request := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	done := make(chan struct{})
+	go func() {
+		rejectRequestBody(&statusRecorder{ResponseWriter: writer}, request, http.StatusRequestEntityTooLarge, logger)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(300 * time.Millisecond):
+		t.Error("rejected response write exceeded its deadline")
+		peer.Close()
+		<-done
 	}
 }
 

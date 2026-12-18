@@ -17,21 +17,26 @@ import (
 
 type serverShutdownContextKey struct{}
 type rejectedConnectionsContextKey struct{}
+type acceptedConnectionContextKey struct{}
 
 type rejectedConnections struct {
-	mu      sync.Mutex
-	pending int
-	idle    chan struct{}
-	force   chan struct{}
-	forced  bool
-	conns   map[net.Conn]struct{}
+	mu           sync.Mutex
+	pending      int
+	idle         chan struct{}
+	force        chan struct{}
+	forced       bool
+	conns        map[net.Conn]struct{}
+	writeTimeout time.Duration
 }
 
 func newRejectedConnections() *rejectedConnections {
-	return &rejectedConnections{force: make(chan struct{}), conns: make(map[net.Conn]struct{})}
+	return &rejectedConnections{
+		force: make(chan struct{}), conns: make(map[net.Conn]struct{}),
+		writeTimeout: defaultHTTPWriteTimeout,
+	}
 }
 
-func (r *rejectedConnections) begin() bool {
+func (r *rejectedConnections) begin(conn net.Conn) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.forced {
@@ -41,15 +46,6 @@ func (r *rejectedConnections) begin() bool {
 		r.idle = make(chan struct{})
 	}
 	r.pending++
-	return true
-}
-
-func (r *rejectedConnections) attach(conn net.Conn) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.forced {
-		return false
-	}
 	r.conns[conn] = struct{}{}
 	return true
 }
@@ -283,15 +279,22 @@ func wrapHTTPHandler(handler http.Handler, authority string, logger *slog.Logger
 
 func rejectRequestBody(recorder *statusRecorder, request *http.Request, status int, logger *slog.Logger) {
 	tracker, _ := request.Context().Value(rejectedConnectionsContextKey{}).(*rejectedConnections)
-	var conn net.Conn
+	writeTimeout := defaultHTTPWriteTimeout
 	if tracker != nil {
 		// Register before hijacking removes the connection from net/http's shutdown tracking.
-		if !tracker.begin() {
+		trackedConn, ok := request.Context().Value(acceptedConnectionContextKey{}).(net.Conn)
+		if !ok {
+			logger.Error("rejected HTTP request has no tracked connection")
+			http.Error(recorder, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			return
+		}
+		if !tracker.begin(trackedConn) {
 			recorder.Header().Set("Connection", "close")
 			http.Error(recorder, http.StatusText(status), status)
 			return
 		}
-		defer func() { tracker.end(conn) }()
+		defer tracker.end(trackedConn)
+		writeTimeout = tracker.writeTimeout
 	}
 	// A normal HTTP/1 response drains the remaining request body after the handler returns.
 	conn, writer, err := http.NewResponseController(recorder).Hijack()
@@ -303,14 +306,17 @@ func rejectRequestBody(recorder *statusRecorder, request *http.Request, status i
 		http.Error(recorder, http.StatusText(status), status)
 		return
 	}
-	if tracker != nil && !tracker.attach(conn) {
+	defer func() {
 		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 			logger.Warn("failed to close rejected HTTP connection", "error", err)
 		}
-		return
-	}
+	}()
 	recorder.statusCode = status
 	recorder.wroteHeader = true
+	if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		logger.Warn("failed to set rejected HTTP response deadline", "error", err)
+		return
+	}
 	message := http.StatusText(status) + "\n"
 	header := recorder.Header().Clone()
 	header.Set("Content-Type", "text/plain; charset=utf-8")
@@ -340,9 +346,6 @@ func rejectRequestBody(recorder *statusRecorder, request *http.Request, status i
 				timer.Stop()
 			}
 		}
-	}
-	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
-		logger.Warn("failed to close rejected HTTP connection", "error", err)
 	}
 }
 
@@ -556,6 +559,7 @@ func ServeHTTPServer(ctx context.Context, options HTTPServerOptions) error {
 	closeShutdown := sync.OnceFunc(func() { close(shutdownCh) })
 	handlerBaseCtx := context.WithValue(baseCtx, serverShutdownContextKey{}, (<-chan struct{})(shutdownCh))
 	rejections := newRejectedConnections()
+	rejections.writeTimeout = options.WriteTimeout
 	defer rejections.close(options.Logger)
 	handlerBaseCtx = context.WithValue(handlerBaseCtx, rejectedConnectionsContextKey{}, rejections)
 
@@ -568,6 +572,9 @@ func ServeHTTPServer(ctx context.Context, options HTTPServerOptions) error {
 		IdleTimeout:       options.IdleTimeout,
 		MaxHeaderBytes:    options.MaxHeaderBytes,
 		BaseContext:       func(net.Listener) context.Context { return handlerBaseCtx },
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			return context.WithValue(ctx, acceptedConnectionContextKey{}, conn)
+		},
 	}
 	server.RegisterOnShutdown(closeShutdown)
 	serveErrs := make(chan error, 1)
