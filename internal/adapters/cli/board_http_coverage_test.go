@@ -131,6 +131,13 @@ func TestBoardHTTPEdgeCases(t *testing.T) {
 			{`""abc""`, false},
 			{`W/ "abc"`, false},
 			{"w/\t\"abc\"", false},
+			{`w/"abc"`, false},
+			{`W/"bad tag", "abc"`, false},
+			{"\"bad\x7ftag\", \"abc\"", false},
+			{"\"bad\ttag\", \"abc\"", false},
+			{"\"\x80\", \"abc\"", true},
+			{"\v\"abc\"", false},
+			{"\"abc\"\u00a0", false},
 			{`*`, true},
 			{`*, ,`, true},
 			{`*, garbage`, false},
@@ -139,6 +146,24 @@ func TestBoardHTTPEdgeCases(t *testing.T) {
 		} {
 			if got := etagMatches(tc.candidate, `"abc"`); got != tc.want {
 				t.Errorf("etagMatches(%q) = %v, want %v", tc.candidate, got, tc.want)
+			}
+		}
+	})
+	t.Run("malformed weak and opaque tags do not match either endpoint", func(t *testing.T) {
+		service := &stubBoardService{board: boardResultFixture(), detail: domain.IssueDetail{Issue: domain.Issue{ID: "issue-1", DisplayID: "ISSUE-1", Title: "Initial title"}}}
+		handler := NewBoardHTTPHandler(service)
+		for _, path := range []string{"/api/board", "/api/issues/ISSUE-1"} {
+			initial := httptest.NewRecorder()
+			handler.ServeHTTP(initial, httptest.NewRequest(http.MethodGet, path, nil))
+			etag := initial.Header().Get("ETag")
+			for _, candidate := range []string{"w/" + etag, `W/"bad tag", ` + etag} {
+				recorder := httptest.NewRecorder()
+				request := httptest.NewRequest(http.MethodGet, path, nil)
+				request.Header.Set("If-None-Match", candidate)
+				handler.ServeHTTP(recorder, request)
+				if recorder.Code != http.StatusOK {
+					t.Errorf("%s If-None-Match %q: status = %d, want 200", path, candidate, recorder.Code)
+				}
 			}
 		}
 	})

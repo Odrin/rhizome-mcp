@@ -532,7 +532,7 @@ func etagMatches(candidate string, actual string) bool {
 	if candidate == "" || actual == "" {
 		return false
 	}
-	candidate = strings.TrimSpace(candidate)
+	candidate = strings.Trim(candidate, " \t")
 	if candidate == "*" {
 		return true
 	}
@@ -540,18 +540,18 @@ func etagMatches(candidate string, actual string) bool {
 	matched := false
 	seenTag := false
 	for {
-		candidate = strings.TrimSpace(candidate)
+		candidate = strings.Trim(candidate, " \t")
 		if candidate == "" {
 			return matched
 		}
 		if candidate[0] == ',' {
-			candidate = strings.TrimSpace(candidate[1:])
+			candidate = strings.Trim(candidate[1:], " \t")
 			continue
 		}
 		if candidate[0] == '*' {
 			return !seenTag && strings.Trim(candidate[1:], " \t,") == ""
 		}
-		if strings.HasPrefix(candidate, "W/") || strings.HasPrefix(candidate, "w/") {
+		if strings.HasPrefix(candidate, "W/") {
 			candidate = candidate[2:]
 		}
 		if !strings.HasPrefix(candidate, `"`) {
@@ -563,16 +563,21 @@ func etagMatches(candidate string, actual string) bool {
 		}
 		end += 2
 		entityTag := candidate[:end]
+		for i := 1; i < len(entityTag)-1; i++ {
+			if entityTag[i] < 0x21 || entityTag[i] == 0x7f {
+				return false
+			}
+		}
 		seenTag = true
 		matched = matched || entityTag == actual
-		candidate = strings.TrimSpace(candidate[end:])
+		candidate = strings.Trim(candidate[end:], " \t")
 		if candidate == "" {
 			return matched
 		}
 		if candidate[0] != ',' {
 			return false
 		}
-		candidate = strings.TrimSpace(candidate[1:])
+		candidate = strings.Trim(candidate[1:], " \t")
 	}
 }
 
