@@ -129,6 +129,8 @@ func TestBoardHTTPEdgeCases(t *testing.T) {
 			{`, , "other", , "abc" , ,`, true},
 			{`abc`, false},
 			{`""abc""`, false},
+			{`W/ "abc"`, false},
+			{"w/\t\"abc\"", false},
 			{`*`, true},
 			{`*, ,`, true},
 			{`*, garbage`, false},

@@ -282,6 +282,12 @@
         if (!response.ok) {
           throw new Error("request failed");
         }
+        const apiETag = response.headers && typeof response.headers.get === "function"
+          ? response.headers.get("ETag")
+          : null;
+        if (!this.isUsableBoardETag(apiETag)) {
+          throw new Error("missing or invalid board API validator");
+        }
         const pageHTML = await this.fetchPageHTML();
         const pageETag = pageHTML.headers && typeof pageHTML.headers.get === "function"
           ? pageHTML.headers.get("X-Board-ETag")
@@ -293,6 +299,11 @@
           throw new Error("board page has no usable board main");
         }
         this.etag = pageETag.trim();
+        if (this.etag !== apiETag.trim()) {
+          this.markStale();
+          this.scheduleWithBackoff();
+          return;
+        }
         this.needsReconnectRefresh = false;
         this.clearStale();
         this.backoffMs = 1000;

@@ -543,24 +543,81 @@ test("changed responses reconcile content and restore details, focus, and scroll
   assert.ok(client.lastSuccessfulRefreshAt);
 });
 
-test("API A -> HTML B -> API A commits only the HTML validator", async () => {
+test("SSE refresh retries API A -> HTML B -> API A without another event", async () => {
+  FakeEventSource.instances = [];
   const harness = createHarness({
     initialTestHooks: {},
     boardResponses: [
       { status: 200, ok: true, headers: { get: () => '"etag-a"' }, text: "<main data-board-main></main>" },
       { status: 200, ok: true, headers: { get: () => '"etag-a"' }, text: "<main data-board-main></main>" },
+      { status: 200, ok: true, headers: { get: () => '"etag-a"' }, text: "<main data-board-main></main>" },
     ],
     pageResponses: [
+      { status: 200, ok: true, headers: { get: (name) => name === "X-Board-ETag" ? '"etag-b"' : null }, text: "<div id=\"snapshot-b\"></div>" },
       { status: 200, ok: true, headers: { get: (name) => name === "X-Board-ETag" ? '"etag-b"' : null }, text: "<div id=\"snapshot-b\"></div>" },
       { status: 200, ok: true, headers: { get: (name) => name === "X-Board-ETag" ? '"etag-a"' : null }, text: "<div id=\"snapshot-a\"></div>" },
     ],
   });
   const root = new FakeElement("main", { id: "root-main", "data-board-main": "" });
   root.ownerDocument = harness.document;
+  const Client = loadClient(extractBoardLiveRefreshScript(), harness);
   harness.document.children = [root];
   harness.document.querySelector = (selector) => (selector === "main[data-board-main]" ? root : null);
   harness.document.querySelectorAll = () => [];
+  const client = new Client(root, {
+    fetch: harness.fetchImpl,
+    setTimeout: harness.setTimeoutImpl,
+    clearTimeout: harness.clearTimeoutImpl,
+    random: harness.randomImpl,
+    now: harness.nowImpl,
+    document: harness.document,
+    window: harness.window,
+    DOMParser: FakeDOMParser,
+    EventSource: FakeEventSource,
+    etag: '"etag-old"',
+  });
+
+  const es = FakeEventSource.instances[0];
+  es.readyState = 1;
+  es.dispatch("ready", { data: JSON.stringify({ watermark: "a" }) });
+  await flushMicrotasks();
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board")[0].options.headers["If-None-Match"], '"etag-old"');
+  assert.equal(root.children[0].id, "snapshot-b");
+  assert.equal(client.etag, '"etag-b"');
+  assert.equal(harness.timers.size, 1);
+  es.dispatch("ready", { data: JSON.stringify({ watermark: "a" }) });
+  assert.equal(harness.timers.size, 1);
+
+  const scheduled = Array.from(harness.timers.values())[0];
+  harness.timers.delete(scheduled.id);
+  scheduled.fn();
+  await flushMicrotasks();
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board")[1].options.headers["If-None-Match"], '"etag-b"');
+  assert.equal(root.children[0].id, "snapshot-b");
+  assert.equal(client.staleStatus, "stale");
+  assert.equal(harness.timers.size, 1);
+  const retry = Array.from(harness.timers.values())[0];
+  assert.ok(retry.deadline > scheduled.deadline);
+  harness.timers.delete(retry.id);
+  retry.fn();
+  await flushMicrotasks();
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board")[2].options.headers["If-None-Match"], '"etag-b"');
+  assert.equal(root.children[0].id, "snapshot-a");
+  assert.equal(client.etag, '"etag-a"');
+  assert.equal(client.staleStatus, null);
+  assert.equal(harness.timers.size, 0);
+  client.stop();
+});
+
+test("missing API validator retains content and schedules a retry", async () => {
+  const harness = createHarness({
+    initialTestHooks: {},
+    boardResponses: [{ status: 200, ok: true, headers: { get: () => null } }],
+  });
   const Client = loadClient(extractBoardLiveRefreshScript(), harness);
+  const root = createTestRoot(harness);
+  const initialChild = new FakeElement("div", { id: "initial" });
+  root.appendChild(initialChild);
   const client = new Client(root, {
     fetch: harness.fetchImpl,
     setTimeout: harness.setTimeoutImpl,
@@ -572,16 +629,12 @@ test("API A -> HTML B -> API A commits only the HTML validator", async () => {
     DOMParser: FakeDOMParser,
     etag: '"etag-old"',
   });
-
   await client.refresh(false);
-  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board")[0].options.headers["If-None-Match"], '"etag-old"');
-  assert.equal(root.children[0].id, "snapshot-b");
-  assert.equal(client.etag, '"etag-b"');
-
-  await client.refresh(false);
-  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board")[1].options.headers["If-None-Match"], '"etag-b"');
-  assert.equal(root.children[0].id, "snapshot-a");
-  assert.equal(client.etag, '"etag-a"');
+  assert.equal(client.etag, '"etag-old"');
+  assert.equal(root.children[0], initialChild);
+  assert.equal(client.staleStatus, "stale");
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/").length, 0);
+  assert.equal(harness.timers.size, 1);
   client.stop();
 });
 

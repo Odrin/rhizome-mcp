@@ -554,7 +554,6 @@ func etagMatches(candidate string, actual string) bool {
 		if strings.HasPrefix(candidate, "W/") || strings.HasPrefix(candidate, "w/") {
 			candidate = candidate[2:]
 		}
-		candidate = strings.TrimSpace(candidate)
 		if !strings.HasPrefix(candidate, `"`) {
 			return false
 		}
