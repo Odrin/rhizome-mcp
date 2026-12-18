@@ -282,10 +282,17 @@
         if (!response.ok) {
           throw new Error("request failed");
         }
-        const nextETag = response.headers.get("ETag") || this.etag;
         const pageHTML = await this.fetchPageHTML();
-        this.refreshContent(pageHTML);
-        this.etag = nextETag;
+        const pageETag = pageHTML.headers && typeof pageHTML.headers.get === "function"
+          ? pageHTML.headers.get("X-Board-ETag")
+          : null;
+        if (!this.isUsableBoardETag(pageETag)) {
+          throw new Error("missing or invalid board page validator");
+        }
+        if (!this.refreshContent(pageHTML.body)) {
+          throw new Error("board page has no usable board main");
+        }
+        this.etag = pageETag.trim();
         this.needsReconnectRefresh = false;
         this.clearStale();
         this.backoffMs = 1000;
@@ -301,10 +308,21 @@
       if (!response.ok) {
         throw new Error("page fetch failed");
       }
+      let body;
       if (typeof response.text === "function") {
-        return response.text();
+        body = await response.text();
+      } else {
+        body = response.body;
       }
-      return response.body;
+      return {headers: response.headers, body};
+    }
+
+    isUsableBoardETag(value){
+      if (typeof value !== "string") {
+        return false;
+      }
+      const trimmed = value.trim();
+      return /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(trimmed);
     }
 
     refreshContent(body){
@@ -312,7 +330,7 @@
       const doc = parser.parseFromString(body, "text/html");
       const newMain = doc.querySelector("main[data-board-main]");
       if (!newMain || !this.root) {
-        return;
+        return false;
       }
       const previousDetailStates = new Map();
       this.root.querySelectorAll("details[id]").forEach((detail) => {
@@ -349,6 +367,7 @@
       this.windowImpl.scrollTo(0, previousScrollY);
       this.lastSuccessfulRefreshAt = this.nowImpl();
       this.renderStaleStatus();
+      return true;
     }
 
     restoreSelection(element, start, end, direction){

@@ -379,12 +379,15 @@ function createHarness({ initialTestHooks = null, randomValue = 0.2, boardRespon
     const requestUrl = typeof url === "string" ? url : url.url;
     fetchCalls.push({ url: requestUrl, options });
     const response = requestUrl === "/api/board"
-      ? (boardResponses.shift() || { status: 200, ok: true, headers: { get: () => "ETAG-1" }, text: "<main data-board-main></main>" })
-      : (pageResponses.shift() || { status: 200, ok: true, headers: { get: () => "ETAG-1" }, text: "<main data-board-main></main>" });
+      ? (boardResponses.shift() || { status: 200, ok: true, headers: { get: () => '"ETAG-1"' }, text: "<main data-board-main></main>" })
+      : (pageResponses.shift() || { status: 200, ok: true, headers: { get: () => '"ETAG-1"' }, text: "<main data-board-main></main>" });
+    const headers = response.headers ?? (requestUrl === "/api/board"
+      ? { get: () => '"ETAG-1"' }
+      : { get: (name) => name === "X-Board-ETag" ? '"ETAG-NEW"' : null });
     return {
       status: response.status ?? 200,
       ok: response.ok ?? true,
-      headers: response.headers ?? { get: () => "ETAG-1" },
+      headers,
       text: async () => response.text ?? "",
     };
   };
@@ -445,9 +448,9 @@ function loadClient(scriptSource, harness) {
 
 test("304 responses clear stale state and use the normal interval", async () => {
   const harness = createHarness({ initialTestHooks: {}, boardResponses: [
-    { status: 200, ok: true, headers: { get: () => "ETAG-1" }, text: "<main data-board-main></main>" },
-    { status: 304, ok: true, headers: { get: () => "ETAG-1" } },
-  ], pageResponses: [{ status: 200, ok: true, headers: { get: () => "ETAG-1" }, text: "<main data-board-main></main>" }] });
+    { status: 200, ok: true, headers: { get: () => '"ETAG-1"' }, text: "<main data-board-main></main>" },
+    { status: 304, ok: true, headers: { get: () => '"ETAG-1"' } },
+  ], pageResponses: [{ status: 200, ok: true, headers: { get: () => '"ETAG-1"' }, text: "<main data-board-main></main>" }] });
   const scriptSource = extractBoardLiveRefreshScript();
   const root = new FakeElement("main", { id: "root-main", "data-board-main": "" });
   root.ownerDocument = harness.document;
@@ -477,14 +480,14 @@ test("304 responses clear stale state and use the normal interval", async () => 
   await client.refresh(false);
 
   const boardFetches = harness.fetchCalls.filter(({ url }) => url === "/api/board");
-  assert.equal(boardFetches[1].options.headers["If-None-Match"], "ETAG-1");
+  assert.equal(boardFetches[1].options.headers["If-None-Match"], '"ETAG-1"');
   assert.equal(client.staleStatus, null);
   assert.ok(client.lastSuccessfulRefreshAt);
   assert.equal(harness.timerDelays[harness.timerDelays.length - 1], 15000);
 });
 
 test("changed responses reconcile content and restore details, focus, and scroll", async () => {
-  const harness = createHarness({ initialTestHooks: {}, boardResponses: [{ status: 200, ok: true, headers: { get: () => "ETAG-1" }, text: "<main data-board-main></main>" }], pageResponses: [{ status: 200, ok: true, headers: { get: () => "ETAG-1" }, text: "<main data-board-main><details id=\"open-one\" open></details><input id=\"focused\" /></main>" }] });
+  const harness = createHarness({ initialTestHooks: {}, boardResponses: [{ status: 200, ok: true, headers: { get: () => '"ETAG-1"' }, text: "<main data-board-main></main>" }], pageResponses: [{ status: 200, ok: true, headers: { get: () => '"ETAG-1"' }, text: "<main data-board-main><details id=\"open-one\" open></details><input id=\"focused\" /></main>" }] });
   const scriptSource = extractBoardLiveRefreshScript();
   const root = new FakeElement("main", { id: "root-main", "data-board-main": "" });
   root.ownerDocument = harness.document;
@@ -540,8 +543,50 @@ test("changed responses reconcile content and restore details, focus, and scroll
   assert.ok(client.lastSuccessfulRefreshAt);
 });
 
+test("API A -> HTML B -> API A commits only the HTML validator", async () => {
+  const harness = createHarness({
+    initialTestHooks: {},
+    boardResponses: [
+      { status: 200, ok: true, headers: { get: () => '"etag-a"' }, text: "<main data-board-main></main>" },
+      { status: 200, ok: true, headers: { get: () => '"etag-a"' }, text: "<main data-board-main></main>" },
+    ],
+    pageResponses: [
+      { status: 200, ok: true, headers: { get: (name) => name === "X-Board-ETag" ? '"etag-b"' : null }, text: "<div id=\"snapshot-b\"></div>" },
+      { status: 200, ok: true, headers: { get: (name) => name === "X-Board-ETag" ? '"etag-a"' : null }, text: "<div id=\"snapshot-a\"></div>" },
+    ],
+  });
+  const root = new FakeElement("main", { id: "root-main", "data-board-main": "" });
+  root.ownerDocument = harness.document;
+  harness.document.children = [root];
+  harness.document.querySelector = (selector) => (selector === "main[data-board-main]" ? root : null);
+  harness.document.querySelectorAll = () => [];
+  const Client = loadClient(extractBoardLiveRefreshScript(), harness);
+  const client = new Client(root, {
+    fetch: harness.fetchImpl,
+    setTimeout: harness.setTimeoutImpl,
+    clearTimeout: harness.clearTimeoutImpl,
+    random: harness.randomImpl,
+    now: harness.nowImpl,
+    document: harness.document,
+    window: harness.window,
+    DOMParser: FakeDOMParser,
+    etag: '"etag-old"',
+  });
+
+  await client.refresh(false);
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board")[0].options.headers["If-None-Match"], '"etag-old"');
+  assert.equal(root.children[0].id, "snapshot-b");
+  assert.equal(client.etag, '"etag-b"');
+
+  await client.refresh(false);
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board")[1].options.headers["If-None-Match"], '"etag-b"');
+  assert.equal(root.children[0].id, "snapshot-a");
+  assert.equal(client.etag, '"etag-a"');
+  client.stop();
+});
+
 test("failed responses keep the old content, mark stale, and retry with jittered backoff", async () => {
-  const harness = createHarness({ initialTestHooks: {}, randomValue: 0.2, boardResponses: [{ status: 500, ok: false, headers: { get: () => "ETAG-1" } }] });
+  const harness = createHarness({ initialTestHooks: {}, randomValue: 0.2, boardResponses: [{ status: 500, ok: false, headers: { get: () => '"ETAG-1"' } }] });
   const scriptSource = extractBoardLiveRefreshScript();
   const root = new FakeElement("main", { id: "root-main", "data-board-main": "" });
   root.ownerDocument = harness.document;
@@ -571,6 +616,93 @@ test("failed responses keep the old content, mark stale, and retry with jittered
   assert.equal(root.querySelector("#keep-me")?.id, "keep-me");
   assert.equal(client.staleStatus, "stale");
   assert.equal(harness.timerDelays[harness.timerDelays.length - 1], 1700);
+});
+
+test("missing page validator preserves the old validator and marks stale", async () => {
+  const harness = createHarness({
+    initialTestHooks: {},
+    boardResponses: [{ status: 200, ok: true, headers: { get: () => '"etag-api"' }, text: "<main data-board-main></main>" }],
+    pageResponses: [{ status: 200, ok: true, headers: { get: () => null }, text: "<main data-board-main><div id=\"must-not-replace\"></div></main>" }],
+  });
+  const root = new FakeElement("main", { id: "root-main", "data-board-main": "" });
+  root.ownerDocument = harness.document;
+  const oldChild = new FakeElement("div", { id: "keep-old" });
+  root.appendChild(oldChild);
+  harness.document.children = [root];
+  harness.document.querySelector = (selector) => (selector === "main[data-board-main]" ? root : null);
+  harness.document.querySelectorAll = () => [];
+  const Client = loadClient(extractBoardLiveRefreshScript(), harness);
+  const client = new Client(root, {
+    fetch: harness.fetchImpl,
+    setTimeout: harness.setTimeoutImpl,
+    clearTimeout: harness.clearTimeoutImpl,
+    random: harness.randomImpl,
+    now: harness.nowImpl,
+    document: harness.document,
+    window: harness.window,
+    DOMParser: FakeDOMParser,
+    etag: '"etag-old"',
+  });
+
+  await client.refresh(false);
+  assert.equal(client.etag, '"etag-old"');
+  assert.equal(root.children[0].id, "keep-old");
+  assert.equal(client.staleStatus, "stale");
+  assert.ok(harness.timerDelays[harness.timerDelays.length - 1] >= 1700);
+});
+
+test("malformed page validator is rejected", () => {
+  const harness = createHarness({ initialTestHooks: {} });
+  const Client = loadClient(extractBoardLiveRefreshScript(), harness);
+  const client = new Client(createTestRoot(harness), {
+    EventSource: null,
+    fetch: harness.fetchImpl,
+    setTimeout: harness.setTimeoutImpl,
+    clearTimeout: harness.clearTimeoutImpl,
+    document: harness.document,
+    window: harness.window,
+    DOMParser: FakeDOMParser,
+  });
+  assert.equal(client.isUsableBoardETag("unquoted"), false);
+  assert.equal(client.isUsableBoardETag('"quoted"'), true);
+  client.close();
+});
+
+test("missing board main preserves the old validator and marks stale", async () => {
+  const harness = createHarness({
+    initialTestHooks: {},
+    boardResponses: [{ status: 200, ok: true, headers: { get: () => '"etag-api"' }, text: "<main data-board-main></main>" }],
+    pageResponses: [{ status: 200, ok: true, headers: { get: (name) => name === "X-Board-ETag" ? '"etag-new"' : null }, text: "<div>invalid board page</div>" }],
+  });
+  const root = new FakeElement("main", { id: "root-main", "data-board-main": "" });
+  root.ownerDocument = harness.document;
+  const oldChild = new FakeElement("div", { id: "keep-old" });
+  root.appendChild(oldChild);
+  harness.document.children = [root];
+  harness.document.querySelector = (selector) => (selector === "main[data-board-main]" ? root : null);
+  harness.document.querySelectorAll = () => [];
+  const Client = loadClient(extractBoardLiveRefreshScript(), harness);
+  const client = new Client(root, {
+    fetch: harness.fetchImpl,
+    setTimeout: harness.setTimeoutImpl,
+    clearTimeout: harness.clearTimeoutImpl,
+    random: harness.randomImpl,
+    now: harness.nowImpl,
+    document: harness.document,
+    window: harness.window,
+    DOMParser: class {
+      parseFromString() {
+        return new FakeElement("document");
+      }
+    },
+    etag: '"etag-old"',
+  });
+
+  await client.refresh(false);
+  assert.equal(client.etag, '"etag-old"');
+  assert.equal(root.children[0].id, "keep-old");
+  assert.equal(client.staleStatus, "stale");
+  assert.ok(harness.timerDelays[harness.timerDelays.length - 1] >= 1700);
 });
 
 test("default window timers are bound to window", () => {
@@ -614,8 +746,8 @@ test("default window timers are bound to window", () => {
 
 test("a later success clears stale state and restores the normal interval", async () => {
   const harness = createHarness({ initialTestHooks: {}, randomValue: 0.2, boardResponses: [
-    { status: 500, ok: false, headers: { get: () => "ETAG-1" } },
-    { status: 200, ok: true, headers: { get: () => "ETAG-1" }, text: "<main data-board-main></main>" },
+    { status: 500, ok: false, headers: { get: () => '"ETAG-1"' } },
+    { status: 200, ok: true, headers: { get: () => '"ETAG-1"' }, text: "<main data-board-main></main>" },
   ] });
   const scriptSource = extractBoardLiveRefreshScript();
   const root = new FakeElement("main", { id: "root-main", "data-board-main": "" });
@@ -647,7 +779,7 @@ test("a later success clears stale state and restores the normal interval", asyn
 });
 
 test("visibility changes stop and restart the refresh loop", async () => {
-  const harness = createHarness({ initialTestHooks: {}, boardResponses: [{ status: 200, ok: true, headers: { get: () => "ETAG-1" }, text: "<main data-board-main></main>" }] });
+  const harness = createHarness({ initialTestHooks: {}, boardResponses: [{ status: 200, ok: true, headers: { get: () => '"ETAG-1"' }, text: "<main data-board-main></main>" }] });
   const scriptSource = extractBoardLiveRefreshScript();
   const root = new FakeElement("main", { id: "root-main", "data-board-main": "" });
   root.ownerDocument = harness.document;
@@ -724,7 +856,7 @@ for (const order of ["open-ready", "ready-open"]) {
     FakeEventSource.instances = [];
     const harness = createHarness({
       initialTestHooks: {},
-      boardResponses: [{ status: 304, ok: true, headers: { get: () => "ETAG-FIRST" } }],
+      boardResponses: [{ status: 304, ok: true, headers: { get: () => '"ETAG-FIRST"' } }],
     });
     const Client = loadClient(extractBoardLiveRefreshScript(), harness);
     const client = new Client(createTestRoot(harness), {
@@ -761,10 +893,10 @@ test("first ready watermark catch-up reconciles the HTML snapshot race once", as
   const harness = createHarness({
     initialTestHooks: {},
     boardResponses: [
-      { status: 200, ok: true, headers: { get: () => "ETAG-RACE" }, text: "<main data-board-main></main>" },
+      { status: 200, ok: true, headers: { get: () => '"ETAG-RACE"' }, text: "<main data-board-main></main>" },
     ],
     pageResponses: [
-      { status: 200, ok: true, headers: { get: () => "ETAG-RACE" }, text: "<main data-board-main><div id=\"caught-from-snapshot-race\"></div></main>" },
+      { status: 200, ok: true, headers: { get: () => '"ETAG-RACE"' }, text: "<main data-board-main><div id=\"caught-from-snapshot-race\"></div></main>" },
     ],
   });
   const Client = loadClient(extractBoardLiveRefreshScript(), harness);
@@ -824,12 +956,12 @@ test("SSE ready and board_changed pause idle polling and refresh on demand", asy
   const harness = createHarness({
     initialTestHooks: {},
     boardResponses: [
-      { status: 200, ok: true, headers: { get: () => "ETAG-SSE-1" }, text: "<main data-board-main></main>" },
-      { status: 200, ok: true, headers: { get: () => "ETAG-SSE-2" }, text: "<main data-board-main></main>" },
+      { status: 200, ok: true, headers: { get: () => '"ETAG-SSE-1"' }, text: "<main data-board-main></main>" },
+      { status: 200, ok: true, headers: { get: () => '"ETAG-SSE-2"' }, text: "<main data-board-main></main>" },
     ],
     pageResponses: [
-      { status: 200, ok: true, headers: { get: () => "ETAG-SSE-1" }, text: "<div id=\"sse-updated\"></div>" },
-      { status: 200, ok: true, headers: { get: () => "ETAG-SSE-2" }, text: "<div id=\"sse-updated\"></div>" },
+      { status: 200, ok: true, headers: { get: () => '"ETAG-SSE-1"' }, text: "<div id=\"sse-updated\"></div>" },
+      { status: 200, ok: true, headers: { get: () => '"ETAG-SSE-2"' }, text: "<div id=\"sse-updated\"></div>" },
     ],
   });
   harness.window.EventSource = FakeEventSource;
@@ -879,7 +1011,7 @@ test("watermark polling failure falls back to polling and recovery catches up", 
   FakeEventSource.instances = [];
   const harness = createHarness({
     initialTestHooks: {},
-    boardResponses: [{ status: 304, ok: true, headers: { get: () => "ETAG-1" } }],
+    boardResponses: [{ status: 304, ok: true, headers: { get: () => '"ETAG-1"' } }],
   });
   const Client = loadClient(extractBoardLiveRefreshScript(), harness);
   const client = new Client(createTestRoot(harness), {
@@ -916,7 +1048,7 @@ test("SSE error falls back to exponential backoff polling until SSE reconnects",
   const harness = createHarness({
     initialTestHooks: {},
     boardResponses: [
-      { status: 304, ok: true, headers: { get: () => "ETAG-1" } },
+      { status: 304, ok: true, headers: { get: () => '"ETAG-1"' } },
     ],
   });
   const scriptSource = extractBoardLiveRefreshScript();
@@ -972,7 +1104,7 @@ test("SSE closes when page hidden and reconnects with fresh EventSource when vis
   FakeEventSource.instances = [];
   const harness = createHarness({
     initialTestHooks: {},
-    boardResponses: Array.from({ length: 3 }, () => ({ status: 304, ok: true, headers: { get: () => "ETAG-1" } })),
+    boardResponses: Array.from({ length: 3 }, () => ({ status: 304, ok: true, headers: { get: () => '"ETAG-1"' } })),
   });
   const scriptSource = extractBoardLiveRefreshScript();
   const Client = loadClient(scriptSource, harness);
@@ -1069,14 +1201,14 @@ test("SSE reconnect coalesces open and changed ready catch-up refreshes", async 
   const harness = createHarness({
     initialTestHooks: {},
     boardResponses: [
-      { status: 200, ok: true, headers: { get: () => "ETAG-REC-1" }, text: "<main data-board-main></main>" },
-      { status: 200, ok: true, headers: { get: () => "ETAG-REC-2" }, text: "<main data-board-main></main>" },
-      { status: 200, ok: true, headers: { get: () => "ETAG-REC-3" }, text: "<main data-board-main></main>" },
+      { status: 200, ok: true, headers: { get: () => '"ETAG-REC-1"' }, text: "<main data-board-main></main>" },
+      { status: 200, ok: true, headers: { get: () => '"ETAG-REC-2"' }, text: "<main data-board-main></main>" },
+      { status: 200, ok: true, headers: { get: () => '"ETAG-REC-3"' }, text: "<main data-board-main></main>" },
     ],
     pageResponses: [
-      { status: 200, ok: true, headers: { get: () => "ETAG-REC-1" }, text: "<div id=\"reconnected-open\"></div>" },
-      { status: 200, ok: true, headers: { get: () => "ETAG-REC-2" }, text: "<div id=\"reconnected-watermark\"></div>" },
-      { status: 200, ok: true, headers: { get: () => "ETAG-REC-3" }, text: "<div id=\"reconnected-watermark\"></div>" },
+      { status: 200, ok: true, headers: { get: () => '"ETAG-REC-1"' }, text: "<div id=\"reconnected-open\"></div>" },
+      { status: 200, ok: true, headers: { get: () => '"ETAG-REC-2"' }, text: "<div id=\"reconnected-watermark\"></div>" },
+      { status: 200, ok: true, headers: { get: () => '"ETAG-REC-3"' }, text: "<div id=\"reconnected-watermark\"></div>" },
     ],
   });
   harness.window.EventSource = FakeEventSource;
@@ -1180,13 +1312,13 @@ test("integrated search, live refresh, second search, and back preserve DOM and 
   const harness = createHarness({
     initialTestHooks: {},
     boardResponses: [
-      { status: 200, ok: true, headers: { get: () => "ETAG-SEARCH-1" }, text: "<main data-board-main></main>" },
+      { status: 200, ok: true, headers: { get: () => '"ETAG-SEARCH-1"' }, text: "<main data-board-main></main>" },
     ],
     pageResponses: [
       {
         status: 200,
         ok: true,
-        headers: { get: () => "ETAG-SEARCH-1" },
+        headers: { get: () => '"ETAG-SEARCH-1"' },
         text: '<main data-board-main><section data-board-search-section><h2>Replacement placeholder</h2></section><details id="open-one"></details><details id="closed-one" open></details></main>',
       },
     ],
@@ -1302,9 +1434,9 @@ for (const failure of ["api", "page"]) {
     const harness = createHarness({
       initialTestHooks: {},
       boardResponses: [
-        { status: 200, ok: true, headers: { get: () => "ETAG-NEW" } },
-        { status: failure === "api" ? 503 : 200, ok: failure !== "api", headers: { get: () => "ETAG-NEW" } },
-        { status: 200, ok: true, headers: { get: () => "ETAG-NEW" } },
+        { status: 200, ok: true, headers: { get: () => '"ETAG-NEW"' } },
+        { status: failure === "api" ? 503 : 200, ok: failure !== "api", headers: { get: () => '"ETAG-NEW"' } },
+        { status: 200, ok: true, headers: { get: () => '"ETAG-NEW"' } },
       ],
       pageResponses: [
         { text: "<div id=\"initial-catch-up\"></div>" },
@@ -1323,7 +1455,7 @@ for (const failure of ["api", "page"]) {
       document: harness.document,
       window: harness.window,
       DOMParser: FakeDOMParser,
-      etag: "ETAG-OLD",
+      etag: '"ETAG-OLD"',
     });
     const es = FakeEventSource.instances[0];
     es.readyState = 1;
@@ -1351,11 +1483,11 @@ for (const failure of ["api", "page"]) {
 
     const boardFetches = harness.fetchCalls.filter(({ url }) => url === "/api/board");
     assert.equal(boardFetches.length, 3);
-    assert.equal(boardFetches[1].options.headers["If-None-Match"], "ETAG-NEW");
-    assert.equal(boardFetches[2].options.headers["If-None-Match"], "ETAG-NEW");
+    assert.equal(boardFetches[1].options.headers["If-None-Match"], '"ETAG-NEW"');
+    assert.equal(boardFetches[2].options.headers["If-None-Match"], '"ETAG-NEW"');
     assert.equal(client.needsReconnectRefresh, false);
     assert.equal(client.staleStatus, null);
-    assert.equal(client.etag, "ETAG-NEW");
+    assert.equal(client.etag, '"ETAG-NEW"');
     assert.equal(harness.timers.size, 0);
     assert.equal(root.children[0].id, "caught-up");
     client.stop();

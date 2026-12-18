@@ -80,20 +80,37 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 		if request.URL != nil && request.URL.Path != "" {
 			path = request.URL.Path
 		}
+		escapedPath := "/"
+		if request.URL != nil && request.URL.EscapedPath() != "" {
+			escapedPath = request.URL.EscapedPath()
+		}
+		rawSegments := strings.Split(strings.TrimPrefix(escapedPath, "/"), "/")
+		decodeSegment := func(index int) (string, bool) {
+			if index < 0 || index >= len(rawSegments) {
+				return "", false
+			}
+			value, err := url.PathUnescape(rawSegments[index])
+			if err != nil || value == "" || strings.ContainsAny(value, `/\`) {
+				return "", false
+			}
+			return value, true
+		}
+		first, firstOK := decodeSegment(0)
+		second, secondOK := decodeSegment(1)
 		switch {
-		case path == "/":
+		case escapedPath == "/" || (path == "/" && firstOK && first == ""):
 			serveBoardPage(w, request.Method, boardService, request.Context())
-		case path == "/api/board":
+		case firstOK && first == "api" && secondOK && second == "board" && len(rawSegments) == 2:
 			serveBoardAPI(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header))
-		case path == "/api/events":
+		case firstOK && first == "api" && secondOK && second == "events" && len(rawSegments) == 2:
 			serveBoardEventsSSE(w, request, boardService, opts)
-		case path == "/api/search":
+		case firstOK && first == "api" && secondOK && second == "search" && len(rawSegments) == 2:
 			serveSearchAPI(w, request.Method, boardService, request.Context(), request.URL)
-		case path == "/search":
+		case firstOK && first == "search" && len(rawSegments) == 1:
 			serveSearchPage(w, request.Method, boardService, request.Context(), request.URL)
-		case strings.HasPrefix(path, "/issues/"):
+		case firstOK && first == "issues":
 			serveIssueDetailPage(w, request.Method, boardService, request.Context(), request.URL.EscapedPath())
-		case path == "/api/issues" || strings.HasPrefix(path, "/api/issues/"):
+		case firstOK && first == "api" && secondOK && second == "issues":
 			serveIssueDetailAPI(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header), request.URL.EscapedPath())
 		default:
 			writeBoardHTTPResponse(w, http.StatusNotFound, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusNotFound)), true)
@@ -120,6 +137,7 @@ func serveBoardPage(w http.ResponseWriter, method string, boardService BoardHTTP
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return
 	}
+	w.Header().Set("X-Board-ETag", semanticBoardETag(result))
 	if method == http.MethodHead {
 		writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), false)
 		return
@@ -167,6 +185,7 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return
 	}
+	w.Header().Set("X-Board-ETag", semanticBoardETag(result))
 	state := servedBoardSearchState{}
 	input, err := parseBoardSearchRequest(requestURL)
 	if err != nil {
@@ -279,7 +298,7 @@ func serveSearchAPI(w http.ResponseWriter, method string, boardService BoardHTTP
 }
 
 func serveIssueDetailAPI(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, ifNoneMatch string, path string) {
-	identifier, statusCode, err := parseIssueDetailRoute(strings.TrimPrefix(path, "/api"))
+	identifier, statusCode, err := parseIssueDetailRoute(path)
 	if err != nil {
 		writeBoardHTTPResponse(w, statusCode, "text/plain; charset=utf-8", []byte(err.Error()), true)
 		return
@@ -320,14 +339,50 @@ func serveIssueDetailAPI(w http.ResponseWriter, method string, boardService Boar
 }
 
 func parseIssueDetailRoute(path string) (string, int, error) {
-	if !strings.HasPrefix(path, "/issues/") {
+	escapedPath := path
+	if escapedPath == "" {
 		return "", http.StatusNotFound, errors.New(http.StatusText(http.StatusNotFound))
 	}
-	rest := strings.TrimPrefix(path, "/issues/")
-	if rest == "" || strings.Contains(rest, "/") {
+	rawSegments := strings.Split(strings.TrimPrefix(escapedPath, "/"), "/")
+	if len(rawSegments) < 1 {
+		return "", http.StatusNotFound, errors.New(http.StatusText(http.StatusNotFound))
+	}
+	first, err := url.PathUnescape(rawSegments[0])
+	if err != nil || strings.ContainsAny(first, `/\`) {
+		return "", http.StatusNotFound, errors.New(http.StatusText(http.StatusNotFound))
+	}
+	identifierSegment := ""
+	switch first {
+	case "issues":
+		if len(rawSegments) != 2 {
+			if len(rawSegments) == 1 {
+				return "", http.StatusNotFound, errors.New(http.StatusText(http.StatusNotFound))
+			}
+			return "", http.StatusBadRequest, errors.New(http.StatusText(http.StatusBadRequest))
+		}
+		identifierSegment = rawSegments[1]
+	case "api":
+		if len(rawSegments) < 2 {
+			return "", http.StatusNotFound, errors.New(http.StatusText(http.StatusNotFound))
+		}
+		second, err := url.PathUnescape(rawSegments[1])
+		if err != nil || strings.ContainsAny(second, `/\`) || second != "issues" {
+			return "", http.StatusNotFound, errors.New(http.StatusText(http.StatusNotFound))
+		}
+		if len(rawSegments) == 2 {
+			return "", http.StatusNotFound, errors.New(http.StatusText(http.StatusNotFound))
+		}
+		if len(rawSegments) != 3 {
+			return "", http.StatusBadRequest, errors.New(http.StatusText(http.StatusBadRequest))
+		}
+		identifierSegment = rawSegments[2]
+	default:
+		return "", http.StatusNotFound, errors.New(http.StatusText(http.StatusNotFound))
+	}
+	if identifierSegment == "" {
 		return "", http.StatusBadRequest, errors.New(http.StatusText(http.StatusBadRequest))
 	}
-	identifier, err := url.PathUnescape(rest)
+	identifier, err := url.PathUnescape(identifierSegment)
 	if err != nil || identifier == "" || strings.ContainsAny(identifier, `/\`) {
 		return "", http.StatusBadRequest, errors.New(http.StatusText(http.StatusBadRequest))
 	}
@@ -448,7 +503,7 @@ func semanticBoardETag(result domain.BoardResult) string {
 		payload.BlockedIssues[index] = issueFromDomainProjection(item)
 	}
 	for index, item := range result.ReviewRequests {
-		payload.ReviewRequests[index] = boardETagReviewRequest{ID: item.ID, IssueID: item.IssueID, Status: string(item.Status), TargetIssueVersion: item.TargetIssueVersion, CreatedAt: item.CreatedAt.UTC()}
+		payload.ReviewRequests[index] = boardETagReviewRequest{ID: item.ID, IssueID: item.IssueID, IssueDisplayID: result.IssueDisplayIDs[item.IssueID], Status: string(item.Status), TargetIssueVersion: item.TargetIssueVersion, CreatedAt: item.CreatedAt.UTC()}
 	}
 	for index, item := range result.PlanningGraph.Nodes {
 		payload.PlanningGraph.Nodes[index] = issueFromDomainProjection(item)
@@ -483,11 +538,23 @@ func etagMatches(candidate string, actual string) bool {
 	}
 	actual = strings.TrimSpace(actual)
 	matched := false
-	for candidate != "" {
+	seenTag := false
+	for {
 		candidate = strings.TrimSpace(candidate)
+		if candidate == "" {
+			return matched
+		}
+		if candidate[0] == ',' {
+			candidate = strings.TrimSpace(candidate[1:])
+			continue
+		}
+		if candidate[0] == '*' {
+			return !seenTag && strings.Trim(candidate[1:], " \t,") == ""
+		}
 		if strings.HasPrefix(candidate, "W/") || strings.HasPrefix(candidate, "w/") {
 			candidate = candidate[2:]
 		}
+		candidate = strings.TrimSpace(candidate)
 		if !strings.HasPrefix(candidate, `"`) {
 			return false
 		}
@@ -496,7 +563,9 @@ func etagMatches(candidate string, actual string) bool {
 			return false
 		}
 		end += 2
-		matched = matched || candidate[:end] == actual
+		entityTag := candidate[:end]
+		seenTag = true
+		matched = matched || entityTag == actual
 		candidate = strings.TrimSpace(candidate[end:])
 		if candidate == "" {
 			return matched
@@ -505,11 +574,7 @@ func etagMatches(candidate string, actual string) bool {
 			return false
 		}
 		candidate = strings.TrimSpace(candidate[1:])
-		if candidate == "" {
-			return false
-		}
 	}
-	return matched
 }
 
 type boardETagPayload struct {
@@ -553,6 +618,7 @@ type boardETagActiveAttempt struct {
 type boardETagReviewRequest struct {
 	ID                 string    `json:"id"`
 	IssueID            string    `json:"issue_id"`
+	IssueDisplayID     string    `json:"issue_display_id"`
 	Status             string    `json:"status"`
 	TargetIssueVersion int64     `json:"target_issue_version"`
 	CreatedAt          time.Time `json:"created_at"`

@@ -52,6 +52,8 @@ If the underlying board service is unavailable, all routes return 503 Service Un
 
 ETags on `/api/board` and `/api/issues/{id}` are semantic, derived from the response content itself, not from timestamps or version counters. An unchanged board therefore yields byte-identical ETags and content.
 
+The served board HTML response also carries `X-Board-ETag` for `/` (and the served board search page). It is the `/api/board` semantic validator derived from the exact `BoardResult` snapshot used to render that HTML, for both GET and HEAD; it is not an HTTP ETag for the HTML representation itself. A changed API result is followed by an HTML fetch: the browser reconciles the HTML's `main[data-board-main]`, and only after successful reconciliation stores the HTML response's `X-Board-ETag` as the validator for the next `/api/board` conditional request. A missing or invalid `X-Board-ETag`, a failed HTML fetch, or a page without a usable board main leaves the prior validator unchanged and marks the live refresh stale with backoff. The semantic board digest includes review-request issue display IDs because those labels are visible in the rendered board.
+
 A conditional request with an `If-None-Match` header matching the current ETag returns `304 Not Modified` with no body. This makes both SSE-triggered refreshes and fallback polling safe: if content has not changed, the response carries no data and the client's parse burden is zero.
 Repeated `If-None-Match` header fields on `/api/board` and `/api/issues/{id}` are combined as one comma-separated list before matching, preserving weak ETag and wildcard behavior.
 

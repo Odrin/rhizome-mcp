@@ -197,6 +197,49 @@ func TestBoardHTTPHandlerHandlesIssueDetailRoutes(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("percent-encoded unreserved route segments", func(t *testing.T) {
+		handler := NewBoardHTTPHandler(&stubBoardService{detail: domain.IssueDetail{
+			Issue: domain.Issue{ID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", DisplayID: "ISSUE-10"},
+		}})
+		for _, path := range []string{
+			"/%69ssues/ISSUE-10",
+			"/%61pi/%69ssues/ISSUE-10",
+		} {
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want %d", path, recorder.Code, http.StatusOK)
+			}
+			if !strings.Contains(recorder.Body.String(), "ISSUE-10") {
+				t.Fatalf("GET %s body missing resolved display id", path)
+			}
+		}
+	})
+
+	t.Run("encoded identifier is decoded once and separators remain rejected", func(t *testing.T) {
+		service := &issuePathCapture{stubBoardService: stubBoardService{detail: domain.IssueDetail{Issue: domain.Issue{ID: "issue-1", DisplayID: "ISSUE-1"}}}}
+		handler := NewBoardHTTPHandler(service)
+		for _, tc := range []struct {
+			path       string
+			wantStatus int
+			wantID     string
+		}{
+			{path: "/issues/%2549SSUE-1", wantStatus: http.StatusOK, wantID: "%49SSUE-1"},
+			{path: "/issues/ISSUE%2F1", wantStatus: http.StatusBadRequest, wantID: ""},
+			{path: "/api/issues/ISSUE%5C1", wantStatus: http.StatusBadRequest, wantID: ""},
+		} {
+			service.identifier = ""
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			if recorder.Code != tc.wantStatus {
+				t.Fatalf("GET %s status = %d, want %d", tc.path, recorder.Code, tc.wantStatus)
+			}
+			if service.identifier != tc.wantID {
+				t.Fatalf("GET %s identifier = %q, want %q", tc.path, service.identifier, tc.wantID)
+			}
+		}
+	})
 }
 
 func TestRenderServedBoardHTMLUsesDisplayIDLinks(t *testing.T) {
@@ -551,6 +594,42 @@ func TestServedBoardHTMLIncludesLiveRefreshBootstrap(t *testing.T) {
 		if !strings.Contains(html, want) {
 			t.Fatalf("served board HTML missing %q: %s", want, html)
 		}
+	}
+}
+
+func TestBoardPageXBoardETagUsesExactRenderedResult(t *testing.T) {
+	boardA := boardResultFixture()
+	boardA.ReviewRequests = []domain.ReviewRequest{{
+		ID:                 "review-1",
+		IssueID:            "issue-1",
+		Status:             domain.ReviewRequestStatusOpen,
+		TargetIssueVersion: 1,
+		CreatedAt:          time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC),
+	}}
+	boardA.IssueDisplayIDs = map[string]string{"issue-1": "ISSUE-100"}
+	handlerA := NewBoardHTTPHandler(&stubBoardService{board: boardA})
+
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		recorder := httptest.NewRecorder()
+		handlerA.ServeHTTP(recorder, httptest.NewRequest(method, "/", nil))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("%s / status = %d, want %d", method, recorder.Code, http.StatusOK)
+		}
+		if got, want := recorder.Header().Get("X-Board-ETag"), semanticBoardETag(boardA); got != want {
+			t.Fatalf("%s / X-Board-ETag = %q, want exact board result %q", method, got, want)
+		}
+	}
+
+	boardB := boardA
+	boardB.IssueDisplayIDs = map[string]string{"issue-1": "ISSUE-200"}
+	handlerB := NewBoardHTTPHandler(&stubBoardService{board: boardB})
+	recorder := httptest.NewRecorder()
+	handlerB.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/", nil))
+	if got, want := recorder.Header().Get("X-Board-ETag"), semanticBoardETag(boardB); got != want {
+		t.Fatalf("changed review display id X-Board-ETag = %q, want %q", got, want)
+	}
+	if got, unchanged := recorder.Header().Get("X-Board-ETag"), semanticBoardETag(boardA); got == unchanged {
+		t.Fatalf("X-Board-ETag did not change when review display id changed: %q", got)
 	}
 }
 

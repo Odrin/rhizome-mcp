@@ -68,6 +68,7 @@ func TestBoardHTTPEdgeCases(t *testing.T) {
 					recorder := httptest.NewRecorder()
 					request := httptest.NewRequest(method, tc.path, nil)
 					request.Header.Add("If-None-Match", `"non-matching"`)
+					request.Header.Add("If-None-Match", `,,"other,withcomma",`)
 					request.Header.Add("If-None-Match", fmt.Sprintf("W/%s", etag))
 					handler.ServeHTTP(recorder, request)
 					if recorder.Code != http.StatusNotModified {
@@ -123,9 +124,16 @@ func TestBoardHTTPEdgeCases(t *testing.T) {
 		}{
 			{`"other", W/"abc"`, true},
 			{`"other,abc"`, false},
+			{`,"other,abc",, W/"abc",`, true},
+			{`,,,"abc",,`, true},
+			{`, , "other", , "abc" , ,`, true},
 			{`abc`, false},
 			{`""abc""`, false},
 			{`*`, true},
+			{`*, ,`, true},
+			{`*, garbage`, false},
+			{`*, "abc"`, false},
+			{`"abc", *`, false},
 		} {
 			if got := etagMatches(tc.candidate, `"abc"`); got != tc.want {
 				t.Errorf("etagMatches(%q) = %v, want %v", tc.candidate, got, tc.want)
