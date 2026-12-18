@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -68,31 +69,6 @@ type statusRecorder struct {
 	wroteHeader bool
 }
 
-type requestBodyReader struct {
-	io.ReadCloser
-	limit     int64
-	readSoFar int64
-	exceeded  bool
-}
-
-func (r *requestBodyReader) Read(data []byte) (int, error) {
-	if r.exceeded {
-		return 0, errRequestBodyTooLarge
-	}
-	n, err := r.ReadCloser.Read(data)
-	if n > 0 {
-		r.readSoFar += int64(n)
-	}
-	if r.readSoFar > r.limit {
-		r.exceeded = true
-		if err == nil {
-			err = errRequestBodyTooLarge
-		}
-		return n, err
-	}
-	return n, err
-}
-
 func (r *statusRecorder) WriteHeader(statusCode int) {
 	if r.wroteHeader {
 		return
@@ -142,10 +118,16 @@ func wrapHTTPHandler(handler http.Handler, authority string, logger *slog.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
+	canonicalAuthority, authorityErr := normalizeLoopbackAuthority(authority)
+	var allowedAuthority parsedAuthority
+	authorityValid := false
+	if authorityErr == nil {
+		allowedAuthority, authorityErr = parseAuthority(canonicalAuthority)
+		authorityValid = authorityErr == nil
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		startedAt := time.Now()
 		recorder := &statusRecorder{ResponseWriter: w, statusCode: http.StatusOK}
-		var bodyReader *requestBodyReader
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				logger.Error("http handler panic", "error", recovered)
@@ -155,9 +137,6 @@ func wrapHTTPHandler(handler http.Handler, authority string, logger *slog.Logger
 				if recorder.statusCode == http.StatusOK {
 					recorder.statusCode = http.StatusInternalServerError
 				}
-			}
-			if bodyReader != nil && bodyReader.exceeded && !recorder.wroteHeader {
-				recorder.WriteHeader(http.StatusRequestEntityTooLarge)
 			}
 			method, protocolVersion, mcpMethod, toolName := "", "", "", ""
 			if request != nil {
@@ -179,7 +158,7 @@ func wrapHTTPHandler(handler http.Handler, authority string, logger *slog.Logger
 			logger.Info("http request completed", attrs...)
 		}()
 
-		if err := validateRequest(request, authority); err != nil {
+		if err := validateParsedRequest(request, canonicalAuthority, allowedAuthority, authorityValid); err != nil {
 			switch {
 			case errors.Is(err, errInvalidRequestHost):
 				http.Error(recorder, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
@@ -193,13 +172,29 @@ func wrapHTTPHandler(handler http.Handler, authority string, logger *slog.Logger
 			return
 		}
 		if maxRequestBodyBytes > 0 {
-			if request != nil && request.ContentLength > maxRequestBodyBytes {
-				http.Error(recorder, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
-				return
-			}
-			if request != nil && request.Body != nil {
-				bodyReader = &requestBodyReader{ReadCloser: request.Body, limit: maxRequestBodyBytes}
-				request.Body = bodyReader
+			if request != nil && request.Body != nil && request.Body != http.NoBody {
+				if request.ContentLength > maxRequestBodyBytes {
+					recorder.Header().Set("Connection", "close")
+					http.Error(recorder, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+					return
+				}
+				originalBody := request.Body
+				body, err := preReadRequestBody(originalBody, maxRequestBodyBytes)
+				if errors.Is(err, errRequestBodyTooLarge) {
+					recorder.Header().Set("Connection", "close")
+					http.Error(recorder, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+					return
+				}
+				if err != nil {
+					recorder.Header().Set("Connection", "close")
+					http.Error(recorder, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+					return
+				}
+				if err := originalBody.Close(); err != nil {
+					http.Error(recorder, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+					return
+				}
+				request.Body = io.NopCloser(bytes.NewReader(body))
 			}
 		}
 		handler.ServeHTTP(recorder, request)
@@ -216,6 +211,46 @@ func requestPath(request *http.Request) string {
 	return "/"
 }
 
+func preReadRequestBody(body io.Reader, limit int64) ([]byte, error) {
+	if body == nil || limit <= 0 {
+		return nil, nil
+	}
+
+	var buffered bytes.Buffer
+	remaining := limit
+	zeroReads := 0
+	data := make([]byte, 32*1024)
+	for {
+		readSize := 32 * 1024
+		if remaining < int64(readSize) {
+			readSize = int(remaining) + 1
+		}
+		n, err := body.Read(data[:readSize])
+		if n < 0 || n > readSize {
+			return nil, io.ErrNoProgress
+		}
+		if n > 0 {
+			zeroReads = 0
+			if int64(n) > remaining {
+				return nil, errRequestBodyTooLarge
+			}
+			_, _ = buffered.Write(data[:n])
+			remaining -= int64(n)
+		} else if err == nil {
+			zeroReads++
+			if zeroReads >= 100 {
+				return nil, io.ErrNoProgress
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return buffered.Bytes(), nil
+			}
+			return nil, err
+		}
+	}
+}
+
 func validateRequest(request *http.Request, authority string) error {
 	if request == nil {
 		return errInvalidRequestHost
@@ -225,6 +260,17 @@ func validateRequest(request *http.Request, authority string) error {
 	}
 	canonicalAuthority, err := normalizeLoopbackAuthority(authority)
 	if err != nil {
+		return errInvalidRequestHost
+	}
+	allowedAuthority, err := parseAuthority(canonicalAuthority)
+	if err != nil {
+		return errInvalidRequestHost
+	}
+	return validateParsedRequest(request, canonicalAuthority, allowedAuthority, true)
+}
+
+func validateParsedRequest(request *http.Request, canonicalAuthority string, allowedAuthority parsedAuthority, authorityValid bool) error {
+	if request == nil || !authorityValid || canonicalAuthority == "" {
 		return errInvalidRequestHost
 	}
 	requestHost := strings.TrimSpace(request.Host)
@@ -238,16 +284,24 @@ func validateRequest(request *http.Request, authority string) error {
 	if err != nil {
 		return errInvalidRequestHost
 	}
-	allowedAuthority, err := parseAuthority(canonicalAuthority)
-	if err != nil {
-		return errInvalidRequestHost
-	}
 	if requestAuthority.host != allowedAuthority.host || requestAuthority.port != allowedAuthority.port {
 		return errMisdirectedRequest
 	}
-	origin := strings.TrimSpace(request.Header.Get("Origin"))
-	if origin == "" {
+	var origins []string
+	for name, values := range request.Header {
+		if strings.EqualFold(name, "Origin") {
+			origins = append(origins, values...)
+		}
+	}
+	if len(origins) == 0 {
 		return nil
+	}
+	if len(origins) != 1 {
+		return errOriginMismatch
+	}
+	origin := strings.TrimSpace(origins[0])
+	if origin == "" {
+		return errOriginMismatch
 	}
 	scheme := "http"
 	if request.TLS != nil {
@@ -386,11 +440,22 @@ func ServeHTTPServer(ctx context.Context, options HTTPServerOptions) error {
 		defer cancel()
 		shutdownErr := server.Shutdown(shutdownCtx)
 		cancelBaseCtx()
+		var closeErr error
 		if shutdownErr != nil && !errors.Is(shutdownErr, http.ErrServerClosed) {
-			return shutdownErr
+			closeErr = server.Close()
 		}
 		if err := <-serveErrs; err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
+			if shutdownErr != nil {
+				shutdownErr = errors.Join(shutdownErr, err)
+			} else {
+				shutdownErr = err
+			}
+		}
+		if closeErr != nil {
+			shutdownErr = errors.Join(shutdownErr, closeErr)
+		}
+		if shutdownErr != nil && !errors.Is(shutdownErr, http.ErrServerClosed) {
+			return shutdownErr
 		}
 		return ctx.Err()
 	}

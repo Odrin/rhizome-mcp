@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,51 @@ import (
 type lockedBuffer struct {
 	mu sync.Mutex
 	bytes.Buffer
+}
+
+type trackedReadCloser struct {
+	data          []byte
+	readErr       error
+	bytesRead     int
+	maxRead       int
+	zeroReads     int
+	finalBytesEOF bool
+	closed        bool
+}
+
+func (r *trackedReadCloser) Read(p []byte) (int, error) {
+	if r.zeroReads > 0 {
+		r.zeroReads--
+		return 0, nil
+	}
+	if r.maxRead < len(p) {
+		r.maxRead = len(p)
+	}
+	if len(r.data) == 0 {
+		if r.readErr != nil {
+			err := r.readErr
+			r.readErr = nil
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	r.bytesRead += n
+	if r.finalBytesEOF && len(r.data) == 0 {
+		return n, io.EOF
+	}
+	if r.readErr != nil && len(r.data) == 0 {
+		err := r.readErr
+		r.readErr = nil
+		return n, err
+	}
+	return n, nil
+}
+
+func (r *trackedReadCloser) Close() error {
+	r.closed = true
+	return nil
 }
 
 func (buffer *lockedBuffer) Write(data []byte) (int, error) {
@@ -151,6 +197,62 @@ func TestServeHTTPServerUsesEphemeralListenerAndShutdowns(t *testing.T) {
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("shutdown returned %v, want context.Canceled", err)
 	}
+}
+
+func TestServeHTTPServerForcesCloseOfStalledConnection(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	requestStarted := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	defer close(releaseHandler)
+	addrCh := make(chan string, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeHTTPServer(ctx, HTTPServerOptions{
+			Address:         "127.0.0.1:0",
+			Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+			ShutdownTimeout: 100 * time.Millisecond,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(requestStarted)
+				<-releaseHandler
+			}),
+			OnListener: func(listener net.Listener) {
+				addrCh <- listener.Addr().String()
+			},
+		})
+	}()
+
+	addr := ""
+	select {
+	case addr = <-addrCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("listener was not started")
+	}
+	clientDone := make(chan error, 1)
+	go func() {
+		resp, err := http.Get("http://" + addr + "/")
+		if err == nil {
+			resp.Body.Close()
+		}
+		clientDone <- err
+	}()
+
+	select {
+	case <-requestStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled handler was never started")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil || errors.Is(err, http.ErrServerClosed) {
+			t.Fatalf("ServeHTTPServer() = %v, want shutdown timeout error", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeHTTPServer did not force-close the stalled connection")
+	}
+	<-clientDone
 }
 
 // TestServeHTTPServerCancelsInFlightRequestContextOnShutdown is the
@@ -297,6 +399,34 @@ func TestWrapHTTPHandlerRejectsHostAndOrigin(t *testing.T) {
 		}
 	})
 
+	t.Run("duplicate origin", func(t *testing.T) {
+		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", strings.NewReader("body"))
+		request.Host = "127.0.0.1:8080"
+		request.Header["Origin"] = []string{"http://127.0.0.1:8080", "http://127.0.0.1:8080"}
+		recorder := httptest.NewRecorder()
+		handlerWithLimit := WrapHTTPHandlerWithBodyLimit(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}), "127.0.0.1:8080", slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+		handlerWithLimit.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusForbidden)
+		}
+	})
+
+	t.Run("empty origin", func(t *testing.T) {
+		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", strings.NewReader("body"))
+		request.Host = "127.0.0.1:8080"
+		request.Header["Origin"] = []string{""}
+		recorder := httptest.NewRecorder()
+		handlerWithLimit := WrapHTTPHandlerWithBodyLimit(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}), "127.0.0.1:8080", slog.New(slog.NewTextHandler(io.Discard, nil)), 1)
+		handlerWithLimit.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusForbidden)
+		}
+	})
+
 	t.Run("forwards ignored", func(t *testing.T) {
 		request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/mcp", nil)
 		request.Host = "127.0.0.1:8080"
@@ -403,6 +533,235 @@ func TestServeHTTPServerRejectsOversizedBody(t *testing.T) {
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("shutdown returned %v, want context.Canceled", err)
+	}
+}
+
+func TestWrapHTTPHandlerPreReadsRequestBody(t *testing.T) {
+	const limit = int64(8)
+
+	t.Run("maximum limit", func(t *testing.T) {
+		body, err := preReadRequestBody(strings.NewReader("payload"), math.MaxInt64)
+		if err != nil || string(body) != "payload" {
+			t.Fatalf("body = %q, error = %v", body, err)
+		}
+	})
+
+	t.Run("exact cap", func(t *testing.T) {
+		original := &trackedReadCloser{data: []byte("12345678")}
+		handlerCalled := false
+		handler := WrapHTTPHandlerWithBodyLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handlerCalled = true
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatalf("handler ReadAll error = %v", err)
+			}
+			if string(body) != "12345678" {
+				t.Fatalf("restored body = %q, want exact payload", body)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}), "127.0.0.1:8080", slog.New(slog.NewTextHandler(io.Discard, nil)), limit)
+		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", nil)
+		request.Host = "127.0.0.1:8080"
+		request.Body = original
+		request.ContentLength = limit
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusNoContent)
+		}
+		if !handlerCalled {
+			t.Fatal("handler was not called")
+		}
+		if !original.closed {
+			t.Fatal("original body was not closed")
+		}
+	})
+
+	t.Run("unknown exact cap", func(t *testing.T) {
+		original := &trackedReadCloser{data: []byte("12345678")}
+		handlerCalled := false
+		handler := WrapHTTPHandlerWithBodyLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handlerCalled = true
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatalf("handler ReadAll error = %v", err)
+			}
+			if string(body) != "12345678" {
+				t.Fatalf("restored body = %q, want exact payload", body)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}), "127.0.0.1:8080", slog.New(slog.NewTextHandler(io.Discard, nil)), limit)
+		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", nil)
+		request.Host = "127.0.0.1:8080"
+		request.Body = original
+		request.ContentLength = -1
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusNoContent)
+		}
+		if !handlerCalled {
+			t.Fatal("handler was not called")
+		}
+	})
+
+	t.Run("known length over", func(t *testing.T) {
+		original := &trackedReadCloser{data: []byte("123456789")}
+		handlerCalled := false
+		handler := WrapHTTPHandlerWithBodyLimit(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			handlerCalled = true
+			w.WriteHeader(http.StatusNoContent)
+		}), "127.0.0.1:8080", slog.New(slog.NewTextHandler(io.Discard, nil)), limit)
+		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", nil)
+		request.Host = "127.0.0.1:8080"
+		request.Body = original
+		request.ContentLength = 9
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusRequestEntityTooLarge)
+		}
+		if handlerCalled {
+			t.Fatal("handler called for known oversized body")
+		}
+	})
+
+	t.Run("unknown length one byte over", func(t *testing.T) {
+		original := &trackedReadCloser{data: []byte("123456789")}
+		handlerCalled := false
+		handler := WrapHTTPHandlerWithBodyLimit(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			handlerCalled = true
+			w.WriteHeader(http.StatusNoContent)
+		}), "127.0.0.1:8080", slog.New(slog.NewTextHandler(io.Discard, nil)), limit)
+		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", nil)
+		request.Host = "127.0.0.1:8080"
+		request.Body = original
+		request.ContentLength = -1
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusRequestEntityTooLarge)
+		}
+		if handlerCalled {
+			t.Fatal("handler called for unknown oversized body")
+		}
+		if original.bytesRead != 9 {
+			t.Fatalf("unknown body bytes read = %d, want 9", original.bytesRead)
+		}
+	})
+
+	t.Run("final read bytes and EOF", func(t *testing.T) {
+		original := &trackedReadCloser{data: []byte("12345678"), finalBytesEOF: true}
+		handler := WrapHTTPHandlerWithBodyLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatalf("handler ReadAll error = %v", err)
+			}
+			if string(body) != "12345678" {
+				t.Fatalf("restored body = %q, want exact payload", body)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}), "127.0.0.1:8080", slog.New(slog.NewTextHandler(io.Discard, nil)), limit)
+		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", nil)
+		request.Host = "127.0.0.1:8080"
+		request.Body = original
+		request.ContentLength = -1
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusNoContent {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusNoContent)
+		}
+	})
+
+	t.Run("overflowing final read with EOF", func(t *testing.T) {
+		original := &trackedReadCloser{data: []byte("123456789"), finalBytesEOF: true}
+		handlerCalled := false
+		handler := WrapHTTPHandlerWithBodyLimit(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			handlerCalled = true
+		}), "127.0.0.1:8080", slog.New(slog.NewTextHandler(io.Discard, nil)), limit)
+		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", nil)
+		request.Body, request.ContentLength = original, -1
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusRequestEntityTooLarge || handlerCalled || original.bytesRead != 9 {
+			t.Fatalf("status=%d, handlerCalled=%v, bytesRead=%d", recorder.Code, handlerCalled, original.bytesRead)
+		}
+	})
+
+	t.Run("read error", func(t *testing.T) {
+		original := &trackedReadCloser{readErr: errors.New("body read failed")}
+		handlerCalled := false
+		handler := WrapHTTPHandlerWithBodyLimit(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			handlerCalled = true
+			w.WriteHeader(http.StatusNoContent)
+		}), "127.0.0.1:8080", slog.New(slog.NewTextHandler(io.Discard, nil)), limit)
+		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", nil)
+		request.Host = "127.0.0.1:8080"
+		request.Body = original
+		request.ContentLength = -1
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusBadRequest)
+		}
+		if handlerCalled {
+			t.Fatal("handler called after body read error")
+		}
+	})
+
+	t.Run("zero reads and ignored body cannot mutate", func(t *testing.T) {
+		original := &trackedReadCloser{data: []byte("123456789"), zeroReads: 2}
+		mutated := false
+		handler := WrapHTTPHandlerWithBodyLimit(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			mutated = true
+			w.WriteHeader(http.StatusNoContent)
+		}), "127.0.0.1:8080", slog.New(slog.NewTextHandler(io.Discard, nil)), limit)
+		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", nil)
+		request.Host = "127.0.0.1:8080"
+		request.Body = original
+		request.ContentLength = -1
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusRequestEntityTooLarge)
+		}
+		if mutated {
+			t.Fatal("ignored oversized body mutated state")
+		}
+		if original.bytesRead != 9 {
+			t.Fatalf("body bytes read = %d, want detection byte count 9", original.bytesRead)
+		}
+	})
+}
+
+func TestWrapHTTPHandlerRejectsStalledOversizedUpload(t *testing.T) {
+	server := httptest.NewUnstartedServer(nil)
+	authority := server.Listener.Addr().String()
+	server.Config.Handler = WrapHTTPHandlerWithBodyLimit(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("handler called for oversized request")
+	}), authority, slog.New(slog.NewTextHandler(io.Discard, nil)), 8)
+	server.Start()
+	defer server.Close()
+
+	conn, err := net.Dial("tcp", authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	request := "POST /mcp HTTP/1.1\r\nHost: " + authority + "\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n"
+	if _, err := io.WriteString(conn, request); err != nil {
+		t.Fatal(err)
+	}
+	response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read response before upload finishes: %v", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want %d", response.StatusCode, http.StatusRequestEntityTooLarge)
 	}
 }
 

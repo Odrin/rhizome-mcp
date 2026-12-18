@@ -114,9 +114,16 @@ on a LAN, through a reverse proxy, or through a tunnel.
 
 ## Operational limits
 
-The implementation uses a 1 MiB outer request body limit and an 8 KiB combined
-header limit. Logs record request method, path, status, and duration along with
-safe MCP protocol/method/tool fields; they never log handles, lease tokens, or
+The project MCP HTTP server uses an outer JSON-RPC envelope limit of
+`6 × 1 MiB + 64 KiB`. This separate transport cap accommodates JSON escaping
+around a logical-project import while the logical import itself remains capped
+at a decoded 1 MiB (`MaxLogicalProjectImportBytes`). The outer cap is checked
+before any handler can mutate state or return success. Board HTTP keeps the
+runtime default 1 MiB request body limit.
+
+The implementation also uses an 8 KiB combined header limit. Logs record
+request method, path, status, and duration along with safe
+MCP protocol/method/tool fields; they never log handles, lease tokens, or
 parameter values.
 
 Shutdown stops new accepts, cancels/drains requests within the configured

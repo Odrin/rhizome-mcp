@@ -624,7 +624,12 @@ func runServeHTTP(ctx context.Context, cfg *config.Config, stderr io.Writer, rou
 		return err
 	}
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: cfg.LogLevel}))
-	return projectruntime.ServeHTTPServer(ctx, projectruntime.HTTPServerOptions{Address: cfg.HTTPAddress, Logger: logger, Handler: handler})
+	return projectruntime.ServeHTTPServer(ctx, projectruntime.HTTPServerOptions{
+		Address:             cfg.HTTPAddress,
+		Logger:              logger,
+		Handler:             handler,
+		MaxRequestBodyBytes: 6*domain.MaxLogicalProjectImportBytes + 64*1024,
+	})
 }
 
 func runBoardServe(ctx context.Context, cfg *config.Config, stdout io.Writer, boardService interface {

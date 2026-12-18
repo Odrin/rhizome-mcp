@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	goruntime "runtime"
 	"slices"
 	"strings"
@@ -152,6 +154,187 @@ func TestRunServeHTTPRejectsNilRouter(t *testing.T) {
 	err := runServeHTTP(context.Background(), &config.Config{HTTPAddress: "127.0.0.1:0"}, io.Discard, nil)
 	if err == nil || !strings.Contains(err.Error(), "project router is required") {
 		t.Fatalf("runServeHTTP(nil router) error = %v, want required-router error", err)
+	}
+}
+
+func TestRunServeHTTPUsesEscapedJSONRPCEnvelopeLimit(t *testing.T) {
+	tempDir := t.TempDir()
+	projectRoot := filepath.Join(tempDir, "project")
+	dataRoot := filepath.Join(tempDir, "data")
+	if err := os.MkdirAll(projectRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pathInputs := projectconfig.PathInputs{GOOS: "linux", HomeDir: tempDir, XDGDataHome: tempDir}
+	if err := runCLI(context.Background(), &config.Config{}, io.Discard, io.Discard, []string{"--data-root", dataRoot, "init"}, projectRoot, pathInputs); err != nil {
+		t.Fatal(err)
+	}
+	reserved, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve loopback port: %v", err)
+	}
+	address := reserved.Addr().String()
+	if err := reserved.Close(); err != nil {
+		t.Fatalf("close reserved listener: %v", err)
+	}
+
+	router := compose.NewRouter(dataRoot, clock.RealClock{}, sqlite.Options{}, nil)
+	defer func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = router.Close(closeCtx)
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- runServeHTTP(ctx, &config.Config{
+			HTTPAddress: address,
+			ServerName:  "test",
+			Version:     "v1",
+		}, io.Discard, router)
+	}()
+
+	outerLimit := int64(6*domain.MaxLogicalProjectImportBytes + 64*1024)
+	client := &http.Client{Timeout: 2 * time.Second}
+	deadline := time.Now().Add(3 * time.Second)
+	var lastStatus int
+	for time.Now().Before(deadline) {
+		req, err := http.NewRequest(http.MethodPost, "http://"+address+"/mcp", strings.NewReader(strings.Repeat(" ", int(3*domain.MaxLogicalProjectImportBytes))))
+		if err != nil {
+			t.Fatalf("build POST: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err == nil {
+			resp.Body.Close()
+			lastStatus = resp.StatusCode
+			if resp.StatusCode == http.StatusRequestEntityTooLarge {
+				t.Fatalf("3 MiB JSON-RPC envelope was rejected despite outer limit %d", outerLimit)
+			}
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if lastStatus == 0 {
+		t.Fatal("runServeHTTP listener did not become reachable")
+	}
+	if lastStatus == http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want envelope below outer limit accepted by HTTP wrapper", lastStatus)
+	}
+
+	call := func(tool string, arguments map[string]any) map[string]any {
+		t.Helper()
+		payload, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": tool, "arguments": arguments},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(http.MethodPost, "http://"+address+"/mcp", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Mcp-Protocol-Version", "2025-11-25")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s HTTP %d: %s", tool, resp.StatusCode, body)
+		}
+		var envelope struct {
+			Result map[string]any `json:"result"`
+			Error  any            `json:"error"`
+		}
+		if err := json.Unmarshal(body, &envelope); err != nil || envelope.Error != nil {
+			t.Fatalf("%s response %s: %v", tool, body, err)
+		}
+		return envelope.Result
+	}
+	opened := call("open_project", map[string]any{"project_root": projectRoot})
+	content, ok := opened["structuredContent"].(map[string]any)
+	if !ok {
+		t.Fatalf("open_project result = %#v", opened)
+	}
+	projectRef, ok := content["project_ref"].(string)
+	if !ok {
+		t.Fatalf("open_project structured content = %#v", content)
+	}
+	document := `{"format":"rhizome-logical-project","version":1,"exported_at":"2026-07-17T18:24:06Z",` +
+		`"project":{"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","name":null,"instructions":"` +
+		strings.Repeat("<", 300*1024) +
+		`","created_at":"2026-07-17T18:24:06Z","updated_at":"2026-07-17T18:24:06Z"},` +
+		`"issues":[],"labels":[],"issue_labels":[],"relations":[],"comments":[],"decisions":[],` +
+		`"attempts":[],"attempt_notes":[],"artifacts":[],"events":[]}`
+	encoded, err := json.Marshal(document)
+	if err != nil || len(document) >= domain.MaxLogicalProjectImportBytes || len(encoded) <= domain.MaxLogicalProjectImportBytes {
+		t.Fatalf("fixture lengths decoded=%d encoded=%d error=%v", len(document), len(encoded), err)
+	}
+	validated := call("validate_import", map[string]any{"project_ref": projectRef, "document": document})
+	if validated["isError"] == true {
+		t.Fatalf("escaped logical import validation failed: %#v", validated)
+	}
+	export := func() map[string]any {
+		t.Helper()
+		result := call("export_project", map[string]any{"project_ref": projectRef, "delivery": "inline"})
+		document, ok := result["structuredContent"].(map[string]any)
+		if !ok || result["isError"] == true {
+			t.Fatalf("export_project result = %#v", result)
+		}
+		delete(document, "exported_at")
+		return document
+	}
+	before := export()
+	oversized := strings.Repeat(" ", domain.MaxLogicalProjectImportBytes) + document
+	rejected := call("apply_import", map[string]any{"project_ref": projectRef, "document": oversized})
+	if rejected["isError"] != true {
+		t.Fatalf("oversized decoded import was not rejected: %#v", rejected)
+	}
+	if after := export(); !reflect.DeepEqual(before, after) {
+		t.Fatal("oversized import changed destination")
+	}
+	applied := call("apply_import", map[string]any{"project_ref": projectRef, "document": document})
+	if applied["isError"] == true {
+		t.Fatalf("escaped logical import failed: %#v", applied)
+	}
+	loaded := call("get_project", map[string]any{"project_ref": projectRef, "include_instructions": true})
+	loadedContent, _ := loaded["structuredContent"].(map[string]any)
+	project, ok := loadedContent["project"].(map[string]any)
+	if !ok || project["instructions"] != strings.Repeat("<", 300*1024) {
+		t.Fatal("escaped logical import did not preserve project instructions")
+	}
+
+	req, err := http.NewRequest(http.MethodPost, "http://"+address+"/mcp", strings.NewReader(strings.Repeat("x", int(outerLimit)+1)))
+	if err != nil {
+		t.Fatalf("build oversized POST: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST outer-limit-plus-one: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("outer-limit-plus-one status = %d, want %d", resp.StatusCode, http.StatusRequestEntityTooLarge)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("runServeHTTP shutdown error = %v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("runServeHTTP did not stop after cancellation")
 	}
 }
 
