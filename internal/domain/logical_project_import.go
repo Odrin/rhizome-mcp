@@ -320,10 +320,12 @@ func ParseLogicalProjectImportPlan(document []byte) (LogicalProjectImportPlan, e
 // docs/07 §7 for the compatibility policy this pins: an absent v2 array on
 // import means empty, not unset; new sections within v2 are added here,
 // coordinated across whichever epics need them, rather than any one of them
-// silently redefining v2 or forcing a version bump).
+// silently redefining v2 or forcing a version bump). v3 retains the v2
+// table and changes only the artifact-metadata wire representation.
 var supportedLogicalProjectVersions = map[int]func() (map[string]validatorFunc, []string){
 	1: logicalProjectDocumentKeysV1,
 	2: logicalProjectDocumentKeysV2,
+	3: logicalProjectDocumentKeysV3,
 }
 
 type logicalJSONPathComponent struct {
@@ -476,6 +478,12 @@ func logicalProjectDocumentKeysV2() (map[string]validatorFunc, []string) {
 	validators["extensions"] = validateLogicalExtensionsObject
 	// Deliberately not added to required: every v2 addition is optional: an
 	// absent key means empty/no extensions, not a malformed document.
+	return validators, required
+}
+
+func logicalProjectDocumentKeysV3() (map[string]validatorFunc, []string) {
+	validators, required := logicalProjectDocumentKeysV2()
+	validators["artifacts"] = validateLogicalArtifactArrayV3
 	return validators, required
 }
 
@@ -665,11 +673,15 @@ func validateLogicalAttemptArray(decoder *json.Decoder, path string) error {
 			"last_heartbeat_at":         validateAnyJSONValue,
 			"finished_at":               validateAnyJSONValue,
 			"result_summary":            validateAnyJSONValue,
-			"next_steps":                validateAnyJSONValue,
-			"verification":              validateAnyJSONValue,
-			"failure_reason_code":       validateAnyJSONValue,
-			"interruption_reason_code":  validateAnyJSONValue,
-			"reason_details":            validateAnyJSONValue,
+			"next_steps": func(decoder *json.Decoder, fieldPath string) error {
+				return validateLogicalNonblankStringArray(decoder, fieldPath, MaxAttemptNoteNextStepRunes)
+			},
+			"verification": func(decoder *json.Decoder, fieldPath string) error {
+				return validateLogicalNonblankStringArray(decoder, fieldPath, MaxVerificationRunes)
+			},
+			"failure_reason_code":      validateAnyJSONValue,
+			"interruption_reason_code": validateAnyJSONValue,
+			"reason_details":           validateAnyJSONValue,
 		}, []string{"id", "issue_id", "session_id", "agent_label", "kind", "status", "issue_version_at_start", "context_event_id_at_start", "lease_expires_at", "started_at", "last_heartbeat_at", "finished_at", "result_summary", "next_steps", "verification", "failure_reason_code", "interruption_reason_code", "reason_details"})
 	})
 }
@@ -681,7 +693,9 @@ func validateLogicalAttemptNoteArray(decoder *json.Decoder, path string) error {
 			"attempt_id": validateAnyJSONValue,
 			"kind":       validateAnyJSONValue,
 			"content":    validateAnyJSONValue,
-			"next_steps": validateAnyJSONValue,
+			"next_steps": func(decoder *json.Decoder, fieldPath string) error {
+				return validateLogicalNonblankStringArray(decoder, fieldPath, MaxAttemptNoteNextStepRunes)
+			},
 			"important":  validateAnyJSONValue,
 			"created_at": validateAnyJSONValue,
 		}, []string{"id", "attempt_id", "kind", "content", "next_steps", "important", "created_at"})
@@ -701,6 +715,34 @@ func validateLogicalArtifactArray(decoder *json.Decoder, path string) error {
 			"created_at": validateAnyJSONValue,
 		}, []string{"id", "issue_id", "attempt_id", "type", "uri", "title", "metadata", "created_at"})
 	})
+}
+
+func validateLogicalArtifactArrayV3(decoder *json.Decoder, path string) error {
+	return validateArray(decoder, path, func(decoder *json.Decoder, indexPath string) error {
+		return validateObject(decoder, indexPath, map[string]validatorFunc{
+			"id":         validateAnyJSONValue,
+			"issue_id":   validateAnyJSONValue,
+			"attempt_id": validateAnyJSONValue,
+			"type":       validateAnyJSONValue,
+			"uri":        validateAnyJSONValue,
+			"title":      validateAnyJSONValue,
+			"metadata":   validateLogicalV3ArtifactMetadata,
+			"created_at": validateAnyJSONValue,
+		}, []string{"id", "issue_id", "attempt_id", "type", "uri", "title", "metadata", "created_at"})
+	})
+}
+
+func validateLogicalV3ArtifactMetadata(decoder *json.Decoder, path string) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return decodeError(err, path)
+	}
+	switch token.(type) {
+	case nil, string:
+		return nil
+	default:
+		return invalidArgumentPath(path, "INVALID_JSON_TYPE", "v3 artifact metadata must be a JSON string or null")
+	}
 }
 
 func validateLogicalEventArray(decoder *json.Decoder, path string) error {
@@ -891,6 +933,46 @@ func validateArray(decoder *json.Decoder, path string, itemValidator func(*json.
 		itemPath := fmt.Sprintf("%s[%d]", path, index)
 		if err := itemValidator(decoder, itemPath); err != nil {
 			return err
+		}
+		index++
+	}
+	if _, err := decoder.Token(); err != nil {
+		return decodeError(err, path)
+	}
+	return nil
+}
+
+func validateLogicalNonblankStringArray(decoder *json.Decoder, path string, maxRunes int) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return decodeError(err, path)
+	}
+	if token == nil {
+		return nil
+	}
+	delim, ok := token.(json.Delim)
+	if !ok || delim != '[' {
+		return invalidArgumentPath(path, "INVALID_JSON_TYPE", "expected an array")
+	}
+	index := 0
+	for decoder.More() {
+		itemPath := fmt.Sprintf("%s[%d]", path, index)
+		itemToken, err := decoder.Token()
+		if err != nil {
+			return decodeError(err, itemPath)
+		}
+		switch value := itemToken.(type) {
+		case string:
+			if strings.TrimSpace(value) == "" {
+				return invalidArgumentPath(itemPath, "REQUIRED", "items must be nonblank")
+			}
+			if err := ValidateText(itemPath, value, maxRunes); err != nil {
+				return err
+			}
+		case nil:
+			return invalidArgumentPath(itemPath, "REQUIRED", "items must be nonblank")
+		default:
+			return invalidArgumentPath(itemPath, "INVALID_JSON_TYPE", "must be a string")
 		}
 		index++
 	}
@@ -1416,7 +1498,11 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 			return err
 		}
 		for nextIndex, nextStep := range attempt.NextSteps {
-			if err := ValidateText(fmt.Sprintf("%s.next_steps[%d]", path, nextIndex), nextStep, MaxAttemptNoteNextStepRunes); err != nil {
+			nextPath := fmt.Sprintf("%s.next_steps[%d]", path, nextIndex)
+			if strings.TrimSpace(nextStep) == "" {
+				return invalidArgumentPath(nextPath, "REQUIRED", "items must be nonblank")
+			}
+			if err := ValidateText(nextPath, nextStep, MaxAttemptNoteNextStepRunes); err != nil {
 				return err
 			}
 		}
@@ -1424,7 +1510,11 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 			return err
 		}
 		for verificationIndex, verification := range attempt.Verification {
-			if err := ValidateText(fmt.Sprintf("%s.verification[%d]", path, verificationIndex), verification, MaxVerificationRunes); err != nil {
+			verificationPath := fmt.Sprintf("%s.verification[%d]", path, verificationIndex)
+			if strings.TrimSpace(verification) == "" {
+				return invalidArgumentPath(verificationPath, "REQUIRED", "items must be nonblank")
+			}
+			if err := ValidateText(verificationPath, verification, MaxVerificationRunes); err != nil {
 				return err
 			}
 		}
@@ -1465,7 +1555,11 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 			return err
 		}
 		for nextIndex, nextStep := range note.NextSteps {
-			if err := ValidateText(fmt.Sprintf("%s.next_steps[%d]", path, nextIndex), nextStep, MaxAttemptNoteNextStepRunes); err != nil {
+			nextPath := fmt.Sprintf("%s.next_steps[%d]", path, nextIndex)
+			if strings.TrimSpace(nextStep) == "" {
+				return invalidArgumentPath(nextPath, "REQUIRED", "items must be nonblank")
+			}
+			if err := ValidateText(nextPath, nextStep, MaxAttemptNoteNextStepRunes); err != nil {
 				return err
 			}
 		}
@@ -1473,6 +1567,14 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 
 	for index, artifact := range document.Artifacts {
 		path := fmt.Sprintf("$.artifacts[%d]", index)
+		if document.Version == 3 {
+			decoded, err := decodeLogicalV3ArtifactMetadata(path+".metadata", artifact.Metadata)
+			if err != nil {
+				return err
+			}
+			document.Artifacts[index].Metadata = decoded
+			artifact.Metadata = decoded
+		}
 		if err := requireNonEmptyString(path+".id", artifact.ID); err != nil {
 			return err
 		}
@@ -1575,7 +1677,7 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 	}
 
 	// Version 2 review entities: only validate when present (always empty for v1).
-	if document.Version == 2 {
+	if document.Version >= 2 {
 		reviewTargetIDs := make(map[string]struct{})
 		for index, target := range document.ReviewTargets {
 			path := fmt.Sprintf("$.review_targets[%d]", index)
@@ -1918,6 +2020,9 @@ func validateLogicalGates(
 		if !isJSONArray(policy.RequirementsJSON) {
 			return invalidArgumentPath(path+".requirements_json", "INVALID_JSON", "requirements_json must be a JSON array")
 		}
+		if err := validateLogicalWorkflowRequirements(path+".requirements_json", policy.RequirementsJSON); err != nil {
+			return err
+		}
 		if !PolicyStatus(policy.Status).Valid() {
 			return invalidArgumentPath(path+".status", "INVALID_ENUM", "unsupported policy status")
 		}
@@ -2156,6 +2261,75 @@ func validateLogicalGates(
 	return nil
 }
 
+type logicalWorkflowRequirementJSON struct {
+	Key                string          `json:"key"`
+	Kind               RequirementKind `json:"kind"`
+	Field              string          `json:"field"`
+	EvidenceKey        string          `json:"evidence_key"`
+	Purpose            string          `json:"purpose"`
+	AllowNotApplicable bool            `json:"allow_not_applicable"`
+}
+
+// validateLogicalWorkflowRequirements validates the active-policy requirement
+// blob using the same requirement validator used by write contracts, while
+// leaving the RawMessage untouched. Active policy JSON is restored verbatim;
+// this pass only inspects it and does not canonicalize or normalize any bytes.
+func validateLogicalWorkflowRequirements(path string, payload json.RawMessage) error {
+	var rawRequirements []json.RawMessage
+	if err := json.Unmarshal(payload, &rawRequirements); err != nil {
+		return invalidArgumentPath(path, "INVALID_JSON", "must be a JSON array")
+	}
+	if _, err := CopyBounded(path, rawRequirements, MaxPolicyRequirements); err != nil {
+		return err
+	}
+
+	seenKeys := make(map[string]struct{}, len(rawRequirements))
+	for index, raw := range rawRequirements {
+		requirementPath := fmt.Sprintf("%s[%d]", path, index)
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return invalidArgumentPath(requirementPath, "INVALID_JSON_TYPE", "requirement must be a JSON object")
+		}
+		var requirement logicalWorkflowRequirementJSON
+		if err := json.Unmarshal(trimmed, &requirement); err != nil {
+			return invalidArgumentPath(requirementPath, "INVALID_JSON", "requirement must contain a valid policy requirement shape")
+		}
+		normalized, err := (PolicyRequirementInput{
+			Key:                requirement.Key,
+			Kind:               requirement.Kind,
+			Field:              requirement.Field,
+			EvidenceKey:        requirement.EvidenceKey,
+			Purpose:            requirement.Purpose,
+			AllowNotApplicable: requirement.AllowNotApplicable,
+		}).validate()
+		if err != nil {
+			return rebaseLogicalRequirementValidationError(err, requirementPath)
+		}
+		if _, exists := seenKeys[normalized.Key]; exists {
+			return invalidArgumentPath(requirementPath+".key", "DUPLICATE_KEY", "must not contain duplicate keys")
+		}
+		seenKeys[normalized.Key] = struct{}{}
+	}
+	return nil
+}
+
+func rebaseLogicalRequirementValidationError(err error, requirementPath string) error {
+	domainErr, ok := err.(*Error)
+	if !ok || len(domainErr.Details) == 0 {
+		return err
+	}
+	detail := domainErr.Details[0]
+	fieldPath := requirementPath
+	if detail.Field != "" {
+		fieldPath += "." + detail.Field
+	}
+	message := detail.Message
+	if message == "" {
+		message = domainErr.Message
+	}
+	return invalidArgumentPath(fieldPath, detail.Code, message)
+}
+
 // validateFrozenIssueVersion checks one frozen issue-version cursor against
 // the version its issue will be restored at. Review targets, review requests,
 // attempts, gate snapshots, and review approvals each freeze the issue
@@ -2361,24 +2535,54 @@ func validateReference(path, target string, known map[string]struct{}, entity st
 	return nil
 }
 
+func decodeLogicalV3ArtifactMetadata(path string, encoded json.RawMessage) (json.RawMessage, error) {
+	if encoded == nil {
+		return nil, nil
+	}
+	trimmed := bytes.TrimSpace(encoded)
+	if len(trimmed) == 0 {
+		return nil, invalidArgumentPath(path, "INVALID_JSON_TYPE", "v3 artifact metadata must be a JSON string or null")
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] != '"' {
+		return nil, invalidArgumentPath(path, "INVALID_JSON_TYPE", "v3 artifact metadata must be a JSON string or null")
+	}
+	var decoded string
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return nil, invalidArgumentPath(path, "INVALID_JSON_TYPE", "v3 artifact metadata must be a JSON string or null")
+	}
+	decodedBytes := []byte(decoded)
+	if err := validateArtifactMetadata(path, decodedBytes); err != nil {
+		return nil, err
+	}
+	if bytes.Equal(bytes.TrimSpace(decodedBytes), []byte("null")) {
+		return nil, invalidArgumentPath(path, "INVALID_JSON_TYPE", "artifact metadata must be a JSON object")
+	}
+	result := make(json.RawMessage, len(decodedBytes))
+	copy(result, decodedBytes)
+	return result, nil
+}
+
 func validateArtifactMetadata(path string, metadata json.RawMessage) error {
 	if metadata == nil {
 		return nil
 	}
-	if len(metadata) > 8_192 {
+	if len(metadata) > MaxArtifactMetadataBytes {
 		return invalidArgumentPath(path, "MAX_BYTES", "artifact metadata exceeds the maximum size")
+	}
+	if !utf8.Valid(metadata) {
+		return invalidArgumentPath(path, "INVALID_UTF8", "artifact metadata must contain valid UTF-8")
 	}
 	if !json.Valid(metadata) {
 		return invalidArgumentPath(path, "INVALID_JSON", "artifact metadata must be valid JSON")
 	}
-	var value any
-	if err := json.Unmarshal(metadata, &value); err != nil {
-		return invalidArgumentPath(path, "INVALID_JSON", "artifact metadata must be valid JSON")
-	}
-	if value == nil {
+	trimmed := bytes.TrimSpace(metadata)
+	if bytes.Equal(trimmed, []byte("null")) {
 		return nil
 	}
-	if _, ok := value.(map[string]any); !ok {
+	if trimmed[0] != '{' {
 		return invalidArgumentPath(path, "INVALID_JSON_TYPE", "artifact metadata must be a JSON object")
 	}
 	return nil

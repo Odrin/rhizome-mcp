@@ -138,6 +138,146 @@ func TestProjectRepositoryMapsNullableMetadataAndNoEventToZero(t *testing.T) {
 	}
 }
 
+func TestProjectRepositoryRoundTripsDeepV3ArtifactMetadata(t *testing.T) {
+	db, now := openProjectDatabase(t, "Deep metadata", "Instructions")
+	ctx := context.Background()
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5KB1"
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO issues(id, sequence_no, type, title, status, priority, version, created_at, updated_at) VALUES (?, 1, 'task', 'Deep metadata issue', 'ready', 'medium', 1, ?, ?)`,
+			issueID, sqlite.FormatStorageTime(now), sqlite.FormatStorageTime(now))
+		return err
+	}); err != nil {
+		t.Fatalf("seed issue: %v", err)
+	}
+
+	generator, err := ids.NewGenerator(clock.NewFakeClock(now), rand.New(rand.NewSource(364)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	attemptRepository, err := sqlite.NewAttemptRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := application.NewAttemptService(attemptRepository, clock.NewFakeClock(now), generator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := attempts.ClaimIssue(ctx, domain.ClaimIssueInput{IssueID: issueID})
+	if err != nil {
+		t.Fatalf("ClaimIssue() error = %v", err)
+	}
+
+	nested := "0"
+	for index := 0; index < 70; index++ {
+		nested = `{"x":` + nested + `}`
+	}
+	rawMetadata := []byte(`{"first":1,"first":2,"deep":` + nested + `}`)
+	done := domain.StatusDone
+	_, err = attempts.FinishAttempt(ctx, domain.FinishAttemptInput{
+		AttemptID: claim.Attempt.ID, LeaseToken: claim.LeaseToken,
+		Outcome: domain.AttemptOutcomeCompleted, ResultSummary: "completed",
+		NextSteps: []string{}, Verification: []string{},
+		TargetIssueStatus: &done,
+		Artifacts: []domain.ArtifactInput{{
+			Type: domain.ArtifactTypeFile, URI: "reports/deep.json",
+			Metadata: json.RawMessage(rawMetadata),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("FinishAttempt() error = %v", err)
+	}
+
+	projectRepository, err := sqlite.NewProjectRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exported, err := projectRepository.ExportLogicalProject(ctx)
+	if err != nil {
+		t.Fatalf("ExportLogicalProject() error = %v", err)
+	}
+	if exported.Version != 3 {
+		t.Fatalf("exported version = %d, want 3", exported.Version)
+	}
+	if len(exported.Artifacts) != 1 {
+		t.Fatalf("exported artifacts = %#v, want one", exported.Artifacts)
+	}
+	var normalizedMetadata []byte
+	normalized, err := domain.ValidateArtifactInputs("artifacts", []domain.ArtifactInput{{
+		Type: domain.ArtifactTypeFile, URI: "reports/deep.json", Metadata: json.RawMessage(rawMetadata),
+	}})
+	if err != nil {
+		t.Fatalf("normalize fixture metadata: %v", err)
+	}
+	normalizedMetadata = append(normalizedMetadata, normalized[0].Metadata...)
+	if !bytes.Equal(exported.Artifacts[0].Metadata, normalizedMetadata) {
+		t.Fatalf("export metadata changed: got %q, want %q", exported.Artifacts[0].Metadata, normalizedMetadata)
+	}
+
+	data, err := domain.MarshalLogicalProjectDocument(exported)
+	if err != nil {
+		t.Fatalf("MarshalLogicalProjectDocument() error = %v", err)
+	}
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if string(wire["version"]) != "3" {
+		t.Fatalf("wire version = %s, want 3", wire["version"])
+	}
+	var wireArtifacts []struct {
+		Metadata json.RawMessage `json:"metadata"`
+	}
+	if err := json.Unmarshal(wire["artifacts"], &wireArtifacts); err != nil {
+		t.Fatal(err)
+	}
+	var wireMetadata string
+	if err := json.Unmarshal(wireArtifacts[0].Metadata, &wireMetadata); err != nil {
+		t.Fatalf("v3 wire metadata is not a string: %v", err)
+	}
+	if wireMetadata != string(normalizedMetadata) {
+		t.Fatalf("wire metadata changed: got %q, want %q", wireMetadata, normalizedMetadata)
+	}
+
+	plan, err := domain.ParseLogicalProjectImportPlan(data)
+	if err != nil {
+		t.Fatalf("ParseLogicalProjectImportPlan() error = %v", err)
+	}
+	if !bytes.Equal(plan.Document.Artifacts[0].Metadata, normalizedMetadata) {
+		t.Fatalf("parsed metadata changed: got %q, want %q", plan.Document.Artifacts[0].Metadata, normalizedMetadata)
+	}
+	plan = assignImportDestinationIDs(t, plan)
+
+	destinationDB, _ := openProjectDatabase(t, "Deep metadata destination", "Instructions")
+	destinationRepository, err := sqlite.NewProjectRepository(destinationDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := destinationRepository.ApplyLogicalProjectImport(ctx, plan); err != nil {
+		t.Fatalf("ApplyLogicalProjectImport() error = %v", err)
+	}
+	reexported, err := destinationRepository.ExportLogicalProject(ctx)
+	if err != nil {
+		t.Fatalf("destination ExportLogicalProject() error = %v", err)
+	}
+	if reexported.Version != 3 || len(reexported.Artifacts) != 1 {
+		t.Fatalf("re-export = version %d, artifacts %#v", reexported.Version, reexported.Artifacts)
+	}
+	if !bytes.Equal(reexported.Artifacts[0].Metadata, normalizedMetadata) {
+		t.Fatalf("re-export metadata changed: got %q, want %q", reexported.Artifacts[0].Metadata, normalizedMetadata)
+	}
+	reexportedData, err := domain.MarshalLogicalProjectDocument(reexported)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reexportedPlan, err := domain.ParseLogicalProjectImportPlan(reexportedData)
+	if err != nil {
+		t.Fatalf("re-export parse error = %v", err)
+	}
+	if !bytes.Equal(reexportedPlan.Document.Artifacts[0].Metadata, normalizedMetadata) {
+		t.Fatalf("re-export parse metadata changed: got %q, want %q", reexportedPlan.Document.Artifacts[0].Metadata, normalizedMetadata)
+	}
+}
+
 func TestProjectRepositoryExportsLogicalProjectSnapshotDeterministically(t *testing.T) {
 	db, now := openProjectDatabase(t, "name", "instructions")
 	ctx := context.Background()

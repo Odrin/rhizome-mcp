@@ -1,6 +1,7 @@
 package domain_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -80,6 +81,333 @@ func TestParseLogicalProjectImportPlanJSONDepthAndDuplicateKeys(t *testing.T) {
 		_, err := domain.ParseLogicalProjectImportPlan(payload)
 		assertDetail(t, err, "INVALID_UTF8", "$.document")
 	})
+}
+
+func TestParseLogicalProjectImportPlanVersion3ArtifactMetadata(t *testing.T) {
+	t.Run("preserves valid metadata with large JSON number", func(t *testing.T) {
+		metadata := `{"value":1e1000}`
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = 3
+			issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+			document["artifacts"] = []any{map[string]any{
+				"id": ulid.Make().String(), "issue_id": issueID, "attempt_id": nil,
+				"type": "file", "uri": "docs/readme.md", "title": nil,
+				"metadata": metadata, "created_at": "2026-07-17T18:24:06Z",
+			}}
+		})
+		plan, err := domain.ParseLogicalProjectImportPlan(payload)
+		if err != nil {
+			t.Fatalf("valid metadata rejected: %v", err)
+		}
+		if string(plan.Document.Artifacts[0].Metadata) != metadata {
+			t.Fatal("metadata changed")
+		}
+	})
+	t.Run("legacy v1 and v2 metadata stay object or null", func(t *testing.T) {
+		for _, version := range []int{1, 2} {
+			payload := buildLogicalProjectDocument(func(document map[string]any) {
+				document["version"] = version
+				issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+				document["artifacts"] = []any{map[string]any{
+					"id": ulid.Make().String(), "issue_id": issueID, "attempt_id": nil,
+					"type": "file", "uri": "docs/readme.md", "title": nil,
+					"metadata":   map[string]any{"duplicate": "allowed", "nested": []any{map[string]any{"ok": true}}},
+					"created_at": "2026-07-17T18:24:06Z",
+				}}
+				if version == 2 {
+					document["review_targets"] = []any{}
+					document["review_requests"] = []any{}
+					document["review_outcomes"] = []any{}
+					document["review_events"] = []any{}
+				}
+			})
+			if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+				t.Fatalf("version %d object metadata rejected: %v", version, err)
+			}
+
+			payload = buildLogicalProjectDocument(func(document map[string]any) {
+				document["version"] = version
+				issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+				document["artifacts"] = []any{map[string]any{
+					"id": ulid.Make().String(), "issue_id": issueID, "attempt_id": nil,
+					"type": "file", "uri": "docs/readme.md", "title": nil,
+					"metadata": nil, "created_at": "2026-07-17T18:24:06Z",
+				}}
+			})
+			if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+				t.Fatalf("version %d null metadata rejected: %v", version, err)
+			}
+		}
+	})
+
+	t.Run("v3 string metadata is decoded without losing duplicates or bytes", func(t *testing.T) {
+		rawMetadata := []byte(`{"first":1,"first":2,"deep":{"items":[true,false]}}`)
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = 3
+			issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+			document["artifacts"] = []any{map[string]any{
+				"id": ulid.Make().String(), "issue_id": issueID, "attempt_id": nil,
+				"type": "file", "uri": "docs/readme.md", "title": nil,
+				"metadata": string(rawMetadata), "created_at": "2026-07-17T18:24:06Z",
+			}}
+		})
+		plan, err := domain.ParseLogicalProjectImportPlan(payload)
+		if err != nil {
+			t.Fatalf("ParseLogicalProjectImportPlan() error = %v", err)
+		}
+		if !bytes.Equal(plan.Document.Artifacts[0].Metadata, rawMetadata) {
+			t.Fatalf("decoded metadata changed: got %q, want %q", plan.Document.Artifacts[0].Metadata, rawMetadata)
+		}
+
+		reencoded, err := domain.MarshalLogicalProjectDocument(plan.Document)
+		if err != nil {
+			t.Fatalf("MarshalLogicalProjectDocument() error = %v", err)
+		}
+		var wire map[string]json.RawMessage
+		if err := json.Unmarshal(reencoded, &wire); err != nil {
+			t.Fatal(err)
+		}
+		var artifacts []struct {
+			Metadata json.RawMessage `json:"metadata"`
+		}
+		if err := json.Unmarshal(wire["artifacts"], &artifacts); err != nil {
+			t.Fatal(err)
+		}
+		var encodedMetadata string
+		if err := json.Unmarshal(artifacts[0].Metadata, &encodedMetadata); err != nil {
+			t.Fatalf("re-encoded metadata is not a string: %v", err)
+		}
+		if encodedMetadata != string(rawMetadata) {
+			t.Fatalf("re-encoded metadata changed: got %q, want %q", encodedMetadata, rawMetadata)
+		}
+	})
+
+	t.Run("v3 null metadata remains null", func(t *testing.T) {
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = 3
+			issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+			document["artifacts"] = []any{map[string]any{
+				"id": ulid.Make().String(), "issue_id": issueID, "attempt_id": nil,
+				"type": "file", "uri": "docs/readme.md", "title": nil,
+				"metadata": nil, "created_at": "2026-07-17T18:24:06Z",
+			}}
+		})
+		plan, err := domain.ParseLogicalProjectImportPlan(payload)
+		if err != nil {
+			t.Fatalf("v3 null metadata rejected: %v", err)
+		}
+		if plan.Document.Artifacts[0].Metadata != nil {
+			t.Fatalf("v3 null metadata decoded as %q", plan.Document.Artifacts[0].Metadata)
+		}
+	})
+
+	t.Run("v3 rejects object number array and invalid decoded metadata", func(t *testing.T) {
+		tests := []struct {
+			name      string
+			metadata  any
+			wantCode  string
+			wantField string
+		}{
+			{name: "object", metadata: map[string]any{"x": 1}, wantCode: "INVALID_JSON_TYPE", wantField: "$.artifacts[0].metadata"},
+			{name: "number", metadata: 1, wantCode: "INVALID_JSON_TYPE", wantField: "$.artifacts[0].metadata"},
+			{name: "array", metadata: []any{1}, wantCode: "INVALID_JSON_TYPE", wantField: "$.artifacts[0].metadata"},
+			{name: "invalid JSON", metadata: "{]", wantCode: "INVALID_JSON", wantField: "$.artifacts[0].metadata"},
+			{name: "decoded array", metadata: "[]", wantCode: "INVALID_JSON_TYPE", wantField: "$.artifacts[0].metadata"},
+			{name: "decoded null", metadata: "null", wantCode: "INVALID_JSON_TYPE", wantField: "$.artifacts[0].metadata"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				payload := buildLogicalProjectDocument(func(document map[string]any) {
+					document["version"] = 3
+					issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+					document["artifacts"] = []any{map[string]any{
+						"id": ulid.Make().String(), "issue_id": issueID, "attempt_id": nil,
+						"type": "file", "uri": "docs/readme.md", "title": nil,
+						"metadata": tt.metadata, "created_at": "2026-07-17T18:24:06Z",
+					}}
+				})
+				_, err := domain.ParseLogicalProjectImportPlan(payload)
+				assertDetail(t, err, tt.wantCode, tt.wantField)
+			})
+		}
+	})
+
+	t.Run("decoded metadata exact size boundary", func(t *testing.T) {
+		makeMetadata := func(size int) string {
+			prefix, suffix := `{"x":"`, `"}`
+			padding := size - len(prefix) - len(suffix)
+			if padding < 0 {
+				t.Fatal("invalid metadata test size")
+			}
+			return prefix + strings.Repeat("x", padding) + suffix
+		}
+		for _, tc := range []struct {
+			size    int
+			wantErr bool
+		}{
+			{size: domain.MaxArtifactMetadataBytes, wantErr: false},
+			{size: domain.MaxArtifactMetadataBytes + 1, wantErr: true},
+		} {
+			rawMetadata := makeMetadata(tc.size)
+			payload := buildLogicalProjectDocument(func(document map[string]any) {
+				document["version"] = 3
+				issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+				document["artifacts"] = []any{map[string]any{
+					"id": ulid.Make().String(), "issue_id": issueID, "attempt_id": nil,
+					"type": "file", "uri": "docs/readme.md", "title": nil,
+					"metadata": rawMetadata, "created_at": "2026-07-17T18:24:06Z",
+				}}
+			})
+			_, err := domain.ParseLogicalProjectImportPlan(payload)
+			if tc.wantErr {
+				assertDetail(t, err, "MAX_BYTES", "$.artifacts[0].metadata")
+			} else if err != nil {
+				t.Fatalf("8192-byte metadata rejected: %v", err)
+			}
+		}
+	})
+
+	t.Run("deep metadata in v3 string bypasses outer container nesting", func(t *testing.T) {
+		nested := "0"
+		for index := 0; index < 70; index++ {
+			nested = `{"x":` + nested + `}`
+		}
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = 3
+			issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+			document["artifacts"] = []any{map[string]any{
+				"id": ulid.Make().String(), "issue_id": issueID, "attempt_id": nil,
+				"type": "file", "uri": "docs/readme.md", "title": nil,
+				"metadata": nested, "created_at": "2026-07-17T18:24:06Z",
+			}}
+		})
+		if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+			t.Fatalf("deep v3 metadata string rejected: %v", err)
+		}
+	})
+
+	t.Run("duplicate outer key is rejected in v3", func(t *testing.T) {
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = 3
+		})
+		payload = []byte(strings.Replace(string(payload),
+			`"format":"rhizome-logical-project"`,
+			`"format":"rhizome-logical-project","format":"rhizome-logical-project"`,
+			1))
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "DUPLICATE_KEY", "$.format")
+	})
+}
+
+func TestMarshalLogicalProjectDocumentVersion3Promotion(t *testing.T) {
+	t.Run("no metadata stays v2", func(t *testing.T) {
+		document := domain.LogicalProjectDocument{
+			Format: "rhizome-logical-project", Version: 2,
+			Artifacts: []domain.LogicalArtifact{{Metadata: nil}},
+		}
+		data, err := domain.MarshalLogicalProjectDocument(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire map[string]json.RawMessage
+		if err := json.Unmarshal(data, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if string(wire["version"]) != "2" {
+			t.Fatalf("version = %s, want 2", wire["version"])
+		}
+	})
+
+	t.Run("v2 metadata promotes to v3 without mutating caller", func(t *testing.T) {
+		raw := json.RawMessage(`{"a":1,"a":2,"deep":{"x":[1,2,3]}}`)
+		callerCopy := append(json.RawMessage(nil), raw...)
+		document := domain.LogicalProjectDocument{
+			Format: "rhizome-logical-project", Version: 2,
+			Artifacts: []domain.LogicalArtifact{{Metadata: raw}},
+		}
+		data, err := domain.MarshalLogicalProjectDocument(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(raw, callerCopy) {
+			t.Fatalf("Marshal changed caller metadata: got %q, want %q", raw, callerCopy)
+		}
+		var wire map[string]json.RawMessage
+		if err := json.Unmarshal(data, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if string(wire["version"]) != "3" {
+			t.Fatalf("version = %s, want 3", wire["version"])
+		}
+		var artifacts []struct {
+			Metadata json.RawMessage `json:"metadata"`
+		}
+		if err := json.Unmarshal(wire["artifacts"], &artifacts); err != nil {
+			t.Fatal(err)
+		}
+		var metadataString string
+		if err := json.Unmarshal(artifacts[0].Metadata, &metadataString); err != nil {
+			t.Fatalf("metadata is not a string: %v", err)
+		}
+		if metadataString != string(raw) {
+			t.Fatalf("metadata string = %q, want %q", metadataString, raw)
+		}
+	})
+
+	t.Run("v1 manual encoding does not promote", func(t *testing.T) {
+		raw := json.RawMessage(`{"v":1}`)
+		document := domain.LogicalProjectDocument{
+			Format: "rhizome-logical-project", Version: 1,
+			Artifacts: []domain.LogicalArtifact{{Metadata: raw}},
+		}
+		data, err := domain.MarshalLogicalProjectDocument(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire map[string]json.RawMessage
+		if err := json.Unmarshal(data, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if string(wire["version"]) != "1" {
+			t.Fatalf("version = %s, want 1", wire["version"])
+		}
+		var artifacts []struct {
+			Metadata json.RawMessage `json:"metadata"`
+		}
+		if err := json.Unmarshal(wire["artifacts"], &artifacts); err != nil {
+			t.Fatal(err)
+		}
+		if artifacts[0].Metadata[0] != '{' {
+			t.Fatalf("v1 metadata representation = %s, want object", artifacts[0].Metadata)
+		}
+	})
+}
+
+func TestParseLogicalProjectImportPlanV3RetainsReviewAndGateValidation(t *testing.T) {
+	payload := buildGatesDocument(nil)
+	var document map[string]any
+	if err := json.Unmarshal(payload, &document); err != nil {
+		t.Fatal(err)
+	}
+	document["version"] = 3
+	payload, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+		t.Fatalf("valid v3 gates document rejected: %v", err)
+	}
+
+	document["version"] = 3
+	gates := document["extensions"].(map[string]any)["gates"].(map[string]any)
+	gates["attempt_snapshots"].([]any)[0].(map[string]any)["fingerprint"] = "short"
+	payload, err = json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := domain.ParseLogicalProjectImportPlan(payload); err == nil {
+		t.Fatal("invalid v3 gates document accepted")
+	}
 }
 
 func TestParseLogicalProjectImportPlanSupersedesGraph(t *testing.T) {
@@ -489,7 +817,7 @@ func TestParseLogicalProjectImportPlanRejectsMalformedJSONAndUnsupportedVersion(
 
 	t.Run("rejects unsupported versions", func(t *testing.T) {
 		payload := buildLogicalProjectDocument(func(document map[string]any) {
-			document["version"] = 3
+			document["version"] = 4
 		})
 		_, err := domain.ParseLogicalProjectImportPlan(payload)
 		assertDomainErrorDetail(t, err, domain.CodeUnsupportedFormatVersion, domain.CodeUnsupportedFormatVersion, "$.version")

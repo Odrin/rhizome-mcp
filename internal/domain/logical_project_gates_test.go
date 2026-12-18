@@ -1,6 +1,7 @@
 package domain_test
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -184,4 +185,107 @@ func TestLogicalProjectReviewPurposesValidateWhenPresent(t *testing.T) {
 	if _, err := domain.ParseLogicalProjectImportPlan([]byte(badDocument)); err == nil {
 		t.Fatal("duplicate purpose accepted, want a validation error")
 	}
+}
+
+func TestLogicalProjectGatesPolicyRequirementEvidenceKeyValidation(t *testing.T) {
+	t.Run("rejects NUL evidence_key", func(t *testing.T) {
+		payload := buildGatesDocument(func(namespace map[string]any) {
+			requirement := namespace["policies"].([]any)[0].(map[string]any)["requirements_json"].([]any)[0].(map[string]any)
+			requirement["evidence_key"] = "impl\x00bad"
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "NUL_NOT_ALLOWED", "$.extensions.gates.policies[0].requirements_json[0].evidence_key")
+	})
+
+	t.Run("rejects blank evidence_key", func(t *testing.T) {
+		payload := buildGatesDocument(func(namespace map[string]any) {
+			requirement := namespace["policies"].([]any)[0].(map[string]any)["requirements_json"].([]any)[0].(map[string]any)
+			requirement["evidence_key"] = "  "
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "REQUIRED", "$.extensions.gates.policies[0].requirements_json[0].evidence_key")
+	})
+
+	t.Run("accepts valid evidence_key", func(t *testing.T) {
+		payload := buildGatesDocument(nil)
+		var source map[string]any
+		if err := json.Unmarshal(payload, &source); err != nil {
+			t.Fatal(err)
+		}
+		sourceGates := source["extensions"].(map[string]any)["gates"].(map[string]any)
+		sourcePolicy := sourceGates["policies"].([]any)[0].(map[string]any)
+		wantRequirements, err := json.Marshal(sourcePolicy["requirements_json"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := domain.ParseLogicalProjectImportPlan(payload)
+		if err != nil {
+			t.Fatalf("ParseLogicalProjectImportPlan() error = %v", err)
+		}
+		gates, err := plan.Document.DecodeGatesExtension()
+		if err != nil {
+			t.Fatalf("DecodeGatesExtension() error = %v", err)
+		}
+		if len(gates.Policies) != 1 || string(gates.Policies[0].RequirementsJSON) == "" {
+			t.Fatalf("valid policy requirements = %#v", gates.Policies)
+		}
+		if string(gates.Policies[0].RequirementsJSON) != string(wantRequirements) {
+			t.Fatalf("requirements_json changed: got %s, want %s", gates.Policies[0].RequirementsJSON, wantRequirements)
+		}
+	})
+}
+
+func TestLogicalProjectAttemptListEntryValidation(t *testing.T) {
+	tests := []struct {
+		name   string
+		field  string
+		value  []any
+		wantAt string
+	}{
+		{name: "null next step", field: "next_steps", value: []any{nil}, wantAt: "$.attempts[0].next_steps[0]"},
+		{name: "blank next step", field: "next_steps", value: []any{"  "}, wantAt: "$.attempts[0].next_steps[0]"},
+		{name: "null verification", field: "verification", value: []any{nil}, wantAt: "$.attempts[0].verification[0]"},
+		{name: "empty verification", field: "verification", value: []any{""}, wantAt: "$.attempts[0].verification[0]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := buildGatesDocument(func(namespace map[string]any) {
+				_ = namespace
+			})
+			var document map[string]any
+			if err := json.Unmarshal(payload, &document); err != nil {
+				t.Fatal(err)
+			}
+			attempt := document["attempts"].([]any)[0].(map[string]any)
+			attempt[tt.field] = tt.value
+			payload, err := json.Marshal(document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = domain.ParseLogicalProjectImportPlan(payload)
+			assertDetail(t, err, "REQUIRED", tt.wantAt)
+		})
+	}
+
+	t.Run("blank attempt note next step", func(t *testing.T) {
+		payload := buildGatesDocument(func(namespace map[string]any) {
+			_ = namespace
+		})
+		var document map[string]any
+		if err := json.Unmarshal(payload, &document); err != nil {
+			t.Fatal(err)
+		}
+		attemptID := document["attempts"].([]any)[0].(map[string]any)["id"].(string)
+		document["attempt_notes"] = []any{map[string]any{
+			"id": ulid.Make().String(), "attempt_id": attemptID, "kind": "checkpoint",
+			"content": "checkpoint", "next_steps": []any{" "}, "important": false,
+			"created_at": "2026-07-17T18:24:08Z",
+		}}
+		payload, err := json.Marshal(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "REQUIRED", "$.attempt_notes[0].next_steps[0]")
+	})
 }

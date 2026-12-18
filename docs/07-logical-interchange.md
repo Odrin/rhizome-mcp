@@ -3,7 +3,7 @@
 ## 1. Scope and versioning
 
 This document specifies the logical interchange format for a Rhizome
-project, versions 1 and 2. It is a UTF-8 JSON document, intended for
+project, versions 1, 2, and 3. It is a UTF-8 JSON document, intended for
 inspection and transfer between installations. It is not a SQLite backup and
 does not preserve database implementation details.
 
@@ -19,8 +19,11 @@ every entity type -- comments, events, and the `extensions` namespaces
 alike -- shares that one budget, and the cap has deliberately not been
 raised as sections were added. A project large enough to exceed it needs a
 streaming importer, not a bigger constant.
-JSON containers are limited to 64 levels of nesting, counting the root
-container as level 1; this limit also applies inside extension payloads.
+JSON containers in the outer document are limited to 64 levels of nesting,
+counting the root container as level 1; this limit also applies inside
+extension payloads. In a version 3 document, `artifacts[].metadata` is an
+encoded JSON string, so nested JSON inside that string is data rather than
+part of the outer JSON container nesting.
 
 The top-level document (version 2) is:
 
@@ -52,10 +55,11 @@ A version 1 document is the same shape without the last five fields, and
 without the optional `source` field on `events` records (§4) — those six
 additions are the whole of version 2.
 
-`format` and `version` are required. The exporter emits version `2`. The
-importer accepts both version `1` and version `2` and rejects any other
+`format` and `version` are required. The exporter emits version `2` for
+documents with no artifact metadata and version `3` when any artifact has
+metadata. The importer accepts versions `1`, `2`, and `3` and rejects any other
 version, or an unsupported `format`, before any mutation with a stable
-`UNSUPPORTED_FORMAT_VERSION` error. Both versions reject unknown top-level
+`UNSUPPORTED_FORMAT_VERSION` error. All versions reject unknown top-level
 fields and unknown fields in every record with `UNSUPPORTED_FIELD`; which
 top-level fields are known depends on the document's own declared `version`
 (see §7) -- this prevents silently dropping future data, and prevents a
@@ -212,6 +216,16 @@ not reconstructed from source values.
 `title`, `metadata`, and `created_at`. Artifact content is not embedded.
 Repository-relative `file` and `directory` URIs remain relative to the
 destination repository; consumers must treat them as potentially missing.
+For versions 1 and 2, `metadata` is the legacy representation: it is
+either a JSON object or `null`. Version 3 is the explicit metadata wire
+format: `metadata` is `null` when absent, otherwise a JSON string containing
+the original UTF-8 JSON object bytes. The decoded string is limited to
+8192 bytes, must be valid JSON, and must decode to a JSON object. It may
+contain duplicate keys or nesting beyond the outer 64-level limit because
+it is encoded as one string and is validated after the outer document
+binding. Import restores the decoded object bytes; duplicate keys are not
+silently normalized or discarded. Older clients that support only versions
+1 and 2 cannot import a version 3 document and will reject it explicitly.
 
 `events` records contain `source_id`, `issue_id`, `event_type`, `session_id`,
 `attempt_id`, `payload`, and `created_at`. `source_id` is not a destination
@@ -484,6 +498,12 @@ addition under version 2 -- for instance, changing the meaning or required
 status of an existing field. A future version must define its own required
 and optional fields, migration behavior, and whether it can safely
 down-convert.
+
+Version 3 is used only for the artifact-metadata wire change: versions 1
+and 2 keep `artifacts[].metadata` as an object or `null`, while version 3
+uses a string or `null` as specified in §5. It retains every version 2 field
+and invariant, including review/gate state. It is not
+down-convertible for older readers, which must reject version 3 explicitly.
 
 Export remains deterministic for a fixed logical project state. Volatile
 values such as export time do not alter record ordering or record content.

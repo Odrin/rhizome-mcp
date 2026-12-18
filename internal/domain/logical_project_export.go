@@ -6,14 +6,15 @@ import (
 )
 
 // LogicalProjectDocument is the logical project interchange document, versions
-// 1 and 2. Version 1's fields are frozen -- see docs/07 §7 for the v2
+// 1, 2, and 3. Version 1's fields are frozen -- see docs/07 §7 for the v2
 // compatibility policy. Version 2 adds the review workflow entities
 // (ReviewTargets/ReviewRequests/ReviewOutcomes/ReviewEvents) and a reserved
 // top-level Extensions map that future work (gates, reservations) adds
 // namespaced sections to instead of each independently claiming "version 2"
-// or forcing a version bump; see ISSUE-215. All version-2 fields are
-// optional: a version-1 document simply has none of them, and an absent v2
-// array on import means empty, not "unset."
+// or forcing a version bump; see ISSUE-215. Version 3 changes only the wire
+// representation of artifact metadata: non-null metadata is a JSON string.
+// All version-2 fields are optional: a version-1 document simply has none
+// of them, and an absent v2 array on import means empty, not "unset."
 type LogicalProjectDocument struct {
 	Format       string                `json:"format"`
 	Version      int                   `json:"version"`
@@ -202,6 +203,44 @@ type LogicalArtifact struct {
 	CreatedAt string          `json:"created_at"`
 }
 
+// logicalArtifactV3Wire is the version-3 on-wire artifact shape. Metadata is
+// null for an absent value or a string containing the original UTF-8 JSON
+// object bytes for a present value.
+type logicalArtifactV3Wire struct {
+	ID        string  `json:"id"`
+	IssueID   string  `json:"issue_id"`
+	AttemptID *string `json:"attempt_id"`
+	Type      string  `json:"type"`
+	URI       string  `json:"uri"`
+	Title     *string `json:"title"`
+	Metadata  *string `json:"metadata"`
+	CreatedAt string  `json:"created_at"`
+}
+
+// logicalProjectDocumentV3Wire mirrors LogicalProjectDocument while replacing
+// artifacts with the version-3 metadata representation.
+type logicalProjectDocumentV3Wire struct {
+	Format         string                     `json:"format"`
+	Version        int                        `json:"version"`
+	ExportedAt     string                     `json:"exported_at"`
+	Project        LogicalProjectProject      `json:"project"`
+	Issues         []LogicalIssue             `json:"issues"`
+	Labels         []LogicalLabel             `json:"labels"`
+	IssueLabels    []LogicalIssueLabel        `json:"issue_labels"`
+	Relations      []LogicalRelation          `json:"relations"`
+	Comments       []LogicalComment           `json:"comments"`
+	Decisions      []LogicalDecision          `json:"decisions"`
+	Attempts       []LogicalAttempt           `json:"attempts"`
+	AttemptNotes   []LogicalAttemptNote       `json:"attempt_notes"`
+	Artifacts      []logicalArtifactV3Wire    `json:"artifacts"`
+	Events         []LogicalEvent             `json:"events"`
+	ReviewTargets  []LogicalReviewTarget      `json:"review_targets,omitempty"`
+	ReviewRequests []LogicalReviewRequest     `json:"review_requests,omitempty"`
+	ReviewOutcomes []LogicalReviewOutcome     `json:"review_outcomes,omitempty"`
+	ReviewEvents   []LogicalReviewEvent       `json:"review_events,omitempty"`
+	Extensions     map[string]json.RawMessage `json:"extensions,omitempty"`
+}
+
 // LogicalEvent is the exported issue event record.
 type LogicalEvent struct {
 	SourceID  int64           `json:"source_id"`
@@ -342,7 +381,58 @@ func MarshalLogicalProjectDocument(document LogicalProjectDocument) ([]byte, err
 	if normalized.Events == nil {
 		normalized.Events = []LogicalEvent{}
 	}
+	if normalized.Version == 2 && hasLogicalProjectArtifactMetadata(normalized.Artifacts) {
+		normalized.Version = 3
+	}
+	if normalized.Version == 3 {
+		wireArtifacts := make([]logicalArtifactV3Wire, len(normalized.Artifacts))
+		for index, artifact := range normalized.Artifacts {
+			var metadata *string
+			if !isNullArtifactMetadata(artifact.Metadata) {
+				if err := validateArtifactMetadata("$.artifacts["+formatIndex(index)+"].metadata", artifact.Metadata); err != nil {
+					return nil, err
+				}
+				metadataBytes := append([]byte(nil), artifact.Metadata...)
+				metadataText := string(metadataBytes)
+				metadata = &metadataText
+			}
+			wireArtifacts[index] = logicalArtifactV3Wire{
+				ID: artifact.ID, IssueID: artifact.IssueID, AttemptID: artifact.AttemptID,
+				Type: artifact.Type, URI: artifact.URI, Title: artifact.Title,
+				Metadata: metadata, CreatedAt: artifact.CreatedAt,
+			}
+		}
+		wire := logicalProjectDocumentV3Wire{
+			Format: normalized.Format, Version: normalized.Version, ExportedAt: normalized.ExportedAt,
+			Project: normalized.Project, Issues: normalized.Issues, Labels: normalized.Labels,
+			IssueLabels: normalized.IssueLabels, Relations: normalized.Relations,
+			Comments: normalized.Comments, Decisions: normalized.Decisions,
+			Attempts: normalized.Attempts, AttemptNotes: normalized.AttemptNotes,
+			Artifacts: wireArtifacts, Events: normalized.Events,
+			ReviewTargets: normalized.ReviewTargets, ReviewRequests: normalized.ReviewRequests,
+			ReviewOutcomes: normalized.ReviewOutcomes, ReviewEvents: normalized.ReviewEvents,
+			Extensions: normalized.Extensions,
+		}
+		return json.MarshalIndent(wire, "", "  ")
+	}
 	return json.MarshalIndent(normalized, "", "  ")
+}
+
+func isNullArtifactMetadata(metadata json.RawMessage) bool {
+	if metadata == nil {
+		return true
+	}
+	trimmed := bytes.TrimSpace(metadata)
+	return bytes.Equal(trimmed, []byte("null"))
+}
+
+func hasLogicalProjectArtifactMetadata(artifacts []LogicalArtifact) bool {
+	for _, artifact := range artifacts {
+		if !isNullArtifactMetadata(artifact.Metadata) {
+			return true
+		}
+	}
+	return false
 }
 
 // Logical interchange extension namespaces. Extensions is the version-2

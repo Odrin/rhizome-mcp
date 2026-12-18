@@ -166,6 +166,15 @@ func (repository *ProjectRepository) ExportLogicalProject(ctx context.Context) (
 			return err
 		}
 		document.Artifacts = artifacts
+		for _, artifact := range artifacts {
+			if artifact.Metadata != nil {
+				trimmed := strings.TrimSpace(string(artifact.Metadata))
+				if trimmed != "" && trimmed != "null" {
+					document.Version = 3
+					break
+				}
+			}
+		}
 		if latest.After(exportedAt) {
 			exportedAt = latest
 		}
@@ -1589,6 +1598,9 @@ func readLogicalArtifacts(ctx context.Context, query Queryer) ([]domain.LogicalA
 			rawMetadata, err = parseLogicalJSONBytes("metadata", metadata.String)
 			if err != nil {
 				return nil, time.Time{}, err
+			}
+			if strings.TrimSpace(metadata.String) == "null" {
+				rawMetadata = nil
 			}
 		}
 		artifacts = append(artifacts, domain.LogicalArtifact{ID: id, IssueID: issueID, AttemptID: nullableLogicalString(attemptID), Type: artifactType, URI: uri, Title: nullableLogicalString(title), Metadata: rawMetadata, CreatedAt: formatLogicalProjectTimestamp(createdAt)})

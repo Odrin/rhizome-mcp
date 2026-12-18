@@ -734,8 +734,10 @@ three workflow resources advertised by the server.
 
 Purpose:
 
-Export the project selected by `project_ref` as the version 1 logical
-interchange document.
+Export the project selected by `project_ref` as a logical interchange
+document. Exports use version 2 when there is no artifact metadata and version
+3 when artifact metadata must be preserved. Older clients that support only
+versions 1 and 2 cannot import a version 3 document.
 
 Input:
 
@@ -764,7 +766,8 @@ for at most 24 hours and its digest is verified whenever it is read. The artifac
 
 Purpose:
 
-Validate a version 1 logical project interchange document without mutating storage and return a deterministic dry-run summary.
+Validate a supported logical project interchange document (versions 1, 2, or
+3) without mutating storage and return a deterministic dry-run summary.
 
 Input:
 
@@ -789,7 +792,9 @@ The structured content is the dry-run summary containing deterministic counts, z
 
 Purpose:
 
-Apply a validated version 1 logical project interchange document into an empty destination and return a deterministic apply result with created counts, zero conflicts on success, and the latest destination event ID.
+Apply a validated logical project interchange document (versions 1, 2, or 3)
+into an empty destination and return a deterministic apply result with created
+counts, zero conflicts on success, and the latest destination event ID.
 
 Input:
 
