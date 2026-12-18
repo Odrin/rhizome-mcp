@@ -139,13 +139,45 @@ func TestBoardHTTPEdgeCases(t *testing.T) {
 			{"\v\"abc\"", false},
 			{"\"abc\"\u00a0", false},
 			{`*`, true},
-			{`*, ,`, true},
+			{`*, ,`, false},
+			{`,*`, false},
 			{`*, garbage`, false},
 			{`*, "abc"`, false},
 			{`"abc", *`, false},
 		} {
 			if got := etagMatches(tc.candidate, `"abc"`); got != tc.want {
 				t.Errorf("etagMatches(%q) = %v, want %v", tc.candidate, got, tc.want)
+			}
+		}
+	})
+	t.Run("wildcard must be the entire combined field", func(t *testing.T) {
+		service := &stubBoardService{board: boardResultFixture(), detail: domain.IssueDetail{Issue: domain.Issue{ID: "issue-1", DisplayID: "ISSUE-1", Title: "Initial title"}}}
+		handler := NewBoardHTTPHandler(service)
+		cases := []struct {
+			fields []string
+			want   int
+		}{
+			{[]string{" \t* \t"}, http.StatusNotModified},
+			{[]string{"*, ,"}, http.StatusOK},
+			{[]string{",*"}, http.StatusOK},
+			{[]string{"*", ""}, http.StatusOK},
+		}
+		for _, path := range []string{"/api/board", "/api/issues/ISSUE-1"} {
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				for _, tc := range cases {
+					recorder := httptest.NewRecorder()
+					request := httptest.NewRequest(method, path, nil)
+					for _, field := range tc.fields {
+						request.Header.Add("If-None-Match", field)
+					}
+					handler.ServeHTTP(recorder, request)
+					if recorder.Code != tc.want {
+						t.Errorf("%s %s If-None-Match %q: status = %d, want %d", method, path, tc.fields, recorder.Code, tc.want)
+					}
+					if method == http.MethodHead && recorder.Body.Len() != 0 {
+						t.Errorf("HEAD %s unexpectedly wrote a body", path)
+					}
+				}
 			}
 		}
 	})
