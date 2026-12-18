@@ -16,6 +16,89 @@ import (
 )
 
 type serverShutdownContextKey struct{}
+type rejectedConnectionsContextKey struct{}
+
+type rejectedConnections struct {
+	mu      sync.Mutex
+	pending int
+	idle    chan struct{}
+	force   chan struct{}
+	forced  bool
+	conns   map[net.Conn]struct{}
+}
+
+func newRejectedConnections() *rejectedConnections {
+	return &rejectedConnections{force: make(chan struct{}), conns: make(map[net.Conn]struct{})}
+}
+
+func (r *rejectedConnections) begin() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.forced {
+		return false
+	}
+	if r.pending == 0 {
+		r.idle = make(chan struct{})
+	}
+	r.pending++
+	return true
+}
+
+func (r *rejectedConnections) attach(conn net.Conn) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.forced {
+		return false
+	}
+	r.conns[conn] = struct{}{}
+	return true
+}
+
+func (r *rejectedConnections) end(conn net.Conn) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.conns, conn)
+	r.pending--
+	if r.pending == 0 {
+		close(r.idle)
+	}
+}
+
+func (r *rejectedConnections) wait(ctx context.Context) error {
+	r.mu.Lock()
+	if r.pending == 0 {
+		r.mu.Unlock()
+		return nil
+	}
+	idle := r.idle
+	r.mu.Unlock()
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *rejectedConnections) close(logger *slog.Logger) {
+	r.mu.Lock()
+	if r.forced {
+		r.mu.Unlock()
+		return
+	}
+	r.forced = true
+	close(r.force)
+	conns := make([]net.Conn, 0, len(r.conns))
+	for conn := range r.conns {
+		conns = append(conns, conn)
+	}
+	r.mu.Unlock()
+	for _, conn := range conns {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			logger.Warn("failed to force-close rejected HTTP connection", "error", err)
+		}
+	}
+}
 
 // ServerShutdownDone returns a channel that closes as soon as ServeHTTPServer
 // initiates graceful shutdown, or nil when ctx did not originate from
@@ -174,17 +257,17 @@ func wrapHTTPHandler(handler http.Handler, authority string, logger *slog.Logger
 		if maxRequestBodyBytes > 0 {
 			if request != nil && request.Body != nil && request.Body != http.NoBody {
 				if request.ContentLength > maxRequestBodyBytes {
-					rejectRequestBody(recorder, http.StatusRequestEntityTooLarge, logger)
+					rejectRequestBody(recorder, request, http.StatusRequestEntityTooLarge, logger)
 					return
 				}
 				originalBody := request.Body
 				body, err := preReadRequestBody(originalBody, maxRequestBodyBytes)
 				if errors.Is(err, errRequestBodyTooLarge) {
-					rejectRequestBody(recorder, http.StatusRequestEntityTooLarge, logger)
+					rejectRequestBody(recorder, request, http.StatusRequestEntityTooLarge, logger)
 					return
 				}
 				if err != nil {
-					rejectRequestBody(recorder, http.StatusBadRequest, logger)
+					rejectRequestBody(recorder, request, http.StatusBadRequest, logger)
 					return
 				}
 				if err := originalBody.Close(); err != nil {
@@ -198,7 +281,18 @@ func wrapHTTPHandler(handler http.Handler, authority string, logger *slog.Logger
 	})
 }
 
-func rejectRequestBody(recorder *statusRecorder, status int, logger *slog.Logger) {
+func rejectRequestBody(recorder *statusRecorder, request *http.Request, status int, logger *slog.Logger) {
+	tracker, _ := request.Context().Value(rejectedConnectionsContextKey{}).(*rejectedConnections)
+	var conn net.Conn
+	if tracker != nil {
+		// Register before hijacking removes the connection from net/http's shutdown tracking.
+		if !tracker.begin() {
+			recorder.Header().Set("Connection", "close")
+			http.Error(recorder, http.StatusText(status), status)
+			return
+		}
+		defer func() { tracker.end(conn) }()
+	}
 	// A normal HTTP/1 response drains the remaining request body after the handler returns.
 	conn, writer, err := http.NewResponseController(recorder).Hijack()
 	if err != nil {
@@ -207,6 +301,12 @@ func rejectRequestBody(recorder *statusRecorder, status int, logger *slog.Logger
 		}
 		recorder.Header().Set("Connection", "close")
 		http.Error(recorder, http.StatusText(status), status)
+		return
+	}
+	if tracker != nil && !tracker.attach(conn) {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			logger.Warn("failed to close rejected HTTP connection", "error", err)
+		}
 		return
 	}
 	recorder.statusCode = status
@@ -229,10 +329,19 @@ func rejectRequestBody(recorder *statusRecorder, status int, logger *slog.Logger
 			logger.Warn("failed to half-close rejected HTTP connection", "error", err)
 		} else {
 			// Match net/http's bounded delay so clients can receive the 413 before a TCP reset.
-			time.Sleep(500 * time.Millisecond)
+			if tracker == nil {
+				time.Sleep(500 * time.Millisecond)
+			} else {
+				timer := time.NewTimer(500 * time.Millisecond)
+				select {
+				case <-timer.C:
+				case <-tracker.force:
+				}
+				timer.Stop()
+			}
 		}
 	}
-	if err := conn.Close(); err != nil {
+	if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 		logger.Warn("failed to close rejected HTTP connection", "error", err)
 	}
 }
@@ -446,6 +555,9 @@ func ServeHTTPServer(ctx context.Context, options HTTPServerOptions) error {
 	shutdownCh := make(chan struct{})
 	closeShutdown := sync.OnceFunc(func() { close(shutdownCh) })
 	handlerBaseCtx := context.WithValue(baseCtx, serverShutdownContextKey{}, (<-chan struct{})(shutdownCh))
+	rejections := newRejectedConnections()
+	defer rejections.close(options.Logger)
+	handlerBaseCtx = context.WithValue(handlerBaseCtx, rejectedConnectionsContextKey{}, rejections)
 
 	hardeningHandler := WrapHTTPHandlerWithBodyLimit(options.Handler, listener.Addr().String(), options.Logger, options.MaxRequestBodyBytes)
 	server := &http.Server{
@@ -477,7 +589,11 @@ func ServeHTTPServer(ctx context.Context, options HTTPServerOptions) error {
 		shutdownErr := server.Shutdown(shutdownCtx)
 		cancelBaseCtx()
 		var closeErr error
+		if shutdownErr == nil {
+			shutdownErr = rejections.wait(shutdownCtx)
+		}
 		if shutdownErr != nil && !errors.Is(shutdownErr, http.ErrServerClosed) {
+			rejections.close(options.Logger)
 			closeErr = server.Close()
 		}
 		if err := <-serveErrs; err != nil && !errors.Is(err, http.ErrServerClosed) {

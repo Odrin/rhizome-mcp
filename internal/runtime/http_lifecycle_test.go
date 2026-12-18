@@ -772,6 +772,71 @@ func TestWrapHTTPHandlerRejectsStalledOversizedUpload(t *testing.T) {
 	}
 }
 
+func TestServeHTTPServerShutdownWaitsForRejectedConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		timeout     time.Duration
+		wantTimeout bool
+	}{
+		{name: "graceful", timeout: 2 * time.Second},
+		{name: "deadline", timeout: 50 * time.Millisecond, wantTimeout: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			address := make(chan string, 1)
+			done := make(chan error, 1)
+			go func() {
+				done <- ServeHTTPServer(ctx, HTTPServerOptions{
+					Address: "127.0.0.1:0", Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+					ShutdownTimeout: tc.timeout, MaxRequestBodyBytes: 8,
+					OnListener: func(listener net.Listener) { address <- listener.Addr().String() },
+				})
+			}()
+			addr := <-address
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			request := "POST / HTTP/1.1\r\nHost: " + addr + "\r\nTransfer-Encoding: chunked\r\n\r\n9\r\n123456789\r\n"
+			if _, err := io.WriteString(conn, request); err != nil {
+				t.Fatal(err)
+			}
+			response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			if response.StatusCode != http.StatusRequestEntityTooLarge {
+				t.Fatalf("status = %d, want 413", response.StatusCode)
+			}
+			cancel()
+			if !tc.wantTimeout {
+				select {
+				case err := <-done:
+					t.Fatalf("shutdown returned before rejected connection closed: %v", err)
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+			select {
+			case err := <-done:
+				if tc.wantTimeout && !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("shutdown error = %v, want deadline exceeded", err)
+				}
+				if !tc.wantTimeout && !errors.Is(err, context.Canceled) {
+					t.Fatalf("shutdown error = %v, want canceled", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("shutdown did not finish")
+			}
+		})
+	}
+}
+
 func TestServeHTTPServerRejectsMalformedRequest(t *testing.T) {
 	logs := &lockedBuffer{}
 	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
