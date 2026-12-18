@@ -84,7 +84,7 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 		case path == "/":
 			serveBoardPage(w, request.Method, boardService, request.Context())
 		case path == "/api/board":
-			serveBoardAPI(w, request.Method, boardService, request.Context(), request.Header.Get("If-None-Match"))
+			serveBoardAPI(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header))
 		case path == "/api/events":
 			serveBoardEventsSSE(w, request, boardService, opts)
 		case path == "/api/search":
@@ -94,7 +94,7 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 		case strings.HasPrefix(path, "/issues/"):
 			serveIssueDetailPage(w, request.Method, boardService, request.Context(), request.URL.EscapedPath())
 		case path == "/api/issues" || strings.HasPrefix(path, "/api/issues/"):
-			serveIssueDetailAPI(w, request.Method, boardService, request.Context(), request.Header.Get("If-None-Match"), request.URL.EscapedPath())
+			serveIssueDetailAPI(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header), request.URL.EscapedPath())
 		default:
 			writeBoardHTTPResponse(w, http.StatusNotFound, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusNotFound)), true)
 		}
@@ -121,7 +121,7 @@ func serveBoardPage(w http.ResponseWriter, method string, boardService BoardHTTP
 		return
 	}
 	if method == http.MethodHead {
-		writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", nil, true)
+		writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), false)
 		return
 	}
 	writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), true)
@@ -155,7 +155,7 @@ func serveIssueDetailPage(w http.ResponseWriter, method string, boardService Boa
 		return
 	}
 	if method == http.MethodHead {
-		writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", nil, true)
+		writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), false)
 		return
 	}
 	writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), true)
@@ -178,7 +178,7 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 			return
 		}
 		if method == http.MethodHead {
-			writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", nil, true)
+			writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), false)
 			return
 		}
 		writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), true)
@@ -196,7 +196,7 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 			return
 		}
 		if method == http.MethodHead {
-			writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", nil, true)
+			writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), false)
 			return
 		}
 		writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), true)
@@ -223,7 +223,7 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 			return
 		}
 		if method == http.MethodHead {
-			writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", nil, true)
+			writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), false)
 			return
 		}
 		writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), true)
@@ -238,7 +238,7 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 		return
 	}
 	if method == http.MethodHead {
-		writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", nil, true)
+		writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), false)
 		return
 	}
 	writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), true)
@@ -272,7 +272,7 @@ func serveSearchAPI(w http.ResponseWriter, method string, boardService BoardHTTP
 		return
 	}
 	if method == http.MethodHead {
-		writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", nil, false)
+		writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", payload, false)
 		return
 	}
 	writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", payload, true)
@@ -313,7 +313,7 @@ func serveIssueDetailAPI(w http.ResponseWriter, method string, boardService Boar
 	}
 	w.Header().Set("ETag", etag)
 	if method == http.MethodHead {
-		writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", nil, false)
+		writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", payload, false)
 		return
 	}
 	writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", payload, true)
@@ -427,7 +427,7 @@ func serveBoardAPI(w http.ResponseWriter, method string, boardService BoardHTTPS
 	}
 	w.Header().Set("ETag", etag)
 	if method == http.MethodHead {
-		writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", nil, false)
+		writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", payload, false)
 		return
 	}
 	writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", payload, true)
@@ -466,6 +466,11 @@ func semanticETag(payload []byte) string {
 	}
 	sum := sha256.Sum256(payload)
 	return fmt.Sprintf("\"%x\"", sum)
+}
+
+func combinedIfNoneMatch(header http.Header) string {
+	values := header.Values("If-None-Match")
+	return strings.Join(values, ",")
 }
 
 func etagMatches(candidate string, actual string) bool {

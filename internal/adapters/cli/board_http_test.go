@@ -547,7 +547,7 @@ func TestServedBoardHTMLIncludesLiveRefreshBootstrap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("renderServedBoardHTML: %v", err)
 	}
-	for _, want := range []string{"data-board-main", "data-board-endpoint=\"/api/board\"", "data-board-route=\"/\"", "visibilitychange", "pagehide", "If-None-Match"} {
+	for _, want := range []string{"data-board-main", "data-board-endpoint=\"/api/board\"", "data-board-route=\"/\"", "visibilitychange", "pagehide", "If-None-Match", `<details id="planning-graph-mermaid-source">`} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("served board HTML missing %q: %s", want, html)
 		}

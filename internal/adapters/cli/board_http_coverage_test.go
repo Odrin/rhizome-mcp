@@ -47,6 +47,67 @@ func TestBoardHTTPEdgeCases(t *testing.T) {
 			}
 		}
 	})
+	t.Run("repeated if-none-match fields match for GET and HEAD", func(t *testing.T) {
+		service := &stubBoardService{board: boardResultFixture(), detail: domain.IssueDetail{Issue: domain.Issue{ID: "issue-1", DisplayID: "ISSUE-1", Title: "Initial title"}}}
+		handler := NewBoardHTTPHandler(service)
+		for _, tc := range []struct {
+			name string
+			path string
+		}{
+			{name: "board", path: "/api/board"},
+			{name: "issue", path: "/api/issues/ISSUE-1"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				initial := httptest.NewRecorder()
+				handler.ServeHTTP(initial, httptest.NewRequest(http.MethodGet, tc.path, nil))
+				etag := initial.Header().Get("ETag")
+				if etag == "" {
+					t.Fatal("expected initial etag")
+				}
+				for _, method := range []string{http.MethodGet, http.MethodHead} {
+					recorder := httptest.NewRecorder()
+					request := httptest.NewRequest(method, tc.path, nil)
+					request.Header.Add("If-None-Match", `"non-matching"`)
+					request.Header.Add("If-None-Match", fmt.Sprintf("W/%s", etag))
+					handler.ServeHTTP(recorder, request)
+					if recorder.Code != http.StatusNotModified {
+						t.Fatalf("%s %s status = %d, want 304", method, tc.path, recorder.Code)
+					}
+					if recorder.Body.Len() != 0 {
+						t.Fatalf("%s %s unexpected body %q", method, tc.path, recorder.Body.String())
+					}
+				}
+			})
+		}
+	})
+	t.Run("successful and error HEAD responses match GET representation lengths", func(t *testing.T) {
+		service := &stubBoardService{board: boardResultFixture(), detail: domain.IssueDetail{Issue: domain.Issue{ID: "issue-1", DisplayID: "ISSUE-1", Title: "Initial title"}}, searchPage: domain.SearchPage{Results: []domain.SearchResult{{EntityType: domain.SearchEntityTypeIssue, EntityID: "issue-1", Title: "Alpha", Snippet: "match"}}}}
+		handler := NewBoardHTTPHandler(service)
+		for _, path := range []string{"/", "/search?q=alpha", "/issues/ISSUE-1", "/api/board", "/api/search?q=alpha", "/api/issues/ISSUE-1", "/missing", "/api/missing", "/api/search"} {
+			getRecorder := httptest.NewRecorder()
+			handler.ServeHTTP(getRecorder, httptest.NewRequest(http.MethodGet, path, nil))
+			headRecorder := httptest.NewRecorder()
+			handler.ServeHTTP(headRecorder, httptest.NewRequest(http.MethodHead, path, nil))
+			if getRecorder.Code != headRecorder.Code {
+				t.Fatalf("%s status GET=%d HEAD=%d", path, getRecorder.Code, headRecorder.Code)
+			}
+			if getRecorder.Header().Get("Content-Type") != headRecorder.Header().Get("Content-Type") {
+				t.Fatalf("%s content type GET=%q HEAD=%q", path, getRecorder.Header().Get("Content-Type"), headRecorder.Header().Get("Content-Type"))
+			}
+			if headRecorder.Body.Len() != 0 {
+				t.Fatalf("HEAD %s unexpectedly wrote body %q", path, headRecorder.Body.String())
+			}
+			getLength := getRecorder.Header().Get("Content-Length")
+			headLength := headRecorder.Header().Get("Content-Length")
+			if getRecorder.Code == http.StatusNotModified || getRecorder.Code == http.StatusNoContent {
+				if headLength != "" {
+					t.Fatalf("%s HEAD unexpectedly set Content-Length %q", path, headLength)
+				}
+			} else if getLength == "" || headLength != getLength {
+				t.Fatalf("%s Content-Length GET=%q HEAD=%q", path, getLength, headLength)
+			}
+		}
+	})
 	t.Run("issue path is decoded once", func(t *testing.T) {
 		service := &issuePathCapture{}
 		recorder := httptest.NewRecorder()

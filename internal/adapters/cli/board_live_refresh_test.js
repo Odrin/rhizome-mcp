@@ -719,15 +719,117 @@ async function flushMicrotasks() {
   await new Promise((resolve) => setImmediate(resolve));
 }
 
+for (const order of ["open-ready", "ready-open"]) {
+  test(`first SSE connection ${order} performs exactly one catch-up`, async () => {
+    FakeEventSource.instances = [];
+    const harness = createHarness({
+      initialTestHooks: {},
+      boardResponses: [{ status: 304, ok: true, headers: { get: () => "ETAG-FIRST" } }],
+    });
+    const Client = loadClient(extractBoardLiveRefreshScript(), harness);
+    const client = new Client(createTestRoot(harness), {
+      EventSource: FakeEventSource,
+      fetch: harness.fetchImpl,
+      setTimeout: harness.setTimeoutImpl,
+      clearTimeout: harness.clearTimeoutImpl,
+      random: harness.randomImpl,
+      now: harness.nowImpl,
+      document: harness.document,
+      window: harness.window,
+      DOMParser: FakeDOMParser,
+      etag: "",
+    });
+    const es = FakeEventSource.instances[0];
+    es.readyState = 1;
+    if (order === "open-ready") {
+      es.dispatch("open");
+      es.dispatch("ready", { data: JSON.stringify({ watermark: "wm-first" }) });
+    } else {
+      es.dispatch("ready", { data: JSON.stringify({ watermark: "wm-first" }) });
+      es.dispatch("open");
+    }
+    await flushMicrotasks();
+    const boardFetches = harness.fetchCalls.filter(({ url }) => url === "/api/board");
+    assert.equal(boardFetches.length, 1);
+    assert.equal(boardFetches[0].options.headers["If-None-Match"], undefined);
+    client.stop();
+  });
+}
+
+test("first ready watermark catch-up reconciles the HTML snapshot race once", async () => {
+  FakeEventSource.instances = [];
+  const harness = createHarness({
+    initialTestHooks: {},
+    boardResponses: [
+      { status: 200, ok: true, headers: { get: () => "ETAG-RACE" }, text: "<main data-board-main></main>" },
+    ],
+    pageResponses: [
+      { status: 200, ok: true, headers: { get: () => "ETAG-RACE" }, text: "<main data-board-main><div id=\"caught-from-snapshot-race\"></div></main>" },
+    ],
+  });
+  const Client = loadClient(extractBoardLiveRefreshScript(), harness);
+  const root = createTestRoot(harness);
+  const client = new Client(root, {
+    EventSource: FakeEventSource,
+    fetch: harness.fetchImpl,
+    setTimeout: harness.setTimeoutImpl,
+    clearTimeout: harness.clearTimeoutImpl,
+    random: harness.randomImpl,
+    now: harness.nowImpl,
+    document: harness.document,
+    window: harness.window,
+    DOMParser: FakeDOMParser,
+  });
+  const es = FakeEventSource.instances[0];
+  es.readyState = 1;
+  es.dispatch("ready", { data: JSON.stringify({ watermark: "wm-after-snapshot" }) });
+  es.dispatch("open");
+  await flushMicrotasks();
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 1);
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/").length, 1);
+  assert.equal(root.querySelector("#caught-from-snapshot-race").id, "caught-from-snapshot-race");
+  client.stop();
+});
+
+test("live refresh preserves the served template Mermaid disclosure state", () => {
+  const template = fs.readFileSync(path.join(__dirname, "board_assets", "board_served_page.tmpl"), "utf8");
+  const disclosure = template.match(/<details[^>]*>\s*<summary>Mermaid source[\s\S]*?<\/details>/);
+  assert.ok(disclosure, "served template must contain the Mermaid disclosure");
+  const harness = createHarness({ initialTestHooks: {} });
+  const Client = loadClient(extractBoardLiveRefreshScript(), harness);
+  const root = createTestRoot(harness);
+  root.innerHTML = disclosure[0];
+  const client = new Client(root, {
+    EventSource: null,
+    fetch: harness.fetchImpl,
+    setTimeout: harness.setTimeoutImpl,
+    clearTimeout: harness.clearTimeoutImpl,
+    document: harness.document,
+    window: harness.window,
+    DOMParser: FakeDOMParser,
+  });
+  const id = "#planning-graph-mermaid-source";
+  assert.ok(root.querySelector(id));
+  root.querySelector(id).open = true;
+  client.refreshContent(disclosure[0]);
+  assert.equal(root.querySelector(id).open, true);
+  root.querySelector(id).open = false;
+  client.refreshContent(disclosure[0]);
+  assert.equal(root.querySelector(id).open, false);
+  client.close();
+});
+
 test("SSE ready and board_changed pause idle polling and refresh on demand", async () => {
   FakeEventSource.instances = [];
   const harness = createHarness({
     initialTestHooks: {},
     boardResponses: [
       { status: 200, ok: true, headers: { get: () => "ETAG-SSE-1" }, text: "<main data-board-main></main>" },
+      { status: 200, ok: true, headers: { get: () => "ETAG-SSE-2" }, text: "<main data-board-main></main>" },
     ],
     pageResponses: [
       { status: 200, ok: true, headers: { get: () => "ETAG-SSE-1" }, text: "<div id=\"sse-updated\"></div>" },
+      { status: 200, ok: true, headers: { get: () => "ETAG-SSE-2" }, text: "<div id=\"sse-updated\"></div>" },
     ],
   });
   harness.window.EventSource = FakeEventSource;
@@ -752,15 +854,16 @@ test("SSE ready and board_changed pause idle polling and refresh on demand", asy
 
   es.readyState = 1;
   es.dispatch("ready");
+  await flushMicrotasks();
   assert.equal(client.sseConnected, true);
   assert.equal(client.staleStatus, null);
-  assert.equal(harness.fetchCalls.length, 0);
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 1);
 
   client.markStale();
   es.dispatch("board_changed");
   await flushMicrotasks();
 
-  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 1);
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 2);
   assert.equal(client.staleStatus, null);
   assert.equal(client.timer, null);
   assert.equal(harness.timers.size, 0);
@@ -794,13 +897,14 @@ test("watermark polling failure falls back to polling and recovery catches up", 
   const es = FakeEventSource.instances[0];
   es.readyState = 1;
   es.dispatch("ready", { data: JSON.stringify({ watermark: "wm-1" }) });
+  await flushMicrotasks();
   es.dispatch("board_error");
   assert.equal(client.sseConnected, false);
   assert.equal(client.staleStatus, "stale");
   assert.equal(harness.timers.size, 1);
   es.dispatch("ready", { data: JSON.stringify({ watermark: "wm-1" }) });
   await flushMicrotasks();
-  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 1);
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 2);
   assert.equal(client.sseConnected, true);
   assert.equal(client.staleStatus, null);
   assert.equal(harness.timers.size, 0);
@@ -868,7 +972,7 @@ test("SSE closes when page hidden and reconnects with fresh EventSource when vis
   FakeEventSource.instances = [];
   const harness = createHarness({
     initialTestHooks: {},
-    boardResponses: [{ status: 304, ok: true, headers: { get: () => "ETAG-1" } }],
+    boardResponses: Array.from({ length: 3 }, () => ({ status: 304, ok: true, headers: { get: () => "ETAG-1" } })),
   });
   const scriptSource = extractBoardLiveRefreshScript();
   const Client = loadClient(scriptSource, harness);
@@ -887,6 +991,8 @@ test("SSE closes when page hidden and reconnects with fresh EventSource when vis
 
   const firstES = FakeEventSource.instances[0];
   firstES.dispatch("open");
+  await flushMicrotasks();
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 1);
 
   harness.document.visibilityState = "hidden";
   harness.document.dispatchEvent("visibilitychange");
@@ -896,7 +1002,7 @@ test("SSE closes when page hidden and reconnects with fresh EventSource when vis
 
   // Late events after close must be ignored cleanly.
   firstES.dispatch("board_changed");
-  assert.equal(harness.fetchCalls.length, 0);
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 1);
 
   harness.document.visibilityState = "visible";
   harness.document.dispatchEvent("visibilitychange");
@@ -905,9 +1011,12 @@ test("SSE closes when page hidden and reconnects with fresh EventSource when vis
   assert.equal(secondES.closed, false);
 
   await flushMicrotasks();
-  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 1);
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 2);
+  assert.equal(harness.timers.size, 1);
 
   secondES.dispatch("ready");
+  await flushMicrotasks();
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 3);
   assert.equal(client.timer, null);
   assert.equal(harness.timers.size, 0);
 });
@@ -962,10 +1071,12 @@ test("SSE reconnect coalesces open and changed ready catch-up refreshes", async 
     boardResponses: [
       { status: 200, ok: true, headers: { get: () => "ETAG-REC-1" }, text: "<main data-board-main></main>" },
       { status: 200, ok: true, headers: { get: () => "ETAG-REC-2" }, text: "<main data-board-main></main>" },
+      { status: 200, ok: true, headers: { get: () => "ETAG-REC-3" }, text: "<main data-board-main></main>" },
     ],
     pageResponses: [
       { status: 200, ok: true, headers: { get: () => "ETAG-REC-1" }, text: "<div id=\"reconnected-open\"></div>" },
       { status: 200, ok: true, headers: { get: () => "ETAG-REC-2" }, text: "<div id=\"reconnected-watermark\"></div>" },
+      { status: 200, ok: true, headers: { get: () => "ETAG-REC-3" }, text: "<div id=\"reconnected-watermark\"></div>" },
     ],
   });
   harness.window.EventSource = FakeEventSource;
@@ -987,7 +1098,9 @@ test("SSE reconnect coalesces open and changed ready catch-up refreshes", async 
   es.readyState = 1;
   es.dispatch("open");
   es.dispatch("ready", { data: JSON.stringify({ watermark: "wm-1" }) });
-  assert.equal(harness.fetchCalls.length, 0);
+  await flushMicrotasks();
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 1);
+  assert.equal(root.children[0].getAttribute("id"), "reconnected-open");
 
   // Simulate SSE interruption followed by EventSource reconnection.
   es.dispatch("error");
@@ -1001,18 +1114,18 @@ test("SSE reconnect coalesces open and changed ready catch-up refreshes", async 
   await flushMicrotasks();
   assert.equal(client.sseConnected, true);
   assert.equal(client.staleStatus, null);
-  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 1);
-  assert.equal(root.children[0].getAttribute("id"), "reconnected-open");
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 2);
+  assert.equal(root.children[0].getAttribute("id"), "reconnected-watermark");
 
   // Ready event carrying the unchanged watermark must not double-fetch.
   es.dispatch("ready", { data: JSON.stringify({ watermark: "wm-2" }) });
   await flushMicrotasks();
-  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 1);
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 2);
 
   // Ready event carrying a new watermark (missed update across server restart/reconnect) refreshes immediately.
   es.dispatch("ready", { data: JSON.stringify({ watermark: "wm-3" }) });
   await flushMicrotasks();
-  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 2);
+  assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 3);
   assert.equal(root.children[0].getAttribute("id"), "reconnected-watermark");
 
   client.stop();
@@ -1189,12 +1302,15 @@ for (const failure of ["api", "page"]) {
     const harness = createHarness({
       initialTestHooks: {},
       boardResponses: [
+        { status: 200, ok: true, headers: { get: () => "ETAG-NEW" } },
         { status: failure === "api" ? 503 : 200, ok: failure !== "api", headers: { get: () => "ETAG-NEW" } },
         { status: 200, ok: true, headers: { get: () => "ETAG-NEW" } },
       ],
       pageResponses: [
-        ...(failure === "page" ? [{ status: 503, ok: false }] : []),
-        { text: "<div id=\"caught-up\"></div>" },
+        { text: "<div id=\"initial-catch-up\"></div>" },
+        ...(failure === "page"
+          ? [{ status: 503, ok: false }, { text: "<div id=\"caught-up\"></div>" }]
+          : [{ text: "<div id=\"caught-up\"></div>" }]),
       ],
     });
     const Client = loadClient(extractBoardLiveRefreshScript(), harness);
@@ -1210,7 +1326,11 @@ for (const failure of ["api", "page"]) {
       etag: "ETAG-OLD",
     });
     const es = FakeEventSource.instances[0];
-    es.dispatch("ready", { data: JSON.stringify({ watermark: "wm-1" }) });
+    es.readyState = 1;
+    es.dispatch("open");
+    await flushMicrotasks();
+    assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 1);
+
     es.dispatch("error");
     es.dispatch("open");
     es.dispatch("ready", { data: JSON.stringify({ watermark: "wm-2" }) });
@@ -1219,7 +1339,7 @@ for (const failure of ["api", "page"]) {
     assert.equal(client.needsReconnectRefresh, true);
     assert.equal(client.staleStatus, "stale");
     assert.equal(harness.timers.size, 1);
-    assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 1);
+    assert.equal(harness.fetchCalls.filter(({ url }) => url === "/api/board").length, 2);
 
     es.dispatch("ready", { data: JSON.stringify({ watermark: "wm-2" }) });
     assert.equal(client.staleStatus, "stale");
@@ -1230,8 +1350,9 @@ for (const failure of ["api", "page"]) {
     await flushMicrotasks();
 
     const boardFetches = harness.fetchCalls.filter(({ url }) => url === "/api/board");
-    assert.equal(boardFetches.length, 2);
-    assert.equal(boardFetches[1].options.headers["If-None-Match"], "ETAG-OLD");
+    assert.equal(boardFetches.length, 3);
+    assert.equal(boardFetches[1].options.headers["If-None-Match"], "ETAG-NEW");
+    assert.equal(boardFetches[2].options.headers["If-None-Match"], "ETAG-NEW");
     assert.equal(client.needsReconnectRefresh, false);
     assert.equal(client.staleStatus, null);
     assert.equal(client.etag, "ETAG-NEW");

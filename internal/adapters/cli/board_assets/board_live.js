@@ -36,6 +36,7 @@
       this.refreshPromise = null;
       this.refreshQueued = false;
       this.listenersBound = false;
+      this.sseConnectionEstablished = false;
       this.etag = options.etag || "";
       this.lastSuccessfulRefreshAt = null;
       this.staleStatus = null;
@@ -115,6 +116,7 @@
       this.eventSource = es;
       this.sseConnected = false;
       let refreshedOnOpen = false;
+      let catchUpStarted = false;
       let reconnecting = this.needsReconnectRefresh;
 
       const markStreamHealthy = () => {
@@ -122,6 +124,7 @@
           return false;
         }
         this.sseConnected = true;
+        this.sseConnectionEstablished = true;
         if (!this.needsReconnectRefresh) {
           this.clearTimer();
           this.clearStale();
@@ -131,17 +134,21 @@
       };
 
       const onOpen = () => {
+        const firstConnection = !this.sseConnectionEstablished;
         if (!markStreamHealthy()) {
           return;
         }
-        refreshedOnOpen = reconnecting || this.needsReconnectRefresh;
+        const shouldCatchUp = !catchUpStarted && (firstConnection || reconnecting || this.needsReconnectRefresh);
+        catchUpStarted = shouldCatchUp;
+        refreshedOnOpen = shouldCatchUp;
         reconnecting = false;
-        if (refreshedOnOpen) {
+        if (shouldCatchUp) {
           this.refresh(true);
         }
       };
 
       const onReady = (event) => {
+        const firstConnection = !this.sseConnectionEstablished;
         if (!markStreamHealthy()) {
           return;
         }
@@ -150,9 +157,17 @@
         if (watermark) {
           this.lastWatermark = watermark;
         }
-        // The ready watermark was captured before open started its catch-up.
-        const shouldRefresh = !refreshedOnOpen && (watermarkChanged || reconnecting ||
-          (this.needsReconnectRefresh && this.timer === null && !this.refreshPromise));
+        let shouldRefresh = false;
+        if (!catchUpStarted && (firstConnection || reconnecting || this.needsReconnectRefresh)) {
+          catchUpStarted = true;
+          refreshedOnOpen = true;
+          reconnecting = false;
+          shouldRefresh = true;
+        } else {
+          // The ready watermark was captured before open started its catch-up.
+          shouldRefresh = !refreshedOnOpen && (watermarkChanged || reconnecting ||
+            (this.needsReconnectRefresh && this.timer === null && !this.refreshPromise));
+        }
         refreshedOnOpen = false;
         reconnecting = false;
         if (shouldRefresh) {
@@ -176,6 +191,7 @@
           return;
         }
         this.sseConnected = false;
+        catchUpStarted = false;
         reconnecting = true;
         this.needsReconnectRefresh = true;
         if (es.readyState === 2) {
@@ -219,6 +235,7 @@
         return;
       }
       this.isHidden = false;
+      this.needsReconnectRefresh = true;
       this.connectEvents();
       this.refresh(true);
     };
