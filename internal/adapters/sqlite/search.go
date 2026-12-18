@@ -351,11 +351,11 @@ func searchCursorError(err error) error {
 }
 
 func searchCorrupt(cause error) error {
-	return domain.WrapError(cause, domain.CodeStorageCorrupt, "stored search data is invalid", false)
+	return wrapProjectionCorrupt(cause, "stored search data is invalid")
 }
 
 func searchCorruptField(cause error, field, code string) error {
-	return domain.WrapError(cause, domain.CodeStorageCorrupt, "stored search data is invalid", false,
+	return wrapProjectionCorrupt(cause, "stored search data is invalid",
 		domain.Detail{Field: field, Code: code})
 }
 

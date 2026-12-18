@@ -855,7 +855,7 @@ func loadWorkContextWarnings(ctx context.Context, query Queryer, issueID string)
 }
 
 func workContextCorrupt(cause error) error {
-	return domain.WrapError(cause, domain.CodeStorageCorrupt, "stored work context projection is invalid", false)
+	return wrapProjectionCorrupt(cause, "stored work context projection is invalid")
 }
 
 var _ ports.WorkContextRepository = (*WorkContextRepository)(nil)

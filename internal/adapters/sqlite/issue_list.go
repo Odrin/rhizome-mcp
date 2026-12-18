@@ -314,7 +314,7 @@ func countIssuesByEffectiveStatus(ctx context.Context, query Queryer, now time.T
 		var effectiveStatus string
 		var count int64
 		if err := rows.Scan(&effectiveStatus, &count); err != nil {
-			return nil, domain.WrapError(err, domain.CodeStorageCorrupt, "stored effective status count is invalid", false)
+			return nil, wrapProjectionCorrupt(err, "stored effective status count is invalid")
 		}
 		result = append(result, domain.EffectiveStatusCount{EffectiveStatus: domain.EffectiveStatus(effectiveStatus), Count: count})
 	}
@@ -349,7 +349,7 @@ func scanIssueListProjectionRow(scanner labelScanner) (issueListRow, error) {
 		if err == sql.ErrNoRows {
 			return issueListRow{}, err
 		}
-		return issueListRow{}, domain.WrapError(err, domain.CodeStorageCorrupt, "stored issue projection is invalid", false)
+		return issueListRow{}, wrapProjectionCorrupt(err, "stored issue projection is invalid")
 	}
 	issue, err := parseIssueProjectionColumns(id, sequenceNo, issueType, title, description, acceptanceCriteria,
 		parentID, blockedReason, status, priority, version, createdBySessionID, createdAt, updatedAt,
@@ -396,7 +396,7 @@ func loadIssueListLabels(ctx context.Context, query Queryer, items []domain.Issu
 		var issueID, id, name, createdAt string
 		var description sql.NullString
 		if err := rows.Scan(&issueID, &id, &name, &description, &createdAt); err != nil {
-			return domain.WrapError(err, domain.CodeStorageCorrupt, "stored issue label projection is invalid", false)
+			return wrapProjectionCorrupt(err, "stored issue label projection is invalid")
 		}
 		displayName, normalizedName, err := domain.NormalizeLabelName(name)
 		if err != nil {

@@ -50,6 +50,7 @@ func (repository *DecisionRepository) RecordDecision(ctx context.Context, comman
 	now := command.OccurredAt.UTC()
 	var result domain.RecordDecisionResult
 	err = repository.transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
+		result = domain.RecordDecisionResult{}
 		tx := uow.(unitOfWork).executor()
 		var issueID *string
 		if input.IssueID != nil {
@@ -301,7 +302,7 @@ func validateStoredDecisionText(field, value string, maximum int, required bool)
 }
 
 func corruptDecision(cause error) error {
-	return domain.WrapError(cause, domain.CodeStorageCorrupt, "stored decision is invalid", false)
+	return wrapProjectionCorrupt(cause, "stored decision is invalid")
 }
 
 func corruptDecisionField(cause error, field, code string) error {

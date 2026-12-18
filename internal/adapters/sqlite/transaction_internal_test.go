@@ -70,6 +70,102 @@ func TestTransactionReadSnapshotPanicRollsBackAndPoolUsable(t *testing.T) {
 	}
 }
 
+func TestCloseWaitsForReadSnapshotAndRejectsSelfClose(t *testing.T) {
+	db := openTestDBWithoutCleanup(t, Options{})
+	db.pool.SetMaxOpenConns(1)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	selfCloseResult := make(chan error, 1)
+	snapshotDone := make(chan error, 1)
+	go func() {
+		snapshotDone <- db.readSnapshot(context.Background(), func(ctx context.Context, _ Queryer) error {
+			close(entered)
+			selfCloseResult <- db.Close(ctx)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+
+	select {
+	case err := <-selfCloseResult:
+		if err == nil || !strings.Contains(err.Error(), "cannot close SQLite database inside") {
+			t.Fatalf("Close() inside snapshot error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("nested snapshot self-close remained blocked")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- db.Close(context.Background()) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		db.mu.Lock()
+		closed := db.closed
+		db.mu.Unlock()
+		if closed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Close did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned while snapshot was active: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	if err := <-snapshotDone; err != nil {
+		t.Fatalf("snapshot Read() error = %v", err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+}
+
+func TestCloseRejectsNestedCallbacksAcrossDatabases(t *testing.T) {
+	for _, outerWrite := range []bool{false, true} {
+		for _, innerWrite := range []bool{false, true} {
+			name := fmt.Sprintf("outer_write=%t/inner_write=%t", outerWrite, innerWrite)
+			t.Run(name, func(t *testing.T) {
+				outer := openTestDBWithoutCleanup(t, Options{})
+				inner := openTestDBWithoutCleanup(t, Options{})
+				done := make(chan error, 1)
+				go func() {
+					runInner := func(ctx context.Context) error {
+						if innerWrite {
+							return inner.Write(ctx, func(ctx context.Context, _ Executor) error { return outer.Close(ctx) })
+						}
+						return inner.Read(ctx, func(ctx context.Context, _ Queryer) error { return outer.Close(ctx) })
+					}
+					if outerWrite {
+						done <- outer.Write(context.Background(), func(ctx context.Context, _ Executor) error { return runInner(ctx) })
+					} else {
+						done <- outer.Read(context.Background(), func(ctx context.Context, _ Queryer) error { return runInner(ctx) })
+					}
+				}()
+				select {
+				case err := <-done:
+					if err == nil || !strings.Contains(err.Error(), "cannot close SQLite database inside") {
+						t.Fatalf("nested Close() error = %v", err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("nested Close() deadlocked")
+				}
+				if err := outer.Close(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if err := inner.Close(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}
+
 func TestTransactionCancellationRetainsRollbackFailure(t *testing.T) {
 	for _, primary := range []error{context.Canceled, context.DeadlineExceeded} {
 		for _, read := range []bool{false, true} {

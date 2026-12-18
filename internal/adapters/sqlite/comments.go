@@ -82,6 +82,7 @@ func (repository *CommentRepository) AddComment(ctx context.Context, command por
 	now := command.OccurredAt.UTC()
 	var comment domain.Comment
 	err = repository.transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
+		comment = domain.Comment{}
 		if command.IdempotencyKey != "" {
 			requestHash, responseJSON, found, err := uow.LookupIdempotency(ctx, addCommentOperation, command.IdempotencyKey)
 			if err != nil {
@@ -219,7 +220,7 @@ func validateStoredCommentText(field, value string) error {
 }
 
 func corruptComment(cause error) error {
-	return domain.WrapError(cause, domain.CodeStorageCorrupt, "stored comment is invalid", false)
+	return wrapProjectionCorrupt(cause, "stored comment is invalid")
 }
 
 func corruptCommentField(cause error, field, code string) error {

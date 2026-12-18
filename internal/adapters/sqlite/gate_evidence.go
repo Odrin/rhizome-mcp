@@ -61,6 +61,8 @@ func (repository *AttemptRepository) SubmitGateEvidence(ctx context.Context, com
 	var result ports.SubmitGateEvidenceResult
 	var leaseExpired bool
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.SubmitGateEvidenceResult{}
+		leaseExpired = false
 		if command.IdempotencyKey != "" {
 			var savedHash []byte
 			var savedResponse string

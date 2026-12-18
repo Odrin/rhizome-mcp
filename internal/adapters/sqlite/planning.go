@@ -68,6 +68,7 @@ func (repository *PlanningRepository) ApplyIssuePlan(ctx context.Context, comman
 	}
 	var result ports.ApplyIssuePlanResult
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.ApplyIssuePlanResult{}
 		var savedHash []byte
 		var savedResponse string
 		err := tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records

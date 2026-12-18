@@ -95,7 +95,7 @@ func (repository *GraphRepository) LoadGraph(ctx context.Context, command ports.
 			var edge domain.GraphEdge
 			if err := rows.Scan(&edge.SourceIssueID, &edge.TargetIssueID, &edge.Type); err != nil {
 				rows.Close()
-				return domain.WrapError(err, domain.CodeStorageCorrupt, "stored graph relation is invalid", false)
+				return wrapProjectionCorrupt(err, "stored graph relation is invalid")
 			}
 			result.Edges = append(result.Edges, edge)
 			graphRowsRead(command.Stats, 1)
@@ -120,7 +120,7 @@ func (repository *GraphRepository) LoadGraph(ctx context.Context, command ports.
 			var edge domain.GraphEdge
 			edge.Type = "contains"
 			if err := rows.Scan(&edge.SourceIssueID, &edge.TargetIssueID); err != nil {
-				return domain.WrapError(err, domain.CodeStorageCorrupt, "stored graph hierarchy is invalid", false)
+				return wrapProjectionCorrupt(err, "stored graph hierarchy is invalid")
 			}
 			result.Edges = append(result.Edges, edge)
 			graphRowsRead(command.Stats, 1)

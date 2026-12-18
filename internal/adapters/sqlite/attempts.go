@@ -249,6 +249,8 @@ func (repository *AttemptRepository) ClaimIssue(ctx context.Context, command por
 	var result ports.ClaimIssueResult
 	var replayAttemptNotActive bool
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.ClaimIssueResult{}
+		replayAttemptNotActive = false
 		if command.IdempotencyKey != "" {
 			var savedHash []byte
 			var savedResponse string
@@ -453,6 +455,8 @@ func (repository *AttemptRepository) RenewAttempt(ctx context.Context, command p
 	var result ports.RenewAttemptResult
 	var leaseExpired bool
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.RenewAttemptResult{}
+		leaseExpired = false
 		_, _, expired, err := authenticateActiveAttempt(ctx, tx, command.AttemptID, command.TokenHash, now, nil)
 		if err != nil {
 			return err
@@ -498,6 +502,7 @@ func (repository *AttemptRepository) ExpireAttempts(ctx context.Context, command
 	// ports.Transactor's retry-contract doc comment), and a count declared
 	// outside it would double-count across a retried attempt.
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.ExpireAttemptsResult{}
 		rows, err := tx.QueryContext(ctx, `SELECT id FROM work_attempts
 			WHERE status = 'active' AND lease_expires_at <= ? ORDER BY id ASC`, formatStorageTime(now))
 		if err != nil {
@@ -586,7 +591,7 @@ func listActiveAttemptsSnapshot(ctx context.Context, query Queryer, now time.Tim
 			sessionID, agentLabel                                   sql.NullString
 		)
 		if err := rows.Scan(&id, &issueID, &sequenceNo, &title, &kindText, &sessionID, &agentLabel, &startedAt, &leaseExpiresAt); err != nil {
-			return domain.ActiveAttemptList{}, domain.WrapError(err, domain.CodeStorageCorrupt, "stored active attempt projection is invalid", false)
+			return domain.ActiveAttemptList{}, wrapProjectionCorrupt(err, "stored active attempt projection is invalid")
 		}
 		started, err := parseIssueTimestamp("started_at", startedAt)
 		if err != nil {
@@ -673,6 +678,8 @@ func (repository *AttemptRepository) SaveAttemptNote(ctx context.Context, comman
 	var result ports.SaveAttemptNoteResult
 	var leaseExpired bool
 	err = repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.SaveAttemptNoteResult{}
+		leaseExpired = false
 		if command.IdempotencyKey != "" {
 			var savedHash []byte
 			var savedResponse string
@@ -838,6 +845,8 @@ func (repository *AttemptRepository) ReserveResources(ctx context.Context, comma
 	var result ports.ReserveResourcesResult
 	var leaseExpired bool
 	writeErr := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.ReserveResourcesResult{}
+		leaseExpired = false
 		if command.IdempotencyKey != "" {
 			var savedHash []byte
 			var savedResponse string
@@ -939,6 +948,8 @@ func (repository *AttemptRepository) ReleaseResources(ctx context.Context, comma
 	var result ports.ReleaseResourcesResult
 	var leaseExpired bool
 	writeErr := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.ReleaseResourcesResult{}
+		leaseExpired = false
 		if command.IdempotencyKey != "" {
 			var savedHash []byte
 			var savedResponse string
@@ -1231,6 +1242,9 @@ func (repository *AttemptRepository) FinishAttempt(ctx context.Context, command 
 	var leaseExpired bool
 	var staleReviewTargetErr error
 	err = repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.FinishAttemptResult{}
+		leaseExpired = false
+		staleReviewTargetErr = nil
 		if command.IdempotencyKey != "" {
 			saved, found, err := lookupFinishedAttempt(ctx, tx, command.IdempotencyKey, command.RequestHash)
 			if err != nil {
@@ -1587,6 +1601,7 @@ func (repository *AttemptRepository) ForceReleaseAttempt(ctx context.Context, co
 	timestamp := formatStorageTime(now)
 	var result ports.ForceReleaseAttemptResult
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.ForceReleaseAttemptResult{}
 		var issueID, status string
 		err := tx.QueryRowContext(ctx, `SELECT issue_id, status FROM work_attempts WHERE id = ?`, command.AttemptID).Scan(&issueID, &status)
 		if errors.Is(err, sql.ErrNoRows) {

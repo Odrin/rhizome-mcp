@@ -51,6 +51,24 @@ func configurationError(cause error, message string) error {
 	return domain.WrapError(cause, domain.CodeStorageConfiguration, message, false)
 }
 
+func wrapProjectionCorrupt(cause error, message string, details ...domain.Detail) error {
+	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return cause
+	}
+	var domainErr *domain.Error
+	if errors.As(cause, &domainErr) {
+		switch domainErr.Code {
+		case domain.CodeStorageBusy, domain.CodeStorageUnavailable, domain.CodeStorageConfiguration,
+			domain.CodeStorageConstraint, domain.CodeStorageMigration, domain.CodeStorageFailure:
+			return cause
+		}
+	}
+	if _, ok := sqliteCode(cause); ok {
+		return cause
+	}
+	return domain.WrapError(cause, domain.CodeStorageCorrupt, message, false, details...)
+}
+
 func sqliteCode(err error) (int, bool) {
 	var sqliteErr *moderncsqlite.Error
 	if !errors.As(err, &sqliteErr) {

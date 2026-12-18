@@ -223,6 +223,60 @@ func TestFinishAttemptIdempotentReplayAndConflict(t *testing.T) {
 	}
 }
 
+func TestFinishAttemptRejectsBlankSummaryWithoutMutation(t *testing.T) {
+	for _, summary := range []string{"", " \t\n"} {
+		t.Run(fmt.Sprintf("%q", summary), func(t *testing.T) {
+			fixture := newAttemptTestFixture(t, "finish-blank-summary")
+			defer fixture.close()
+			issue := createAttemptIssue(t, fixture, "finish blank summary", domain.StatusReady)
+			claim, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			repository, err := sqlite.NewAttemptRepository(fixture.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var initialEvents int
+			if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+				return query.QueryRowContext(ctx, `SELECT count(*) FROM issue_events WHERE issue_id = ?`, issue.ID).Scan(&initialEvents)
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			input := finishInput(claim, domain.AttemptOutcomeCompleted)
+			input.TargetIssueStatus = statusPointer(domain.StatusDone)
+			input.ResultSummary = summary
+			if _, err := fixture.attempts.FinishAttempt(fixture.ctx, input); !errors.Is(err, &domain.Error{Code: domain.CodeInvalidArgument}) {
+				t.Fatalf("application FinishAttempt = %v, want INVALID_ARGUMENT", err)
+			}
+			tokenHash := sha256.Sum256([]byte(claim.LeaseToken))
+			if _, err := repository.FinishAttempt(fixture.ctx, ports.FinishAttemptCommand{
+				AttemptID: claim.Attempt.ID, TokenHash: tokenHash[:], Input: input, OccurredAt: fixture.clock.Now(),
+			}); !errors.Is(err, &domain.Error{Code: domain.CodeInvalidArgument}) {
+				t.Fatalf("repository FinishAttempt = %v, want INVALID_ARGUMENT", err)
+			}
+
+			var status string
+			var finishedAt, resultSummary sql.NullString
+			var events int
+			if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+				if err := query.QueryRowContext(ctx, `SELECT status, finished_at, result_summary FROM work_attempts WHERE id = ?`, claim.Attempt.ID).
+					Scan(&status, &finishedAt, &resultSummary); err != nil {
+					return err
+				}
+				return query.QueryRowContext(ctx, `SELECT count(*) FROM issue_events WHERE issue_id = ?`, issue.ID).Scan(&events)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if status != string(domain.AttemptStatusActive) || finishedAt.Valid || resultSummary.Valid || events != initialEvents {
+				t.Fatalf("attempt changed: status=%q finished_at=%v result_summary=%v events=%d, initially %d",
+					status, finishedAt, resultSummary, events, initialEvents)
+			}
+		})
+	}
+}
+
 func TestFinishAttemptIdempotentReplaySurvivesReopen(t *testing.T) {
 	fixture := newAttemptTestFixture(t, "finish-reopen")
 	defer fixture.close()
@@ -2581,11 +2635,15 @@ type attemptTestFixture struct {
 }
 
 func newAttemptTestFixture(t *testing.T, name string) *attemptTestFixture {
+	return newAttemptTestFixtureWithOptions(t, name, sqlite.Options{})
+}
+
+func newAttemptTestFixtureWithOptions(t *testing.T, name string, options sqlite.Options) *attemptTestFixture {
 	t.Helper()
 	ctx := context.Background()
 	source := clock.NewFakeClock(time.Date(2026, 7, 14, 12, 0, 0, 0, time.UTC))
 	path := filepath.Join(t.TempDir(), name+".db")
-	db, err := sqlite.Open(ctx, path, sqlite.Options{})
+	db, err := sqlite.Open(ctx, path, options)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -57,8 +57,12 @@ type DB struct {
 	retry           retryPolicy
 	path            string
 	writerAdmission chan struct{}
-	mu              sync.RWMutex
+	mu              sync.Mutex
 	closed          bool
+	active          int
+	closeDone       chan struct{}
+	closeIdle       chan struct{}
+	closeErr        error
 }
 
 // Open opens path, configures every pooled connection, and verifies the
@@ -178,18 +182,19 @@ func (db *DB) verify(ctx context.Context) error {
 
 // Backup creates a new database file with VACUUM INTO after a controlled WAL
 // checkpoint, validating the requested output path before starting.
-func (db *DB) Backup(ctx context.Context, output string) (string, error) {
+func (db *DB) Backup(ctx context.Context, output string) (retPath string, retErr error) {
 	if db == nil {
 		return "", configurationError(errors.New("SQLite database is not open"), "SQLite database is not open")
 	}
-	db.mu.RLock()
-	defer db.mu.RUnlock()
-	if db.closed || db.pool == nil {
-		return "", configurationError(errors.New("SQLite database is not open"), "SQLite database is not open")
-	}
-	if err := ctx.Err(); err != nil {
+	if err := db.beginOperation(ctx); err != nil {
 		return "", err
 	}
+	defer db.endOperation()
+	parent, _ := ctx.Value(readContextKey{}).(*readScope)
+	scope := &readScope{db: db, parent: parent}
+	scope.active.Store(true)
+	defer scope.active.Store(false)
+	ctx = context.WithValue(ctx, readContextKey{}, scope)
 	absOutput, err := db.validateBackupOutput(ctx, output)
 	if err != nil {
 		return "", err
@@ -199,8 +204,8 @@ func (db *DB) Backup(ctx context.Context, output string) (string, error) {
 		return "", err
 	}
 	defer func() {
-		if tempOutput != "" {
-			_ = os.Remove(tempOutput)
+		if cleanupErr := os.RemoveAll(filepath.Dir(tempOutput)); cleanupErr != nil {
+			retErr = errors.Join(retErr, configurationError(cleanupErr, "cannot clean backup staging"))
 		}
 	}()
 	conn, err := db.pool.Conn(ctx)
@@ -218,10 +223,6 @@ func (db *DB) Backup(ctx context.Context, output string) (string, error) {
 	if err := os.Link(tempOutput, absOutput); err != nil {
 		return "", configurationError(err, "backup output path could not be created")
 	}
-	if err := os.Remove(tempOutput); err != nil {
-		return "", configurationError(err, "cannot finalize backup output")
-	}
-	tempOutput = ""
 	return absOutput, nil
 }
 
@@ -288,19 +289,46 @@ func (db *DB) validateBackupOutput(ctx context.Context, output string) (string, 
 }
 
 func prepareBackupTemp(output string) (string, error) {
-	temp, err := os.CreateTemp(filepath.Dir(output), ".rhizome-backup-*")
+	stagingDir, err := os.MkdirTemp(filepath.Dir(output), ".rhizome-backup-*")
 	if err != nil {
 		return "", configurationError(err, "cannot create backup output")
 	}
-	path := temp.Name()
-	if err := temp.Close(); err != nil {
-		_ = os.Remove(path)
-		return "", configurationError(err, "cannot create backup output")
+	tempOutput := filepath.Join(stagingDir, "backup.db")
+	if _, err := os.Lstat(tempOutput); err == nil {
+		return "", configurationError(errors.Join(errors.New("backup staging file unexpectedly exists"), os.RemoveAll(stagingDir)), "cannot create backup output")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", configurationError(errors.Join(err, os.RemoveAll(stagingDir)), "cannot create backup output")
 	}
-	if err := os.Remove(path); err != nil {
-		return "", configurationError(err, "cannot create backup output")
+	return tempOutput, nil
+}
+
+func (db *DB) beginOperation(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("context must not be nil")
 	}
-	return path, nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if db.closed || db.pool == nil {
+		return configurationError(errors.New("SQLite database is not open"), "SQLite database is not open")
+	}
+	db.active++
+	return nil
+}
+
+func (db *DB) endOperation() {
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	db.active--
+	if db.closeIdle != nil && db.active == 0 {
+		close(db.closeIdle)
+		db.closeIdle = nil
+	}
 }
 
 // Close attempts a passive WAL checkpoint and always closes the pool. Any
@@ -309,16 +337,61 @@ func (db *DB) Close(ctx context.Context) error {
 	if db == nil {
 		return nil
 	}
-	if scope, ok := ctx.Value(writeContextKey{}).(*writeScope); ok && scope.db == db && scope.active.Load() {
-		return errors.New("cannot close SQLite database inside its write callback")
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for scope, _ := ctx.Value(writeContextKey{}).(*writeScope); scope != nil; scope = scope.parent {
+		if scope.db == db && scope.active.Load() {
+			return errors.New("cannot close SQLite database inside its write callback")
+		}
+	}
+	for scope, _ := ctx.Value(readContextKey{}).(*readScope); scope != nil; scope = scope.parent {
+		if scope.db == db && scope.active.Load() {
+			return errors.New("cannot close SQLite database inside its read callback")
+		}
 	}
 	db.mu.Lock()
-	defer db.mu.Unlock()
-	if db.closed || db.pool == nil {
-		return nil
+	if db.closeDone != nil {
+		done := db.closeDone
+		db.mu.Unlock()
+		<-done
+		db.mu.Lock()
+		err := db.closeErr
+		db.mu.Unlock()
+		return TranslateError(err)
 	}
 	db.closed = true
+	db.closeDone = make(chan struct{})
+	done := db.closeDone
+	var idle chan struct{}
+	if db.active == 0 {
+		idle = make(chan struct{})
+		close(idle)
+	} else {
+		idle = make(chan struct{})
+		db.closeIdle = idle
+	}
+	db.mu.Unlock()
+	<-idle
+
+	if db.pool == nil {
+		db.mu.Lock()
+		db.closeErr = nil
+		close(done)
+		db.mu.Unlock()
+		return nil
+	}
 	_, checkpointErr := db.pool.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
 	closeErr := db.pool.Close()
-	return TranslateError(errors.Join(checkpointErr, closeErr))
+	closeResult := TranslateError(errors.Join(checkpointErr, closeErr))
+	db.mu.Lock()
+	db.closeErr = closeResult
+	close(done)
+	db.mu.Unlock()
+	if ctx != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return TranslateError(errors.Join(ctxErr, closeResult))
+		}
+	}
+	return closeResult
 }

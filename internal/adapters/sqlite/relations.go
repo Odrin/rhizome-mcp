@@ -81,6 +81,7 @@ func (repository *RelationRepository) ManageIssueRelation(ctx context.Context, c
 	now := command.OccurredAt.UTC()
 	var result ports.ManageIssueRelationResult
 	err := repository.transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
+		result = ports.ManageIssueRelationResult{}
 		if command.IdempotencyKey != "" {
 			requestHash, responseJSON, found, err := uow.LookupIdempotency(ctx, manageIssueRelationOperation, command.IdempotencyKey)
 			if err != nil {

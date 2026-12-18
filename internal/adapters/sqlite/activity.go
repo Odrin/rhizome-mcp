@@ -1127,11 +1127,11 @@ func activityCursorError(err error) error {
 }
 
 func activityCorrupt(cause error) error {
-	return domain.WrapError(cause, domain.CodeStorageCorrupt, "stored activity projection is invalid", false)
+	return wrapProjectionCorrupt(cause, "stored activity projection is invalid")
 }
 
 func activityCorruptField(cause error, field, code string) error {
-	return domain.WrapError(cause, domain.CodeStorageCorrupt, "stored activity projection is invalid", false,
+	return wrapProjectionCorrupt(cause, "stored activity projection is invalid",
 		domain.Detail{Field: field, Code: code})
 }
 

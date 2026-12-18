@@ -116,6 +116,7 @@ func CheckIssueTimestamps(ctx context.Context, query Queryer) (IssueTimestampRep
 func (db *DB) NormalizeIssueTimestamps(ctx context.Context) (int, error) {
 	var normalized int
 	err := db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		normalized = 0
 		type repair struct{ id, field, value string }
 		repairs := []repair{}
 		if err := scanIssueTimestamps(ctx, tx, func(id string, sequenceNo int64, field, value string) error {

@@ -33,9 +33,17 @@ type retryPolicy struct {
 type timerSleeper struct{}
 
 type writeContextKey struct{}
+type readContextKey struct{}
 
 type writeScope struct {
 	db     *DB
+	parent *writeScope
+	active atomic.Bool
+}
+
+type readScope struct {
+	db     *DB
+	parent *readScope
 	active atomic.Bool
 }
 
@@ -82,9 +90,18 @@ func (db *DB) Write(ctx context.Context, fn func(context.Context, Executor) erro
 	if fn == nil {
 		return errors.New("SQLite write callback must not be nil")
 	}
-	if scope, ok := ctx.Value(writeContextKey{}).(*writeScope); ok && scope.db == db && scope.active.Load() {
-		return errors.New("nested SQLite write on the same database is not supported")
+	if ctx == nil {
+		return errors.New("context must not be nil")
 	}
+	for scope, _ := ctx.Value(writeContextKey{}).(*writeScope); scope != nil; scope = scope.parent {
+		if scope.db == db && scope.active.Load() {
+			return errors.New("nested SQLite write on the same database is not supported")
+		}
+	}
+	if err := db.beginOperation(ctx); err != nil {
+		return err
+	}
+	defer db.endOperation()
 	for attempt := 0; ; attempt++ {
 		err := db.writeOnce(ctx, fn)
 		if err == nil {
@@ -110,15 +127,26 @@ func (db *DB) Read(ctx context.Context, fn func(context.Context, Queryer) error)
 	if fn == nil {
 		return errors.New("SQLite read callback must not be nil")
 	}
-	if err := ctx.Err(); err != nil {
+	if ctx == nil {
+		return errors.New("context must not be nil")
+	}
+	if err := db.beginOperation(ctx); err != nil {
 		return err
 	}
+	defer db.endOperation()
 	conn, err := db.pool.Conn(ctx)
 	if err != nil {
 		return TranslateError(err)
 	}
 	defer conn.Close()
-	return TranslateError(fn(ctx, conn))
+	parent, _ := ctx.Value(readContextKey{}).(*readScope)
+	scope := &readScope{db: db, parent: parent}
+	scope.active.Store(true)
+	callbackErr := func() error {
+		defer scope.active.Store(false)
+		return fn(context.WithValue(ctx, readContextKey{}, scope), conn)
+	}()
+	return TranslateError(callbackErr)
 }
 
 // readSnapshot executes fn in one deferred read transaction so all of its
@@ -130,9 +158,13 @@ func (db *DB) readSnapshot(ctx context.Context, fn func(context.Context, Queryer
 	if fn == nil {
 		return errors.New("SQLite read callback must not be nil")
 	}
-	if err := ctx.Err(); err != nil {
+	if ctx == nil {
+		return errors.New("context must not be nil")
+	}
+	if err := db.beginOperation(ctx); err != nil {
 		return err
 	}
+	defer db.endOperation()
 	conn, err := db.pool.Conn(ctx)
 	if err != nil {
 		return TranslateError(err)
@@ -152,7 +184,14 @@ func (db *DB) readSnapshot(ctx context.Context, fn func(context.Context, Queryer
 		}
 		retErr = TranslateError(retErr)
 	}()
-	if err := fn(ctx, conn); err != nil {
+	parent, _ := ctx.Value(readContextKey{}).(*readScope)
+	scope := &readScope{db: db, parent: parent}
+	scope.active.Store(true)
+	callbackErr := func() error {
+		defer scope.active.Store(false)
+		return fn(context.WithValue(ctx, readContextKey{}, scope), conn)
+	}()
+	if err := callbackErr; err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
@@ -193,7 +232,8 @@ func (db *DB) writeOnce(ctx context.Context, fn func(context.Context, Executor) 
 			retErr = errors.Join(retErr, &rollbackFailure{err: rollbackErr})
 		}
 	}()
-	scope := &writeScope{db: db}
+	parent, _ := ctx.Value(writeContextKey{}).(*writeScope)
+	scope := &writeScope{db: db, parent: parent}
 	scope.active.Store(true)
 	callbackErr := func() error {
 		defer scope.active.Store(false)

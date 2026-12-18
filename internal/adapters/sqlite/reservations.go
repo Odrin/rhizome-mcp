@@ -149,6 +149,7 @@ func (repository *ReservationRepository) AcquireReservations(ctx context.Context
 	now := command.OccurredAt.UTC()
 	var reservations []domain.Reservation
 	err = repository.transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
+		reservations = nil
 		if command.IdempotencyKey != "" {
 			requestHash, responseJSON, found, err := uow.LookupIdempotency(ctx, acquireReservationsOperation, command.IdempotencyKey)
 			if err != nil {
@@ -332,6 +333,7 @@ func (repository *ReservationRepository) ReleaseReservation(ctx context.Context,
 	now := command.OccurredAt.UTC()
 	var reservation domain.Reservation
 	err := repository.transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
+		reservation = domain.Reservation{}
 		tx := uow.(unitOfWork).executor()
 		row, err := loadReservationByID(ctx, tx, command.ID)
 		if err != nil {

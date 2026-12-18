@@ -78,6 +78,7 @@ func (repository *IssueRepository) CreateIssue(ctx context.Context, command port
 	timestamp := formatStorageTime(now)
 	var issue domain.Issue
 	err = repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		issue = domain.Issue{}
 		if command.IdempotencyKey != "" {
 			var savedHash []byte
 			var savedResponse string
@@ -286,6 +287,7 @@ func (repository *IssueRepository) UpdateIssue(ctx context.Context, command port
 	now := command.UpdatedAt.UTC()
 	timestamp := formatStorageTime(now)
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.UpdateIssueResult{}
 		if command.IdempotencyKey != "" {
 			var savedHash []byte
 			var savedResponse string
@@ -471,6 +473,7 @@ func (repository *IssueRepository) ArchiveIssue(ctx context.Context, command por
 	now := command.ArchivedAt.UTC()
 	timestamp := formatStorageTime(now)
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.ArchiveIssueResult{}
 		if command.IdempotencyKey != "" {
 			var savedHash []byte
 			var savedResponse string
@@ -618,6 +621,7 @@ func (repository *IssueRepository) UnarchiveIssue(ctx context.Context, command p
 	now := command.UnarchivedAt.UTC()
 	timestamp := formatStorageTime(now)
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.UnarchiveIssueResult{}
 		if command.IdempotencyKey != "" {
 			var savedHash []byte
 			var savedResponse string
@@ -786,7 +790,7 @@ func scanIssueProjection(row *sql.Row) (domain.Issue, error) {
 		&status, &priority, &createdAt, &updatedAt,
 	); err != nil {
 		if err != sql.ErrNoRows {
-			return domain.Issue{}, domain.WrapError(err, domain.CodeStorageCorrupt, "stored issue projection is invalid", false)
+			return domain.Issue{}, wrapProjectionCorrupt(err, "stored issue projection is invalid")
 		}
 		return domain.Issue{}, err
 	}
@@ -974,7 +978,7 @@ func parseNullableIssueProjectionTimestamp(issueID string, sequenceNo int64, fie
 }
 
 func corruptIssueProjection(cause error) error {
-	return domain.WrapError(cause, domain.CodeStorageCorrupt, "stored issue projection is invalid", false)
+	return wrapProjectionCorrupt(cause, "stored issue projection is invalid")
 }
 
 type issueCreatedPayload struct {

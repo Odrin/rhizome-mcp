@@ -311,6 +311,7 @@ func (repository *ProjectRepository) ApplyLogicalProjectImport(ctx context.Conte
 	result := domain.LogicalProjectImportApplyResult{Counts: plan.DryRun.Counts}
 
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = domain.LogicalProjectImportApplyResult{Counts: plan.DryRun.Counts}
 		if _, err := tx.ExecContext(ctx, "PRAGMA defer_foreign_keys = ON"); err != nil {
 			return err
 		}
@@ -2389,11 +2390,11 @@ func formatLogicalProjectTimestamp(value time.Time) string {
 
 func corruptLogicalProjectField(cause error, field, code string) error {
 	detail := domain.Detail{Field: field, Code: code}
-	return domain.WrapError(cause, domain.CodeStorageCorrupt, "stored logical project export is invalid", false, detail)
+	return wrapProjectionCorrupt(cause, "stored logical project export is invalid", detail)
 }
 
 func corruptLogicalProjectValue(cause error, field string) error {
-	return domain.WrapError(cause, domain.CodeStorageCorrupt, "stored logical project export is invalid", false, domain.Detail{Field: field, Code: "INVALID_VALUE"})
+	return wrapProjectionCorrupt(cause, "stored logical project export is invalid", domain.Detail{Field: field, Code: "INVALID_VALUE"})
 }
 
 func readProjectRow(ctx context.Context, query Queryer) (domain.Project, error) {
@@ -2486,7 +2487,7 @@ func corruptProjectTimestamp(cause error, field string) error {
 }
 
 func corruptProjectProjection(cause error) error {
-	return domain.WrapError(cause, domain.CodeStorageCorrupt, "stored project projection is invalid", false)
+	return wrapProjectionCorrupt(cause, "stored project projection is invalid")
 }
 
 var _ ports.ProjectRepository = (*ProjectRepository)(nil)

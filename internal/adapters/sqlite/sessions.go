@@ -79,6 +79,7 @@ func (repository *AgentSessionRepository) ResolveAndTouchAgentSessionHandle(ctx 
 	occurredAt := command.OccurredAt.UTC()
 	var sessionID string
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		sessionID = ""
 		session, err := loadAgentSessionByHandle(ctx, tx, hash[:])
 		if err != nil {
 			return err
@@ -113,6 +114,7 @@ func (repository *AgentSessionRepository) EndAgentSessionByHandle(ctx context.Co
 	occurredAt := command.OccurredAt.UTC()
 	var result domain.AgentSession
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = domain.AgentSession{}
 		session, err := loadAgentSessionByHandle(ctx, tx, hash[:])
 		if err != nil {
 			return err
@@ -150,6 +152,7 @@ func (repository *AgentSessionRepository) TouchAgentSession(ctx context.Context,
 	occurredAt := command.OccurredAt.UTC()
 	var result domain.AgentSession
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = domain.AgentSession{}
 		session, err := loadAgentSession(ctx, tx, command.SessionID)
 		if err != nil {
 			return err
@@ -183,6 +186,7 @@ func (repository *AgentSessionRepository) EndAgentSession(ctx context.Context, c
 	occurredAt := command.OccurredAt.UTC()
 	var result domain.AgentSession
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = domain.AgentSession{}
 		session, err := loadAgentSession(ctx, tx, command.SessionID)
 		if err != nil {
 			return err
@@ -361,9 +365,9 @@ func invalidSessionCommand(field, message string) error {
 func corruptSessionProjection(cause error) error {
 	var source *domain.Error
 	if errors.As(cause, &source) {
-		return domain.WrapError(cause, domain.CodeStorageCorrupt, "stored agent session projection is invalid", false, source.Details...)
+		return wrapProjectionCorrupt(cause, "stored agent session projection is invalid", source.Details...)
 	}
-	return domain.WrapError(cause, domain.CodeStorageCorrupt, "stored agent session projection is invalid", false)
+	return wrapProjectionCorrupt(cause, "stored agent session projection is invalid")
 }
 
 func nullableSessionString(value *string) any {

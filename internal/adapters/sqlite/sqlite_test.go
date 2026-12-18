@@ -4,14 +4,17 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +24,8 @@ import (
 	"rhizome-mcp/internal/ports"
 
 	moderncsqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+	"modernc.org/sqlite/vfs"
 )
 
 func TestDataSourceNameUsesValidFileURI(t *testing.T) {
@@ -882,6 +887,514 @@ func TestCloseCheckpointsAndCloses(t *testing.T) {
 		t.Fatal("pool remains usable after Close")
 	}
 }
+
+func TestCloseWaitsForActiveReadAndRejectsNewRead(t *testing.T) {
+	db := openTestDBWithoutCleanup(t, Options{})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	readDone := make(chan error, 1)
+	go func() {
+		readDone <- db.Read(context.Background(), func(context.Context, Queryer) error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- db.Close(context.Background()) }()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		db.mu.Lock()
+		closed := db.closed
+		db.mu.Unlock()
+		if closed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Close did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	callbackRan := false
+	err := db.Read(context.Background(), func(context.Context, Queryer) error {
+		callbackRan = true
+		return nil
+	})
+	if err == nil {
+		t.Fatal("Read() after Close started unexpectedly succeeded")
+	}
+	if callbackRan {
+		t.Fatal("Read callback ran after Close started")
+	}
+
+	close(release)
+	if err := <-readDone; err != nil {
+		t.Fatalf("active Read() error = %v", err)
+	}
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not finish after active Read returned")
+	}
+}
+
+func TestCloseRejectsSelfCloseFromReadCallback(t *testing.T) {
+	db := openTestDB(t, Options{})
+	err := db.Read(context.Background(), func(ctx context.Context, _ Queryer) error {
+		return db.Close(ctx)
+	})
+	if err == nil || !strings.Contains(err.Error(), "cannot close SQLite database inside") {
+		t.Fatalf("Close() inside Read() error = %v", err)
+	}
+	if err := db.Read(context.Background(), func(ctx context.Context, query Queryer) error {
+		var one int
+		return query.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+	}); err != nil {
+		t.Fatalf("Read() after callback self-close: %v", err)
+	}
+}
+
+func TestCloseWaitsForActiveWrite(t *testing.T) {
+	db := openTestDBWithoutCleanup(t, Options{})
+	entered, release := make(chan struct{}), make(chan struct{})
+	writeDone, closeDone := make(chan error, 1), make(chan error, 1)
+	go func() {
+		writeDone <- db.Write(context.Background(), func(context.Context, Executor) error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	go func() { closeDone <- db.Close(context.Background()) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		db.mu.Lock()
+		closed := db.closed
+		db.mu.Unlock()
+		if closed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Close did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned while Write was active: %v", err)
+	default:
+	}
+	close(release)
+	if err := <-writeDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConcurrentCloseWaitsForFirstPoolClose(t *testing.T) {
+	db := openTestDBWithoutCleanup(t, Options{})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	readDone := make(chan error, 1)
+	go func() {
+		readDone <- db.Read(context.Background(), func(context.Context, Queryer) error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+
+	first := make(chan error, 1)
+	second := make(chan error, 1)
+	go func() { first <- db.Close(context.Background()) }()
+	go func() { second <- db.Close(context.Background()) }()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		db.mu.Lock()
+		closed := db.closed
+		db.mu.Unlock()
+		if closed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Close did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	select {
+	case err := <-first:
+		t.Fatalf("first Close returned while Read was active: %v", err)
+	case err := <-second:
+		t.Fatalf("second Close returned while Read was active: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	for name, result := range map[string]<-chan error{"first": first, "second": second} {
+		select {
+		case err := <-result:
+			if err != nil {
+				t.Fatalf("%s Close() error = %v", name, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s Close did not finish", name)
+		}
+	}
+	if err := db.Close(context.Background()); err != nil {
+		t.Fatalf("idempotent Close() error = %v", err)
+	}
+}
+
+func TestBackupUsesPrivateStagingAndCleansIt(t *testing.T) {
+	db := openTestDB(t, Options{})
+	parent := t.TempDir()
+	output := filepath.Join(parent, "backup.db")
+
+	tempOutput, err := prepareBackupTemp(output)
+	if err != nil {
+		t.Fatalf("prepareBackupTemp() error = %v", err)
+	}
+	stagingDir := filepath.Dir(tempOutput)
+	if filepath.Base(tempOutput) != "backup.db" {
+		t.Fatalf("staging basename = %q, want backup.db", filepath.Base(tempOutput))
+	}
+	info, err := os.Stat(stagingDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
+		t.Fatalf("staging directory permissions = %o, want 700", info.Mode().Perm())
+	}
+	if _, err := os.Lstat(tempOutput); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fixed staging file should not exist before VACUUM INTO: %v", err)
+	}
+	if err := os.RemoveAll(stagingDir); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := db.Backup(context.Background(), output); err != nil {
+		t.Fatalf("Backup() error = %v", err)
+	}
+	matches, err := filepath.Glob(filepath.Join(parent, ".rhizome-backup-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("private backup staging remains after success: %v", matches)
+	}
+}
+
+func TestBackupCancellationCleansPrivateStaging(t *testing.T) {
+	db := openTestDB(t, Options{})
+	db.pool.SetMaxOpenConns(1)
+	held, err := db.pool.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	parent := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := db.Backup(ctx, filepath.Join(parent, "cancelled.db"))
+		done <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		matches, err := filepath.Glob(filepath.Join(parent, ".rhizome-backup-*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(matches) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("backup staging was not created")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	err = <-done
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Backup() cancellation error = %v, want context.Canceled", err)
+	}
+	matches, globErr := filepath.Glob(filepath.Join(parent, ".rhizome-backup-*"))
+	if globErr != nil {
+		t.Fatal(globErr)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("private backup staging remains after cancellation: %v", matches)
+	}
+}
+
+func TestCloseWaitsForActiveBackup(t *testing.T) {
+	db := openTestDBWithoutCleanup(t, Options{})
+	db.pool.SetMaxOpenConns(1)
+	held, err := db.pool.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	parent := t.TempDir()
+	backupDone, closeDone := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := db.Backup(context.Background(), filepath.Join(parent, "backup.db"))
+		backupDone <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for {
+		matches, err := filepath.Glob(filepath.Join(parent, ".rhizome-backup-*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(matches) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("backup staging was not created")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	go func() { closeDone <- db.Close(context.Background()) }()
+	deadline = time.Now().Add(time.Second)
+	for {
+		db.mu.Lock()
+		closed := db.closed
+		db.mu.Unlock()
+		if closed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Close did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case err := <-closeDone:
+		t.Fatalf("Close returned while Backup was active: %v", err)
+	default:
+	}
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-backupDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProjectionErrorsPreserveStorageFailures(t *testing.T) {
+	busy := obtainBusyError(t, filepath.Join(t.TempDir(), "projection-busy.db"))
+	ioErr := obtainReadIOError(t)
+	_, openErr := Open(context.Background(), t.TempDir(), Options{})
+	var unavailable *moderncsqlite.Error
+	if !errors.As(openErr, &unavailable) {
+		t.Fatalf("Open() error = %v, want underlying SQLite error", openErr)
+	}
+	wrappers := map[string]func(error) error{
+		"work context":   workContextCorrupt,
+		"activity":       activityCorrupt,
+		"activity field": func(err error) error { return activityCorruptField(err, "field", "INVALID") },
+		"search":         searchCorrupt,
+		"search field":   func(err error) error { return searchCorruptField(err, "field", "INVALID") },
+		"session":        corruptSessionProjection,
+		"comment":        corruptComment,
+		"decision":       corruptDecision,
+		"issue":          corruptIssueProjection,
+		"logical field":  func(err error) error { return corruptLogicalProjectField(err, "field", "INVALID") },
+		"logical value":  func(err error) error { return corruptLogicalProjectValue(err, "field") },
+		"project":        corruptProjectProjection,
+	}
+	for name, wrap := range wrappers {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name  string
+				cause error
+				code  string
+			}{
+				{name: "busy", cause: busy, code: domain.CodeStorageBusy},
+				{name: "io error", cause: ioErr, code: domain.CodeStorageUnavailable},
+				{name: "unavailable", cause: unavailable, code: domain.CodeStorageUnavailable},
+				{name: "invalid stored value", cause: errors.New("bad stored value"), code: domain.CodeStorageCorrupt},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					err := TranslateError(wrap(tc.cause))
+					assertDomainCode(t, err, tc.code)
+					if !errors.Is(err, tc.cause) {
+						t.Fatalf("error %v lost cause %v", err, tc.cause)
+					}
+				})
+			}
+			if !isLockContention(wrap(busy)) {
+				t.Fatal("SQLite busy error cannot trigger a transaction retry")
+			}
+			cancelled := fmt.Errorf("query failed: %w", context.Canceled)
+			err := wrap(cancelled)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("error %v lost cancellation", err)
+			}
+			var domainErr *domain.Error
+			if errors.As(err, &domainErr) && domainErr.Code == domain.CodeStorageCorrupt {
+				t.Fatalf("cancellation mislabeled as corruption: %v", err)
+			}
+		})
+	}
+}
+
+type failingSeekFS struct{ fs.FS }
+
+func (filesystem failingSeekFS) Open(name string) (fs.File, error) {
+	file, err := filesystem.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return failingSeekFile{File: file}, nil
+}
+
+type failingSeekFile struct{ fs.File }
+
+func (failingSeekFile) Seek(int64, int) (int64, error) {
+	return 0, errors.New("injected read failure")
+}
+
+func obtainReadIOError(t *testing.T) error {
+	t.Helper()
+	dir := t.TempDir()
+	seed, err := sql.Open("sqlite", filepath.Join(dir, "source.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seed.Exec("CREATE TABLE example (value TEXT)"); err != nil {
+		seed.Close()
+		t.Fatal(err)
+	}
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	name, filesystem, err := vfs.New(failingSeekFS{FS: os.DirFS(dir)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer filesystem.Close()
+	db, err := sql.Open("sqlite", "file:source.db?vfs="+name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var count int
+	err = db.QueryRow("SELECT count(*) FROM example").Scan(&count)
+	if code, ok := sqliteCode(err); !ok || code&0xff != sqlite3.SQLITE_IOERR {
+		t.Fatalf("read error = %v, want SQLITE_IOERR", err)
+	}
+	return err
+}
+
+func TestProjectionScanPreservesCancellation(t *testing.T) {
+	db := openTestDB(t, Options{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	row := db.pool.QueryRowContext(ctx, "SELECT 1")
+	if _, err := scanComment(row); !errors.Is(err, context.Canceled) || errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+		t.Fatalf("scanComment cancellation = %v", err)
+	}
+	row = db.pool.QueryRowContext(ctx, "SELECT 1")
+	if _, err := scanDecisionFromScanner(row); !errors.Is(err, context.Canceled) || errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+		t.Fatalf("scanDecision cancellation = %v", err)
+	}
+}
+
+func TestProjectionStorageErrorsAtQueryScanAndIteration(t *testing.T) {
+	busy := obtainBusyError(t, filepath.Join(t.TempDir(), "projection-boundaries.db"))
+	for _, testCase := range []struct {
+		name  string
+		cause error
+		code  string
+	}{
+		{name: "busy", cause: busy, code: domain.CodeStorageBusy},
+		{name: "io", cause: obtainReadIOError(t), code: domain.CodeStorageUnavailable},
+		{name: "canceled", cause: context.Canceled},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			check := func(boundary string, err error) {
+				t.Helper()
+				if !errors.Is(err, testCase.cause) || errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+					t.Fatalf("%s error = %v; lost cause or mislabeled as corruption", boundary, err)
+				}
+				if testCase.code != "" {
+					assertDomainCode(t, TranslateError(err), testCase.code)
+				}
+				if testCase.name == "busy" && !isLockContention(err) {
+					t.Fatalf("%s error cannot trigger a retry: %v", boundary, err)
+				}
+			}
+			_, err := scanDecisionFromScanner(projectionFaultScanner{cause: testCase.cause})
+			check("scan", err)
+			for _, iteration := range []bool{false, true} {
+				db := sql.OpenDB(projectionFaultConnector{cause: testCase.cause, iteration: iteration})
+				_, err := loadWorkContextRelations(context.Background(), db, "issue")
+				if closeErr := db.Close(); closeErr != nil {
+					t.Fatal(closeErr)
+				}
+				boundary := "query"
+				if iteration {
+					boundary = "iteration"
+				}
+				check(boundary, err)
+			}
+		})
+	}
+}
+
+type projectionFaultScanner struct{ cause error }
+
+func (scanner projectionFaultScanner) Scan(...any) error { return scanner.cause }
+
+type projectionFaultConnector struct {
+	cause     error
+	iteration bool
+}
+
+func (connector projectionFaultConnector) Connect(context.Context) (driver.Conn, error) {
+	return projectionFaultConn{projectionFaultConnector: connector}, nil
+}
+
+func (connector projectionFaultConnector) Driver() driver.Driver { return connector }
+func (connector projectionFaultConnector) Open(string) (driver.Conn, error) {
+	return connector.Connect(context.Background())
+}
+
+type projectionFaultConn struct{ projectionFaultConnector }
+
+func (projectionFaultConn) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }
+func (projectionFaultConn) Close() error                        { return nil }
+func (projectionFaultConn) Begin() (driver.Tx, error)           { return nil, driver.ErrSkip }
+func (conn projectionFaultConn) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	if !conn.iteration {
+		return nil, conn.cause
+	}
+	return projectionFaultRows{cause: conn.cause}, nil
+}
+
+type projectionFaultRows struct{ cause error }
+
+func (projectionFaultRows) Columns() []string              { return []string{"value"} }
+func (projectionFaultRows) Close() error                   { return nil }
+func (rows projectionFaultRows) Next([]driver.Value) error { return rows.cause }
 
 func assertPragmaInt(t *testing.T, conn *sql.Conn, pragma string, want, connection int) {
 	t.Helper()

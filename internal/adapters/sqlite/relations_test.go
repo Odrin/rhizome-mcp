@@ -2,6 +2,7 @@ package sqlite_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -17,6 +18,92 @@ import (
 	"rhizome-mcp/internal/domain"
 	"rhizome-mcp/internal/ids"
 )
+
+func TestRelationRetryDiscardsUncommittedChangedFlag(t *testing.T) {
+	var reader *sql.Conn
+	var sourceID, targetID, concurrentID, timestamp string
+	retries := 0
+	options := sqlite.Options{RetryPolicy: &sqlite.RetryPolicy{
+		Delays: []time.Duration{0},
+		Sleeper: sqlite.SleepFunc(func(ctx context.Context, _ time.Duration) error {
+			retries++
+			if _, err := reader.ExecContext(ctx, "ROLLBACK"); err != nil {
+				return err
+			}
+			_, err := reader.ExecContext(ctx, `INSERT INTO issue_relations
+				(id, source_issue_id, target_issue_id, type, created_at) VALUES (?, ?, ?, ?, ?)`,
+				concurrentID, sourceID, targetID, domain.RelationTypeRelatedTo, timestamp)
+			return err
+		}),
+	}}
+	fixture := newAttemptTestFixtureWithOptions(t, "relation-commit-busy", options)
+	defer fixture.close()
+	first := createAttemptIssue(t, fixture, "First", domain.StatusReady)
+	second := createAttemptIssue(t, fixture, "Second", domain.StatusReady)
+	sourceID, targetID = domain.CanonicalRelationEndpoints(domain.RelationTypeRelatedTo, first.ID, second.ID)
+	concurrentID = fixture.newID(t)
+	timestamp = sqlite.FormatStorageTime(fixture.clock.Now())
+
+	var initialEvents int
+	if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		var mode string
+		if err := query.QueryRowContext(ctx, "PRAGMA journal_mode = DELETE").Scan(&mode); err != nil {
+			return err
+		}
+		if mode != "delete" {
+			return errors.New("could not enable rollback journal")
+		}
+		var timeout int
+		if err := query.QueryRowContext(ctx, "PRAGMA busy_timeout = 0").Scan(&timeout); err != nil {
+			return err
+		}
+		return query.QueryRowContext(ctx, "SELECT count(*) FROM issue_events").Scan(&initialEvents)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	readerDB, err := sql.Open("sqlite", fixture.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readerDB.Close()
+	reader, err = readerDB.Conn(fixture.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if _, err := reader.ExecContext(fixture.ctx, "BEGIN"); err != nil {
+		t.Fatal(err)
+	}
+	defer reader.ExecContext(context.Background(), "ROLLBACK")
+	var count int
+	if err := reader.QueryRowContext(fixture.ctx, "SELECT count(*) FROM issue_relations").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := fixture.relations.ManageIssueRelation(fixture.ctx, domain.ManageIssueRelationInput{
+		Action: domain.RelationActionAdd, SourceIssueID: first.ID, TargetIssueID: second.ID,
+		RelationType: domain.RelationTypeRelatedTo,
+	})
+	if err != nil {
+		t.Fatalf("ManageIssueRelation: %v", err)
+	}
+	if retries != 1 || result.Changed || result.Relation.ID != concurrentID {
+		t.Fatalf("retry result = %#v, retries=%d; want concurrent relation and unchanged result", result, retries)
+	}
+	var events int
+	if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		if err := query.QueryRowContext(ctx, "SELECT count(*) FROM issue_relations").Scan(&count); err != nil {
+			return err
+		}
+		return query.QueryRowContext(ctx, "SELECT count(*) FROM issue_events").Scan(&events)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || events != initialEvents {
+		t.Fatalf("durable state = %d relations, %d events; want 1 relation and %d events", count, events, initialEvents)
+	}
+}
 
 func TestRelationRepositoryCanonicalizesPersistsEventsAndRemoves(t *testing.T) {
 	issues, db, now := openIssueService(t)

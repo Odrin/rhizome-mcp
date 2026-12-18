@@ -133,6 +133,7 @@ func (repository *ReviewRepository) CreateReviewRequest(ctx context.Context, com
 	command.Purposes = purposes
 	var result ports.CreateReviewRequestResult
 	err = repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.CreateReviewRequestResult{}
 		activeRequest, err := repository.loadActiveRequestForIssueVersion(ctx, tx, command.IssueID, command.TargetIssueVersion)
 		if err != nil {
 			return err
@@ -358,6 +359,7 @@ func (repository *ReviewRepository) CancelReviewRequest(ctx context.Context, com
 	}
 	var result ports.ReviewMutationResult
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.ReviewMutationResult{}
 		request, target, err := repository.loadRequestForMutation(ctx, tx, command.RequestID)
 		if err != nil {
 			return err
@@ -476,6 +478,7 @@ func (repository *ReviewRepository) ReplaceReviewRequest(ctx context.Context, co
 	}
 	var result ports.ReplaceReviewRequestResult
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.ReplaceReviewRequestResult{}
 		if command.IdempotencyKey != "" {
 			var savedHash []byte
 			var savedResponse string
@@ -661,6 +664,7 @@ func (repository *ReviewRepository) ClaimReviewRequest(ctx context.Context, comm
 	// own stale-target handling does (attempts.go).
 	var staleReviewTargetErr error
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.ReviewMutationResult{}
 		staleReviewTargetErr = nil
 		request, target, err := repository.loadRequestForMutation(ctx, tx, command.RequestID)
 		if err != nil {
@@ -782,6 +786,7 @@ func (repository *ReviewRepository) ResolveReviewRequest(ctx context.Context, co
 	}
 	var result ports.ResolveReviewRequestResult
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		result = ports.ResolveReviewRequestResult{}
 		request, target, err := repository.loadRequestForMutation(ctx, tx, command.RequestID)
 		if err != nil {
 			return err
