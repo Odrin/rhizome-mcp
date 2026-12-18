@@ -196,7 +196,7 @@ func TestRunServeHTTPUsesEscapedJSONRPCEnvelopeLimit(t *testing.T) {
 	}()
 
 	outerLimit := int64(6*domain.MaxLogicalProjectImportBytes + 64*1024)
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{Timeout: 10 * time.Second}
 	deadline := time.Now().Add(3 * time.Second)
 	var lastStatus int
 	for time.Now().Before(deadline) {
@@ -271,12 +271,12 @@ func TestRunServeHTTPUsesEscapedJSONRPCEnvelopeLimit(t *testing.T) {
 	}
 	document := `{"format":"rhizome-logical-project","version":1,"exported_at":"2026-07-17T18:24:06Z",` +
 		`"project":{"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","name":null,"instructions":"` +
-		strings.Repeat("<", 300*1024) +
+		strings.Repeat("<", 750*1024) +
 		`","created_at":"2026-07-17T18:24:06Z","updated_at":"2026-07-17T18:24:06Z"},` +
 		`"issues":[],"labels":[],"issue_labels":[],"relations":[],"comments":[],"decisions":[],` +
 		`"attempts":[],"attempt_notes":[],"artifacts":[],"events":[]}`
 	encoded, err := json.Marshal(document)
-	if err != nil || len(document) >= domain.MaxLogicalProjectImportBytes || len(encoded) <= domain.MaxLogicalProjectImportBytes {
+	if err != nil || len(document) >= domain.MaxLogicalProjectImportBytes || len(encoded) <= 4*domain.MaxLogicalProjectImportBytes {
 		t.Fatalf("fixture lengths decoded=%d encoded=%d error=%v", len(document), len(encoded), err)
 	}
 	validated := call("validate_import", map[string]any{"project_ref": projectRef, "document": document})
@@ -309,7 +309,7 @@ func TestRunServeHTTPUsesEscapedJSONRPCEnvelopeLimit(t *testing.T) {
 	loaded := call("get_project", map[string]any{"project_ref": projectRef, "include_instructions": true})
 	loadedContent, _ := loaded["structuredContent"].(map[string]any)
 	project, ok := loadedContent["project"].(map[string]any)
-	if !ok || project["instructions"] != strings.Repeat("<", 300*1024) {
+	if !ok || project["instructions"] != strings.Repeat("<", 750*1024) {
 		t.Fatal("escaped logical import did not preserve project instructions")
 	}
 

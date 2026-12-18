@@ -174,20 +174,17 @@ func wrapHTTPHandler(handler http.Handler, authority string, logger *slog.Logger
 		if maxRequestBodyBytes > 0 {
 			if request != nil && request.Body != nil && request.Body != http.NoBody {
 				if request.ContentLength > maxRequestBodyBytes {
-					recorder.Header().Set("Connection", "close")
-					http.Error(recorder, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+					rejectRequestBody(recorder, http.StatusRequestEntityTooLarge, logger)
 					return
 				}
 				originalBody := request.Body
 				body, err := preReadRequestBody(originalBody, maxRequestBodyBytes)
 				if errors.Is(err, errRequestBodyTooLarge) {
-					recorder.Header().Set("Connection", "close")
-					http.Error(recorder, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+					rejectRequestBody(recorder, http.StatusRequestEntityTooLarge, logger)
 					return
 				}
 				if err != nil {
-					recorder.Header().Set("Connection", "close")
-					http.Error(recorder, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+					rejectRequestBody(recorder, http.StatusBadRequest, logger)
 					return
 				}
 				if err := originalBody.Close(); err != nil {
@@ -199,6 +196,38 @@ func wrapHTTPHandler(handler http.Handler, authority string, logger *slog.Logger
 		}
 		handler.ServeHTTP(recorder, request)
 	})
+}
+
+func rejectRequestBody(recorder *statusRecorder, status int, logger *slog.Logger) {
+	// A normal HTTP/1 response drains the remaining request body after the handler returns.
+	conn, writer, err := http.NewResponseController(recorder).Hijack()
+	if err != nil {
+		if !errors.Is(err, http.ErrNotSupported) {
+			logger.Warn("failed to detach rejected HTTP request", "error", err)
+		}
+		recorder.Header().Set("Connection", "close")
+		http.Error(recorder, http.StatusText(status), status)
+		return
+	}
+	recorder.statusCode = status
+	recorder.wroteHeader = true
+	message := http.StatusText(status) + "\n"
+	header := recorder.Header().Clone()
+	header.Set("Content-Type", "text/plain; charset=utf-8")
+	header.Set("X-Content-Type-Options", "nosniff")
+	response := &http.Response{
+		StatusCode: status, ProtoMajor: 1, ProtoMinor: 1,
+		Header: header, Body: io.NopCloser(strings.NewReader(message)),
+		ContentLength: int64(len(message)), Close: true,
+	}
+	if err := response.Write(writer); err != nil {
+		logger.Warn("failed to write rejected HTTP response", "error", err)
+	} else if err := writer.Flush(); err != nil {
+		logger.Warn("failed to flush rejected HTTP response", "error", err)
+	}
+	if err := conn.Close(); err != nil {
+		logger.Warn("failed to close rejected HTTP connection", "error", err)
+	}
 }
 
 func requestPath(request *http.Request) string {

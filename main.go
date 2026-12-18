@@ -618,6 +618,8 @@ func runServeStdio(ctx context.Context, cfg *config.Config, stderr io.Writer, ro
 	return server.Run(ctx, &sdkmcp.StdioTransport{})
 }
 
+const mcpHTTPMaxRequestBodyBytes = 6*domain.MaxLogicalProjectImportBytes + 64*1024
+
 func runServeHTTP(ctx context.Context, cfg *config.Config, stderr io.Writer, router projectrouting.ProjectRouter) error {
 	handler, err := newHTTPHandler(cfg, router)
 	if err != nil {
@@ -628,7 +630,7 @@ func runServeHTTP(ctx context.Context, cfg *config.Config, stderr io.Writer, rou
 		Address:             cfg.HTTPAddress,
 		Logger:              logger,
 		Handler:             handler,
-		MaxRequestBodyBytes: 6*domain.MaxLogicalProjectImportBytes + 64*1024,
+		MaxRequestBodyBytes: mcpHTTPMaxRequestBodyBytes,
 	})
 }
 
@@ -716,7 +718,9 @@ func newHTTPHandler(cfg *config.Config, router projectrouting.ProjectRouter) (ht
 	serverFactory := func(*http.Request) *sdkmcp.Server {
 		return server.SDKServer()
 	}
-	streamableHandler := sdkmcp.NewStreamableHTTPHandler(serverFactory, &sdkmcp.StreamableHTTPOptions{JSONResponse: true, Stateless: true})
+	streamableHandler := sdkmcp.NewStreamableHTTPHandler(serverFactory, &sdkmcp.StreamableHTTPOptions{
+		JSONResponse: true, Stateless: true, MaxRequestBodyBytes: mcpHTTPMaxRequestBodyBytes,
+	})
 	handler := http.HandlerFunc(streamableHandler.ServeHTTP)
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", handler)
