@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/oklog/ulid/v2"
+
 	"rhizome-mcp/internal/adapters/sqlite"
 	"rhizome-mcp/internal/application"
 	"rhizome-mcp/internal/clock"
@@ -1507,6 +1509,112 @@ func assertProjectDomainCode(t *testing.T, err error, code string) {
 
 func stringValuePointer(value string) *string {
 	return &value
+}
+
+func TestProjectRepositoryRoundTripsClosedAtAndCommentAuthorLabel(t *testing.T) {
+	sourceDB, _ := openProjectDatabase(t, "Source", "")
+	ctx := context.Background()
+	issueID := ulid.Make().String()
+	commentID := ulid.Make().String()
+	decisionOld, decisionNew := ulid.Make().String(), ulid.Make().String()
+	targetID, requestOld, requestNew := ulid.Make().String(), ulid.Make().String(), ulid.Make().String()
+	createdAt := "2026-07-17T18:24:06.000000000Z"
+	closedAt := "2026-07-17T18:24:09.123000000Z"
+	authorLabel := "historical-reviewer"
+	if err := sourceDB.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		for _, row := range []struct {
+			query string
+			args  []any
+		}{
+			{`INSERT INTO issues(id, sequence_no, type, title, status, priority, version, created_at, updated_at, closed_at) VALUES (?, 1, 'task', 'Closed task', 'done', 'medium', 1, ?, ?, ?)`, []any{issueID, createdAt, closedAt, closedAt}},
+			{`INSERT INTO comments(id, issue_id, content, author_label, created_at) VALUES (?, ?, 'comment', ?, ?)`, []any{commentID, issueID, authorLabel, createdAt}},
+			{`INSERT INTO decisions(id, issue_id, title, summary, content, status, created_at) VALUES (?, ?, 'Old', 'Reason', 'Detail', 'superseded', ?)`, []any{decisionOld, issueID, closedAt}},
+			{`INSERT INTO decisions(id, issue_id, title, summary, content, status, supersedes_id, created_at) VALUES (?, ?, 'New', 'Reason', 'Detail', 'active', ?, ?)`, []any{decisionNew, issueID, decisionOld, createdAt}},
+			{`INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, version, created_at) VALUES (?, ?, 1, 0, '[]', 1, ?)`, []any{targetID, issueID, createdAt}},
+			{`INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, status, version, created_at, resolved_at) VALUES (?, ?, ?, 1, 0, '[]', 'superseded', 1, ?, ?)`, []any{requestOld, targetID, issueID, closedAt, closedAt}},
+			{`INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, status, supersedes_id, version, created_at) VALUES (?, ?, ?, 1, 0, '[]', 'open', ?, 1, ?)`, []any{requestNew, targetID, issueID, requestOld, createdAt}},
+		} {
+			if _, err := tx.ExecContext(ctx, row.query, row.args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	source, err := sqlite.NewProjectRepository(sourceDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := source.ExportLogicalProject(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if document.Decisions[0].ID != decisionNew || document.ReviewRequests[0].ID != requestNew {
+		t.Fatal("fixture did not produce forward references")
+	}
+	data, err := domain.MarshalLogicalProjectDocument(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := domain.ParseLogicalProjectImportPlan(data)
+	if err != nil {
+		t.Fatalf("ParseLogicalProjectImportPlan() error = %v", err)
+	}
+	plan = assignImportDestinationIDs(t, plan)
+	db, _ := openProjectDatabase(t, "Empty", "Empty")
+	repository, err := sqlite.NewProjectRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	generator, err := ids.NewGenerator(clock.NewFakeClock(time.Date(2026, 7, 17, 18, 24, 6, 0, time.UTC)), rand.New(rand.NewSource(2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := application.NewProjectService(repository, generator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := service.ExportLogicalProject(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalidDocument := document
+	invalidDocument.Issues = append([]domain.LogicalIssue(nil), document.Issues...)
+	invalidDocument.Issues[0].Title = "invalid\x00title"
+	invalidData, err := domain.MarshalLogicalProjectDocument(invalidDocument)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.ApplyLogicalProjectImport(ctx, invalidData); err == nil {
+		t.Fatal("invalid import unexpectedly succeeded")
+	}
+	after, err := service.ExportLogicalProject(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("rejected import changed the destination")
+	}
+	if _, err := repository.ApplyLogicalProjectImport(ctx, plan); err != nil {
+		t.Fatalf("ApplyLogicalProjectImport() error = %v", err)
+	}
+	exported, err := repository.ExportLogicalProject(ctx)
+	if err != nil {
+		t.Fatalf("ExportLogicalProject() error = %v", err)
+	}
+	if len(exported.Issues) != 1 || exported.Issues[0].ClosedAt == nil ||
+		*exported.Issues[0].ClosedAt != "2026-07-17T18:24:09.123Z" {
+		t.Fatalf("closed_at round trip = %#v", exported.Issues)
+	}
+	if len(exported.Comments) != 1 || exported.Comments[0].AuthorLabel == nil ||
+		*exported.Comments[0].AuthorLabel != authorLabel {
+		t.Fatalf("author_label round trip = %#v", exported.Comments)
+	}
+	if exported.Decisions[0].SupersedesID == nil || *exported.Decisions[0].SupersedesID != plan.DestinationIDs.DecisionIDs[decisionOld] ||
+		exported.ReviewRequests[0].SupersedesID == nil || *exported.ReviewRequests[0].SupersedesID != plan.DestinationIDs.ReviewRequestIDs[requestOld] {
+		t.Fatalf("supersession references not remapped: decisions=%#v requests=%#v", exported.Decisions, exported.ReviewRequests)
+	}
 }
 
 // assignImportDestinationIDs mints a destination ID map for plan the same

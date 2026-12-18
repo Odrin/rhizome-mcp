@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,8 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 		artifactID = "01ARZ3NDEKTSV4RRFFQ69G5GA8"
 	)
 	artifactRefs := `["` + artifactID + `"]`
+	sessionID := "01ARZ3NDEKTSV4RRFFQ69G5GA9"
+	insertTestAgentSession(t, db, sessionID, now)
 	fingerprint := strings.Repeat("ab", 32)
 	requirementsBlob := `[{"policy_id":"` + policyID + `","key":"impl","kind":"attempt_evidence","evidence_key":"impl"}]`
 	sourcePoliciesBlob := `[{"policy_id":"` + policyID + `","version":1}]`
@@ -50,8 +53,8 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 				[]any{artifactID, issueID, attemptID, sqlite.FormatStorageTime(now)}},
 			{`INSERT INTO workflow_policies(id, selector_json, requirements_json, status, version, created_at, updated_at) VALUES (?, '{"issue_types":["task"]}', '[{"key":"impl","kind":"attempt_evidence","evidence_key":"impl"}]', 'active', 2, ?, ?)`,
 				[]any{policyID, sqlite.FormatStorageTime(now), sqlite.FormatStorageTime(later)}},
-			{`INSERT INTO workflow_policy_events(policy_id, event_type, session_id, prior_version, new_version, payload, created_at) VALUES (?, 'policy_created', NULL, NULL, 1, '{}', ?)`,
-				[]any{policyID, sqlite.FormatStorageTime(now)}},
+			{`INSERT INTO workflow_policy_events(policy_id, event_type, session_id, prior_version, new_version, payload, created_at) VALUES (?, 'policy_created', ?, NULL, 1, '{}', ?)`,
+				[]any{policyID, sessionID, sqlite.FormatStorageTime(now)}},
 			{`INSERT INTO workflow_policy_events(policy_id, event_type, session_id, prior_version, new_version, payload, created_at) VALUES (?, 'policy_updated', NULL, 1, 2, '{}', ?)`,
 				[]any{policyID, sqlite.FormatStorageTime(later)}},
 			{`INSERT INTO attempt_gate_snapshots(attempt_id, requirements_json, source_policies_json, fingerprint, issue_version, created_at) VALUES (?, ?, ?, ?, 1, ?)`,
@@ -103,6 +106,9 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 	if gates.PolicyEvents[0].EventType != "policy_created" || gates.PolicyEvents[0].PriorVersion != nil {
 		t.Fatalf("first policy event = %#v, want policy_created without prior version", gates.PolicyEvents[0])
 	}
+	if gates.PolicyEvents[0].SessionID != nil {
+		t.Fatal("export leaked a policy event session")
+	}
 	if gates.PolicyEvents[1].EventType != "policy_updated" || gates.PolicyEvents[1].PriorVersion == nil || *gates.PolicyEvents[1].PriorVersion != 1 {
 		t.Fatalf("second policy event = %#v, want policy_updated from version 1", gates.PolicyEvents[1])
 	}
@@ -122,6 +128,12 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 		t.Fatalf("review request purposes = %#v, want the non-default list carried", exported.ReviewRequests)
 	}
 
+	// Older documents may contain the source session; import must redact it.
+	gates.PolicyEvents[0].SessionID = &sessionID
+	exported.Extensions[domain.LogicalGatesExtensionKey], err = json.Marshal(gates)
+	if err != nil {
+		t.Fatal(err)
+	}
 	data, err := domain.MarshalLogicalProjectDocument(exported)
 	if err != nil {
 		t.Fatalf("MarshalLogicalProjectDocument() error = %v", err)
@@ -173,6 +185,18 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 	}
 	if _, err := destRepository.ApplyLogicalProjectImport(ctx, plan); err != nil {
 		t.Fatalf("ApplyLogicalProjectImport() error = %v", err)
+	}
+	if err := destDB.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		var count int
+		if err := query.QueryRowContext(ctx, `SELECT count(*) FROM workflow_policy_events WHERE session_id IS NOT NULL`).Scan(&count); err != nil {
+			return err
+		}
+		if count != 0 {
+			return fmt.Errorf("import retained %d policy event sessions", count)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	destArtifactID := plan.DestinationIDs.ArtifactIDs[artifactID]
 	if destArtifactID == "" || destArtifactID == artifactID {

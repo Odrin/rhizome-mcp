@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"rhizome-mcp/internal/ids"
 )
@@ -19,6 +20,9 @@ const (
 	CodeUnsupportedField = "UNSUPPORTED_FIELD"
 	// MaxLogicalProjectImportBytes bounds the maximum import payload size.
 	MaxLogicalProjectImportBytes = 1 << 20
+	// MaxLogicalProjectJSONDepth is the maximum accepted JSON nesting depth.
+	// The root container counts as depth 1.
+	MaxLogicalProjectJSONDepth = 64
 )
 
 // LogicalProjectImportPlan is the parsed and validated logical project import plan.
@@ -243,6 +247,12 @@ func ParseLogicalProjectImportPlan(document []byte) (LogicalProjectImportPlan, e
 			Detail{Field: "$.document", Code: "MAX_BYTES", Message: "maximum 1048576"},
 		)
 	}
+	if !utf8.Valid(document) {
+		return plan, invalidArgumentPath("$.document", "INVALID_UTF8", "must contain valid UTF-8")
+	}
+	if err := validateLogicalProjectJSONBounds(document); err != nil {
+		return plan, err
+	}
 	if err := validateLogicalProjectDocumentStructure(document); err != nil {
 		return plan, err
 	}
@@ -314,6 +324,119 @@ func ParseLogicalProjectImportPlan(document []byte) (LogicalProjectImportPlan, e
 var supportedLogicalProjectVersions = map[int]func() (map[string]validatorFunc, []string){
 	1: logicalProjectDocumentKeysV1,
 	2: logicalProjectDocumentKeysV2,
+}
+
+type logicalJSONPathComponent struct {
+	base    string
+	key     string
+	index   int
+	isIndex bool
+}
+
+func appendLogicalJSONKey(path []logicalJSONPathComponent, key string) []logicalJSONPathComponent {
+	return append(path, logicalJSONPathComponent{key: key})
+}
+
+func appendLogicalJSONArrayIndex(path []logicalJSONPathComponent, index int) []logicalJSONPathComponent {
+	return append(path, logicalJSONPathComponent{index: index, isIndex: true})
+}
+
+func renderLogicalJSONPath(path []logicalJSONPathComponent) string {
+	if len(path) == 0 {
+		return "$"
+	}
+	var builder strings.Builder
+	builder.WriteByte('$')
+	for _, component := range path {
+		if component.base != "" {
+			builder.Reset()
+			builder.WriteString(component.base)
+		} else if component.isIndex {
+			fmt.Fprintf(&builder, "[%d]", component.index)
+		} else {
+			builder.WriteByte('.')
+			builder.WriteString(component.key)
+		}
+	}
+	return builder.String()
+}
+
+// validateLogicalProjectJSONBounds performs the bounded syntax, duplicate-key,
+// and nesting prepass before version peeking or decoding the complete document.
+// It keeps path components and only renders a JSON path when an error occurs.
+func validateLogicalProjectJSONBounds(document []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(document))
+	if err := scanLogicalJSONValue(decoder, nil, 1); err != nil {
+		return err
+	}
+	token, err := decoder.Token()
+	if err == io.EOF {
+		return nil
+	}
+	if err != nil {
+		return decodeError(err, "$.document")
+	}
+	_ = token
+	return invalidArgumentPath("$.document", "TRAILING_DATA", "contains trailing JSON data")
+}
+
+func scanLogicalJSONValue(decoder *json.Decoder, path []logicalJSONPathComponent, depth int) error {
+	token, err := decoder.Token()
+	if err != nil {
+		pathText := renderLogicalJSONPath(path)
+		return decodeError(err, pathText)
+	}
+	delim, isDelim := token.(json.Delim)
+	if !isDelim {
+		return nil
+	}
+	switch delim {
+	case '{':
+		if depth > MaxLogicalProjectJSONDepth {
+			return invalidArgumentPath("$.document", "MAX_DEPTH", "JSON nesting exceeds the maximum depth")
+		}
+		seen := make(map[string]struct{})
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return decodeError(err, renderLogicalJSONPath(path))
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return invalidArgumentPath(renderLogicalJSONPath(path), "INVALID_JSON_TYPE", "expected an object key")
+			}
+			if _, exists := seen[key]; exists {
+				duplicatePath := appendLogicalJSONKey(path, key)
+				return invalidArgumentPath(renderLogicalJSONPath(duplicatePath), "DUPLICATE_KEY", "duplicate JSON object key")
+			}
+			seen[key] = struct{}{}
+			childPath := appendLogicalJSONKey(path, key)
+			if err := scanLogicalJSONValue(decoder, childPath, depth+1); err != nil {
+				return err
+			}
+		}
+		if _, err := decoder.Token(); err != nil {
+			return decodeError(err, renderLogicalJSONPath(path))
+		}
+	case '[':
+		if depth > MaxLogicalProjectJSONDepth {
+			return invalidArgumentPath("$.document", "MAX_DEPTH", "JSON nesting exceeds the maximum depth")
+		}
+		index := 0
+		for decoder.More() {
+			childPath := appendLogicalJSONArrayIndex(path, index)
+			if err := scanLogicalJSONValue(decoder, childPath, depth+1); err != nil {
+				return err
+			}
+			index++
+		}
+		if _, err := decoder.Token(); err != nil {
+			return decodeError(err, renderLogicalJSONPath(path))
+		}
+	default:
+		return invalidArgumentPath(renderLogicalJSONPath(path), "INVALID_JSON_TYPE", "unexpected JSON delimiter")
+	}
+	return nil
 }
 
 func logicalProjectDocumentKeysV1() (map[string]validatorFunc, []string) {
@@ -798,41 +921,75 @@ func validateAnyJSONValue(decoder *json.Decoder, path string) error {
 	}
 }
 
+func validateAnyJSONValuePath(decoder *json.Decoder, path []logicalJSONPathComponent) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return decodeError(err, renderLogicalJSONPath(path))
+	}
+	switch value := token.(type) {
+	case json.Delim:
+		if value == '{' {
+			return validateArbitraryObjectPath(decoder, path)
+		}
+		if value == '[' {
+			return validateArbitraryArrayPath(decoder, path)
+		}
+		return invalidArgumentPath(renderLogicalJSONPath(path), "INVALID_JSON_TYPE", "unexpected JSON delimiter")
+	case string, bool, float64, nil:
+		return nil
+	default:
+		return invalidArgumentPath(renderLogicalJSONPath(path), "INVALID_JSON_TYPE", "unexpected JSON value")
+	}
+}
+
 func validateArbitraryObject(decoder *json.Decoder, path string) error {
+	root := []logicalJSONPathComponent{{base: path}}
+	return validateArbitraryObjectPath(decoder, root)
+}
+
+func validateArbitraryObjectPath(decoder *json.Decoder, path []logicalJSONPathComponent) error {
 	seen := make(map[string]struct{})
 	for decoder.More() {
 		token, err := decoder.Token()
 		if err != nil {
-			return decodeError(err, path)
+			return decodeError(err, renderLogicalJSONPath(path))
 		}
 		key, ok := token.(string)
 		if !ok {
-			return invalidArgumentPath(path, "INVALID_JSON_TYPE", "expected an object key")
+			return invalidArgumentPath(renderLogicalJSONPath(path), "INVALID_JSON_TYPE", "expected an object key")
 		}
 		if _, exists := seen[key]; exists {
-			return invalidArgumentPath(joinPath(path, key), "DUPLICATE_KEY", "duplicate JSON object key")
+			duplicatePath := appendLogicalJSONKey(path, key)
+			return invalidArgumentPath(renderLogicalJSONPath(duplicatePath), "DUPLICATE_KEY", "duplicate JSON object key")
 		}
 		seen[key] = struct{}{}
-		if err := validateAnyJSONValue(decoder, joinPath(path, key)); err != nil {
+		childPath := appendLogicalJSONKey(path, key)
+		if err := validateAnyJSONValuePath(decoder, childPath); err != nil {
 			return err
 		}
 	}
 	if _, err := decoder.Token(); err != nil {
-		return decodeError(err, path)
+		return decodeError(err, renderLogicalJSONPath(path))
 	}
 	return nil
 }
 
 func validateArbitraryArray(decoder *json.Decoder, path string) error {
+	root := []logicalJSONPathComponent{{base: path}}
+	return validateArbitraryArrayPath(decoder, root)
+}
+
+func validateArbitraryArrayPath(decoder *json.Decoder, path []logicalJSONPathComponent) error {
 	index := 0
 	for decoder.More() {
-		if err := validateAnyJSONValue(decoder, fmt.Sprintf("%s[%d]", path, index)); err != nil {
+		childPath := appendLogicalJSONArrayIndex(path, index)
+		if err := validateAnyJSONValuePath(decoder, childPath); err != nil {
 			return err
 		}
 		index++
 	}
 	if _, err := decoder.Token(); err != nil {
-		return decodeError(err, path)
+		return decodeError(err, renderLogicalJSONPath(path))
 	}
 	return nil
 }
@@ -861,6 +1018,16 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 	}
 	if err := validateUTCTimestamp("$.project.updated_at", document.Project.UpdatedAt); err != nil {
 		return err
+	}
+	if document.Project.Name != nil {
+		if err := ValidateText("$.project.name", *document.Project.Name, -1); err != nil {
+			return err
+		}
+	}
+	if document.Project.Instructions != nil {
+		if err := ValidateText("$.project.instructions", *document.Project.Instructions, -1); err != nil {
+			return err
+		}
 	}
 
 	seenIDs := make(map[string]string)
@@ -899,6 +1066,19 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 		if err := requireNonEmptyString(path+".title", issue.Title); err != nil {
 			return err
 		}
+		if err := ValidateText(path+".title", issue.Title, MaxTitleRunes); err != nil {
+			return err
+		}
+		if issue.Description != nil {
+			if err := ValidateText(path+".description", *issue.Description, MaxDescriptionRunes); err != nil {
+				return err
+			}
+		}
+		if issue.AcceptanceCriteria != nil {
+			if err := ValidateText(path+".acceptance_criteria", *issue.AcceptanceCriteria, MaxAcceptanceCriteriaRunes); err != nil {
+				return err
+			}
+		}
 		if err := requireNonEmptyString(path+".status", issue.Status); err != nil {
 			return err
 		}
@@ -924,6 +1104,11 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 		}
 		if issue.Status == "blocked" && (issue.BlockedReason == nil || strings.TrimSpace(*issue.BlockedReason) == "") {
 			return invalidArgumentPath(path+".blocked_reason", "REQUIRED", "required when status is blocked")
+		}
+		if issue.BlockedReason != nil {
+			if err := ValidateText(path+".blocked_reason", *issue.BlockedReason, -1); err != nil {
+				return err
+			}
 		}
 		if issue.Type == "epic" && issue.ParentID != nil {
 			return invalidArgumentPath(path+".parent_id", "INVALID_PARENT", "epics cannot have a parent")
@@ -990,6 +1175,14 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 		labelIDs[label.ID] = struct{}{}
 		if err := requireNonEmptyString(path+".name", label.Name); err != nil {
 			return err
+		}
+		if err := ValidateText(path+".name", label.Name, MaxLabelNameRunes); err != nil {
+			return err
+		}
+		if label.Description != nil {
+			if err := ValidateText(path+".description", *label.Description, -1); err != nil {
+				return err
+			}
 		}
 		nameKey := strings.ToLower(label.Name)
 		if _, exists := labelNames[nameKey]; exists {
@@ -1078,6 +1271,14 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 		if err := requireNonEmptyString(path+".content", comment.Content); err != nil {
 			return err
 		}
+		if err := ValidateText(path+".content", comment.Content, MaxCommentRunes); err != nil {
+			return err
+		}
+		if comment.AuthorLabel != nil {
+			if err := ValidateText(path+".author_label", *comment.AuthorLabel, -1); err != nil {
+				return err
+			}
+		}
 		if err := validateUTCTimestamp(path+".created_at", comment.CreatedAt); err != nil {
 			return err
 		}
@@ -1115,10 +1316,19 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 		if err := requireNonEmptyString(path+".title", decision.Title); err != nil {
 			return err
 		}
+		if err := ValidateText(path+".title", decision.Title, MaxTitleRunes); err != nil {
+			return err
+		}
 		if err := requireNonEmptyString(path+".summary", decision.Summary); err != nil {
 			return err
 		}
+		if err := ValidateText(path+".summary", decision.Summary, MaxDecisionSummaryRunes); err != nil {
+			return err
+		}
 		if err := requireNonEmptyString(path+".content", decision.Content); err != nil {
+			return err
+		}
+		if err := ValidateText(path+".content", decision.Content, MaxDecisionContentRunes); err != nil {
 			return err
 		}
 		if !DecisionStatus(decision.Status).Valid() {
@@ -1128,9 +1338,6 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 			if err := validateNullableCanonicalULID(path+".supersedes_id", *decision.SupersedesID); err != nil {
 				return err
 			}
-			if err := validateDecisionSupersedesReference(path+".supersedes_id", *decision.SupersedesID, decision, document.Decisions); err != nil {
-				return err
-			}
 		}
 		if err := validateUTCTimestamp(path+".created_at", decision.CreatedAt); err != nil {
 			return err
@@ -1138,6 +1345,10 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 		if decision.CreatedBySessionID != nil {
 			return unsupportedSessionReferenceError(path + ".created_by_session_id")
 		}
+	}
+
+	if err := validateDecisionSupersedesGraph(document.Decisions); err != nil {
+		return err
 	}
 
 	for index, attempt := range document.Attempts {
@@ -1187,6 +1398,35 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 			if err := validateNullableNonEmptyString(path+".agent_label", *attempt.AgentLabel); err != nil {
 				return err
 			}
+			if err := ValidateText(path+".agent_label", *attempt.AgentLabel, MaxSessionMetadataRunes); err != nil {
+				return err
+			}
+		}
+		if attempt.ResultSummary != nil {
+			if err := ValidateText(path+".result_summary", *attempt.ResultSummary, MaxAttemptNoteRunes); err != nil {
+				return err
+			}
+		}
+		if attempt.ReasonDetails != nil {
+			if err := ValidateText(path+".reason_details", *attempt.ReasonDetails, MaxAttemptNoteRunes); err != nil {
+				return err
+			}
+		}
+		if _, err := CopyBounded(path+".next_steps", attempt.NextSteps, MaxAttemptNoteNextSteps); err != nil {
+			return err
+		}
+		for nextIndex, nextStep := range attempt.NextSteps {
+			if err := ValidateText(fmt.Sprintf("%s.next_steps[%d]", path, nextIndex), nextStep, MaxAttemptNoteNextStepRunes); err != nil {
+				return err
+			}
+		}
+		if _, err := CopyBounded(path+".verification", attempt.Verification, MaxVerificationItems); err != nil {
+			return err
+		}
+		for verificationIndex, verification := range attempt.Verification {
+			if err := ValidateText(fmt.Sprintf("%s.verification[%d]", path, verificationIndex), verification, MaxVerificationRunes); err != nil {
+				return err
+			}
 		}
 		if err := validateFrozenIssueVersion(path+".issue_version_at_start", attempt.IssueID, attempt.IssueVersionAtStart, issueVersions); err != nil {
 			return err
@@ -1209,8 +1449,25 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 		if err := validateReference(path+".attempt_id", note.AttemptID, attemptIDs, "attempt"); err != nil {
 			return err
 		}
+		if err := requireNonEmptyString(path+".content", note.Content); err != nil {
+			return err
+		}
+		if !AttemptNoteKind(note.Kind).Valid() {
+			return invalidArgumentPath(path+".kind", "INVALID_ENUM", "unsupported attempt note kind")
+		}
 		if err := validateUTCTimestamp(path+".created_at", note.CreatedAt); err != nil {
 			return err
+		}
+		if err := ValidateText(path+".content", note.Content, MaxAttemptNoteRunes); err != nil {
+			return err
+		}
+		if _, err := CopyBounded(path+".next_steps", note.NextSteps, MaxAttemptNoteNextSteps); err != nil {
+			return err
+		}
+		for nextIndex, nextStep := range note.NextSteps {
+			if err := ValidateText(fmt.Sprintf("%s.next_steps[%d]", path, nextIndex), nextStep, MaxAttemptNoteNextStepRunes); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1247,6 +1504,17 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 		}
 		if err := requireNonEmptyString(path+".uri", artifact.URI); err != nil {
 			return err
+		}
+		if err := ValidateText(path+".uri", artifact.URI, MaxArtifactURIRunes); err != nil {
+			return err
+		}
+		if artifact.Title != nil {
+			if strings.TrimSpace(*artifact.Title) == "" {
+				return invalidArgumentPath(path+".title", "REQUIRED", "is required")
+			}
+			if err := ValidateText(path+".title", *artifact.Title, MaxTitleRunes); err != nil {
+				return err
+			}
 		}
 		if err := validateUTCTimestamp(path+".created_at", artifact.CreatedAt); err != nil {
 			return err
@@ -1394,9 +1662,6 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 				if err := validateNullableCanonicalULID(path+".supersedes_id", *request.SupersedesID); err != nil {
 					return err
 				}
-				if err := validateReference(path+".supersedes_id", *request.SupersedesID, reviewRequestIDs, "review_request"); err != nil {
-					return err
-				}
 			}
 			if err := validateUTCTimestamp(path+".created_at", request.CreatedAt); err != nil {
 				return err
@@ -1406,6 +1671,10 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 					return err
 				}
 			}
+		}
+
+		if err := validateReviewRequestSupersedesGraph(document.ReviewRequests); err != nil {
+			return err
 		}
 
 		reviewOutcomeIDs := make(map[string]struct{})
@@ -1436,6 +1705,11 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 			}
 			if outcome.Reason != nil && outcome.Outcome != "blocked" {
 				// For non-blocked outcomes, reason can be present but is not required
+			}
+			if outcome.Reason != nil {
+				if err := ValidateText(path+".reason", *outcome.Reason, MaxAttemptNoteRunes); err != nil {
+					return err
+				}
 			}
 			if err := validateUTCTimestamp(path+".created_at", outcome.CreatedAt); err != nil {
 				return err
@@ -1540,7 +1814,13 @@ func validateLogicalReservations(
 		if err := requireNonEmptyString(path+".display_value", reservation.DisplayValue); err != nil {
 			return err
 		}
+		if err := ValidateText(path+".display_value", reservation.DisplayValue, -1); err != nil {
+			return err
+		}
 		if err := requireNonEmptyString(path+".comparison_value", reservation.ComparisonValue); err != nil {
+			return err
+		}
+		if err := ValidateText(path+".comparison_value", reservation.ComparisonValue, -1); err != nil {
 			return err
 		}
 		if !isJSONObject(reservation.NormalizedJSON) {
@@ -1566,6 +1846,9 @@ func validateLogicalReservations(
 			return err
 		}
 		if err := requireNonEmptyString(path+".release_reason", reservation.ReleaseReason); err != nil {
+			return err
+		}
+		if err := ValidateText(path+".release_reason", reservation.ReleaseReason, -1); err != nil {
 			return err
 		}
 		if !ReservationReleaseReason(reservation.ReleaseReason).Valid() {
@@ -1748,6 +2031,9 @@ func validateLogicalGates(
 		if err := requireNonEmptyString(path+".key", evidence.Key); err != nil {
 			return err
 		}
+		if err := ValidateText(path+".key", evidence.Key, MaxGateEvidenceKeyRunes); err != nil {
+			return err
+		}
 		attemptKey := evidence.AttemptID + "\x00" + evidence.Key
 		if _, exists := evidenceKeys[attemptKey]; exists {
 			return invalidArgumentPath(path+".key", "DUPLICATE_ID", "one evidence record per attempt and key")
@@ -1758,6 +2044,14 @@ func validateLogicalGates(
 		}
 		if err := requireNonEmptyString(path+".summary", evidence.Summary); err != nil {
 			return err
+		}
+		if err := ValidateText(path+".summary", evidence.Summary, MaxGateEvidenceSummaryRunes); err != nil {
+			return err
+		}
+		if evidence.Details != nil {
+			if err := ValidateText(path+".details", *evidence.Details, MaxGateEvidenceDetailsRunes); err != nil {
+				return err
+			}
 		}
 		if evidence.Version < 1 {
 			return invalidArgumentPath(path+".version", "INVALID", "must be >= 1")
@@ -1922,20 +2216,113 @@ func isJSONArrayOrNull(payload json.RawMessage) bool {
 	return isJSONArray(payload) || string(bytes.TrimSpace(payload)) == "null"
 }
 
-func validateDecisionSupersedesReference(path, target string, current LogicalDecision, decisions []LogicalDecision) error {
-	for _, candidate := range decisions {
-		if candidate.ID != target {
+func validateDecisionSupersedesGraph(decisions []LogicalDecision) error {
+	byID := make(map[string]LogicalDecision, len(decisions))
+	for _, decision := range decisions {
+		byID[decision.ID] = decision
+	}
+	for index, decision := range decisions {
+		path := fmt.Sprintf("$.decisions[%d].supersedes_id", index)
+		if decision.SupersedesID == nil {
 			continue
 		}
-		if current.IssueID == nil && candidate.IssueID == nil {
-			return nil
+		target, exists := byID[*decision.SupersedesID]
+		if !exists {
+			return invalidArgumentPath(path, "INVALID_REFERENCE", "supersedes_id must reference an included decision")
 		}
-		if current.IssueID != nil && candidate.IssueID != nil && *current.IssueID == *candidate.IssueID {
-			return nil
+		if decision.ID == *decision.SupersedesID {
+			return invalidArgumentPath(path, "SUPERSEDES_SELF", "supersedes_id must not reference the decision itself")
 		}
-		break
+		if !sameDecisionScope(decision.IssueID, target.IssueID) {
+			return invalidArgumentPath(path, "INVALID_REFERENCE", "supersedes_id must reference an included decision in the same issue scope")
+		}
 	}
-	return invalidArgumentPath(path, "INVALID_REFERENCE", "supersedes_id must reference an included decision in the same issue scope")
+
+	state := make(map[string]uint8, len(decisions))
+	var visit func(string) (bool, string)
+	visit = func(id string) (bool, string) {
+		if state[id] == 1 {
+			return true, id
+		}
+		if state[id] == 2 {
+			return false, ""
+		}
+		state[id] = 1
+		decision := byID[id]
+		if decision.SupersedesID != nil {
+			if cycle, _ := visit(*decision.SupersedesID); cycle {
+				return true, id
+			}
+		}
+		state[id] = 2
+		return false, ""
+	}
+	for index, decision := range decisions {
+		if state[decision.ID] != 0 {
+			continue
+		}
+		if cycle, _ := visit(decision.ID); cycle {
+			return invalidArgumentPath(fmt.Sprintf("$.decisions[%d].supersedes_id", index), "SUPERSEDES_CYCLE", "supersedes_id must not contain cycles")
+		}
+	}
+	return nil
+}
+
+func sameDecisionScope(left, right *string) bool {
+	if left == nil || right == nil {
+		return left == nil && right == nil
+	}
+	return *left == *right
+}
+
+func validateReviewRequestSupersedesGraph(requests []LogicalReviewRequest) error {
+	byID := make(map[string]LogicalReviewRequest, len(requests))
+	for _, request := range requests {
+		byID[request.ID] = request
+	}
+	for index, request := range requests {
+		path := fmt.Sprintf("$.review_requests[%d].supersedes_id", index)
+		if request.SupersedesID == nil {
+			continue
+		}
+		target, exists := byID[*request.SupersedesID]
+		if !exists {
+			return invalidArgumentPath(path, "INVALID_REFERENCE", "supersedes_id must reference an included review request")
+		}
+		if request.ID == *request.SupersedesID {
+			return invalidArgumentPath(path, "SUPERSEDES_SELF", "supersedes_id must not reference the request itself")
+		}
+		if request.IssueID != target.IssueID {
+			return invalidArgumentPath(path, "INVALID_REFERENCE", "supersedes_id must reference a review request in the same issue scope")
+		}
+	}
+
+	state := make(map[string]uint8, len(requests))
+	var visit func(string) bool
+	visit = func(id string) bool {
+		if state[id] == 1 {
+			return true
+		}
+		if state[id] == 2 {
+			return false
+		}
+		state[id] = 1
+		request := byID[id]
+		if request.SupersedesID != nil && visit(*request.SupersedesID) {
+			return true
+		}
+		state[id] = 2
+		return false
+	}
+	for index, request := range requests {
+		if state[request.ID] != 0 {
+			continue
+		}
+		if visit(request.ID) {
+			return invalidArgumentPath(fmt.Sprintf("$.review_requests[%d].supersedes_id", index), "SUPERSEDES_CYCLE", "supersedes_id must not contain cycles")
+		}
+	}
+	return nil
 }
 
 func validateBlocksAcyclicity(relations []LogicalRelation) error {

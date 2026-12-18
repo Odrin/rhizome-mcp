@@ -422,6 +422,15 @@ func (repository *ProjectRepository) ApplyLogicalProjectImport(ctx context.Conte
 			if err != nil {
 				return err
 			}
+			var closedAt *string
+			if issue.ClosedAt != nil {
+				parsedClosedAt, err := parseLogicalProjectTimestamp("issues.closed_at", *issue.ClosedAt)
+				if err != nil {
+					return err
+				}
+				text := formatStorageTime(parsedClosedAt)
+				closedAt = &text
+			}
 			var parentID *string
 			if issue.ParentID != nil {
 				mappedParentID, ok := issueDestIDs[*issue.ParentID]
@@ -447,12 +456,12 @@ func (repository *ProjectRepository) ApplyLogicalProjectImport(ctx context.Conte
 					status, priority, parent_id, blocked_reason, version,
 					created_by_session_id, created_at, updated_at, closed_at,
 					archived_at, archived_by_session_id
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, NULL)
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, NULL)
 			`, issueDestIDs[issue.ID], nextIssueNumber+int64(index), issue.Type, issue.Title,
 				nullableString(issue.Description), nullableString(issue.AcceptanceCriteria), issue.Status,
 				issue.Priority, nullableString(parentID), nullableString(issue.BlockedReason),
 				domain.LogicalIssueVersionForImport(issue.Version),
-				formatStorageTime(createdAt), formatStorageTime(updatedAt)); err != nil {
+				formatStorageTime(createdAt), formatStorageTime(updatedAt), nullableString(closedAt)); err != nil {
 				return err
 			}
 		}
@@ -491,8 +500,8 @@ func (repository *ProjectRepository) ApplyLogicalProjectImport(ctx context.Conte
 				text := formatStorageTime(parsedEditedAt)
 				editedAt = &text
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO comments(id, issue_id, content, created_by_session_id, author_label, created_at, edited_at) VALUES (?, ?, ?, NULL, NULL, ?, ?)`,
-				commentDestIDs[comment.ID], issueDestIDs[comment.IssueID], comment.Content, formatStorageTime(createdAt), nullableString(editedAt)); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO comments(id, issue_id, content, created_by_session_id, author_label, created_at, edited_at) VALUES (?, ?, ?, NULL, ?, ?, ?)`,
+				commentDestIDs[comment.ID], issueDestIDs[comment.IssueID], comment.Content, nullableString(comment.AuthorLabel), formatStorageTime(createdAt), nullableString(editedAt)); err != nil {
 				return err
 			}
 		}
@@ -1120,6 +1129,18 @@ func readLogicalIssues(ctx context.Context, query Queryer) ([]domain.LogicalIssu
 		if updatedAt.After(latest) {
 			latest = updatedAt
 		}
+		var closedAtValue *string
+		if closedAt.Valid {
+			parsedClosedAt, err := parseLogicalProjectTimestamp("closed_at", closedAt.String)
+			if err != nil {
+				return nil, time.Time{}, err
+			}
+			if parsedClosedAt.After(latest) {
+				latest = parsedClosedAt
+			}
+			formattedClosedAt := formatLogicalProjectTimestamp(parsedClosedAt)
+			closedAtValue = &formattedClosedAt
+		}
 		issue := domain.LogicalIssue{
 			ID:                 id,
 			Type:               issueType,
@@ -1133,7 +1154,7 @@ func readLogicalIssues(ctx context.Context, query Queryer) ([]domain.LogicalIssu
 			CreatedBySessionID: nil,
 			CreatedAt:          formatLogicalProjectTimestamp(createdAt),
 			UpdatedAt:          formatLogicalProjectTimestamp(updatedAt),
-			ClosedAt:           nullableLogicalString(closedAt),
+			ClosedAt:           closedAtValue,
 			Version:            domain.LogicalIssueVersionForExport(version),
 		}
 		if parentID.Valid {
@@ -2117,7 +2138,7 @@ func readLogicalGates(ctx context.Context, query Queryer) (domain.LogicalGatesEx
 		observe(createdAt)
 		event := domain.LogicalWorkflowPolicyEvent{
 			SourceID: sourceID, PolicyID: policyID, EventType: eventType,
-			SessionID: nullableLogicalString(sessionID), NewVersion: newVersion,
+			SessionID: nil, NewVersion: newVersion,
 			Payload: json.RawMessage(payload), CreatedAt: formatLogicalProjectTimestamp(createdAt),
 		}
 		if priorVersion.Valid {

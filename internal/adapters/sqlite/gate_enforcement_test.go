@@ -587,10 +587,8 @@ func TestApplyImportExemptFromGatesButValidatesFields(t *testing.T) {
 	}
 
 	// Now prove domain.CreateIssueInput.Validate() itself runs, not just the
-	// interchange parser's own structural checks (which already cover
-	// required fields, blocked_reason consistency, and epic-parent rules):
-	// an over-long title exceeds domain.MaxTitleRunes, a bound the parser
-	// does not enforce.
+	// interchange parser's own checks: mutate an already parsed plan to
+	// simulate a caller bypassing the parser.
 	invalidIssueID, err := generator.New()
 	if err != nil {
 		t.Fatal(err)
@@ -611,9 +609,20 @@ func TestApplyImportExemptFromGatesButValidatesFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	invalidPlan, err := domain.ParseLogicalProjectImportPlan(invalidData)
+	var domainErr *domain.Error
+	if !errors.As(err, &domainErr) || domainErr.Code != domain.CodeLimitExceeded {
+		t.Fatalf("parse over-long title error = %v, want CodeLimitExceeded", err)
+	}
+	invalidDocument.Issues[0].Title = "valid"
+	invalidData, err = domain.MarshalLogicalProjectDocument(invalidDocument)
 	if err != nil {
 		t.Fatal(err)
 	}
+	invalidPlan, err = domain.ParseLogicalProjectImportPlan(invalidData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalidPlan.Document.Issues[0].Title = overlongTitle
 	invalidPlan = assignImportDestinationIDs(t, invalidPlan)
 	db2, _ := openProjectDatabase(t, "Imported2", "")
 	projectRepository2, err := sqlite.NewProjectRepository(db2)
@@ -621,7 +630,6 @@ func TestApplyImportExemptFromGatesButValidatesFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = projectRepository2.ApplyLogicalProjectImport(ctx, invalidPlan)
-	var domainErr *domain.Error
 	if !errors.As(err, &domainErr) || domainErr.Code != domain.CodeLimitExceeded {
 		t.Fatalf("import with an over-long title error = %v, want CodeLimitExceeded (from domain.CreateIssueInput.Validate, not the interchange parser)", err)
 	}

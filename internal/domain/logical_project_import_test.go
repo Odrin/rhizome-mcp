@@ -3,12 +3,227 @@ package domain_test
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/oklog/ulid/v2"
 
 	"rhizome-mcp/internal/domain"
 )
+
+func TestParseLogicalProjectImportPlanJSONDepthAndDuplicateKeys(t *testing.T) {
+	t.Run("accepts depth 64", func(t *testing.T) {
+		payload := buildLogicalProjectDocumentWithNestedPayload(t, 60)
+		if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+			t.Fatalf("depth 64 rejected: %v", err)
+		}
+	})
+
+	t.Run("rejects depth 65", func(t *testing.T) {
+		payload := buildLogicalProjectDocumentWithNestedPayload(t, 61)
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "MAX_DEPTH", "$.document")
+	})
+
+	t.Run("rejects escaped duplicate keys", func(t *testing.T) {
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = 2
+			document["review_targets"] = []any{}
+			document["review_requests"] = []any{}
+			document["review_outcomes"] = []any{}
+			document["review_events"] = []any{}
+			document["extensions"] = map[string]any{"x": nil}
+		})
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(payload, &raw); err != nil {
+			t.Fatal(err)
+		}
+		raw["extensions"] = json.RawMessage(`{"x":{"a":1,"\u0061":2}}`)
+		payload, err := json.Marshal(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "DUPLICATE_KEY", "$.extensions.x.a")
+	})
+
+	t.Run("rejects duplicate extension namespaces", func(t *testing.T) {
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = 2
+			document["extensions"] = json.RawMessage(`{"gates":{},"\u0067ates":{}}`)
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "DUPLICATE_KEY", "$.extensions.gates")
+	})
+
+	t.Run("rejects text NUL with JSON path", func(t *testing.T) {
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			issues := document["issues"].([]any)
+			issues[1].(map[string]any)["title"] = "bad\x00title"
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "NUL_NOT_ALLOWED", "$.issues[1].title")
+	})
+
+	t.Run("rejects oversized issue title", func(t *testing.T) {
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			issues := document["issues"].([]any)
+			issues[1].(map[string]any)["title"] = strings.Repeat("界", domain.MaxTitleRunes+1)
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDomainErrorDetail(t, err, domain.CodeLimitExceeded, "MAX_RUNES", "$.issues[1].title")
+	})
+
+	t.Run("rejects invalid UTF-8", func(t *testing.T) {
+		payload := buildLogicalProjectDocument(nil)
+		payload = append(payload, 0xff)
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "INVALID_UTF8", "$.document")
+	})
+}
+
+func TestParseLogicalProjectImportPlanSupersedesGraph(t *testing.T) {
+	t.Run("accepts reversed forward decisions", func(t *testing.T) {
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			issues := document["issues"].([]any)
+			issueID := issues[1].(map[string]any)["id"]
+			one := ulid.Make().String()
+			two := ulid.Make().String()
+			document["decisions"] = []any{
+				map[string]any{"id": two, "issue_id": issueID, "title": "Two", "summary": "S", "content": "C", "status": "active", "supersedes_id": one, "created_by_session_id": nil, "created_at": "2026-07-17T18:24:06Z"},
+				map[string]any{"id": one, "issue_id": issueID, "title": "One", "summary": "S", "content": "C", "status": "superseded", "supersedes_id": nil, "created_by_session_id": nil, "created_at": "2026-07-17T18:24:05Z"},
+			}
+		})
+		if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+			t.Fatalf("forward decision supersede rejected: %v", err)
+		}
+	})
+
+	t.Run("rejects self decision supersede", func(t *testing.T) {
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			issues := document["issues"].([]any)
+			issueID := issues[1].(map[string]any)["id"]
+			id := ulid.Make().String()
+			document["decisions"] = []any{
+				map[string]any{"id": id, "issue_id": issueID, "title": "One", "summary": "S", "content": "C", "status": "active", "supersedes_id": id, "created_by_session_id": nil, "created_at": "2026-07-17T18:24:05Z"},
+			}
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "SUPERSEDES_SELF", "$.decisions[0].supersedes_id")
+	})
+
+	t.Run("rejects decision cycle", func(t *testing.T) {
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			issues := document["issues"].([]any)
+			issueID := issues[1].(map[string]any)["id"]
+			one := ulid.Make().String()
+			two := ulid.Make().String()
+			document["decisions"] = []any{
+				map[string]any{"id": one, "issue_id": issueID, "title": "One", "summary": "S", "content": "C", "status": "active", "supersedes_id": two, "created_by_session_id": nil, "created_at": "2026-07-17T18:24:05Z"},
+				map[string]any{"id": two, "issue_id": issueID, "title": "Two", "summary": "S", "content": "C", "status": "active", "supersedes_id": one, "created_by_session_id": nil, "created_at": "2026-07-17T18:24:06Z"},
+			}
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "SUPERSEDES_CYCLE", "$.decisions[0].supersedes_id")
+	})
+
+	t.Run("rejects cross scope decision", func(t *testing.T) {
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			issues := document["issues"].([]any)
+			oneIssue := issues[0].(map[string]any)["id"]
+			twoIssue := issues[1].(map[string]any)["id"]
+			one := ulid.Make().String()
+			two := ulid.Make().String()
+			document["decisions"] = []any{
+				map[string]any{"id": one, "issue_id": oneIssue, "title": "One", "summary": "S", "content": "C", "status": "active", "supersedes_id": two, "created_by_session_id": nil, "created_at": "2026-07-17T18:24:05Z"},
+				map[string]any{"id": two, "issue_id": twoIssue, "title": "Two", "summary": "S", "content": "C", "status": "superseded", "supersedes_id": nil, "created_by_session_id": nil, "created_at": "2026-07-17T18:24:06Z"},
+			}
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "INVALID_REFERENCE", "$.decisions[0].supersedes_id")
+	})
+}
+
+func TestParseLogicalProjectImportPlanReviewRequestSupersedesGraph(t *testing.T) {
+	t.Run("accepts valid forward reference", func(t *testing.T) {
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			issues := document["issues"].([]any)
+			issueID := issues[1].(map[string]any)["id"]
+			target := ulid.Make().String()
+			one := ulid.Make().String()
+			two := ulid.Make().String()
+			document["version"] = 2
+			document["review_targets"] = []any{map[string]any{"id": target, "issue_id": issueID, "issue_version": 1, "latest_event_id": 0, "artifact_ids": []any{}, "created_at": "2026-07-17T18:24:05Z"}}
+			document["review_requests"] = []any{
+				map[string]any{"id": two, "target_id": target, "issue_id": issueID, "target_issue_version": 1, "target_event_id": 0, "artifact_ids": []any{}, "status": "open", "supersedes_id": one, "created_at": "2026-07-17T18:24:07Z", "resolved_at": nil},
+				map[string]any{"id": one, "target_id": target, "issue_id": issueID, "target_issue_version": 1, "target_event_id": 0, "artifact_ids": []any{}, "status": "approved", "supersedes_id": nil, "created_at": "2026-07-17T18:24:06Z", "resolved_at": "2026-07-17T18:24:07Z"},
+			}
+			document["review_outcomes"] = []any{}
+			document["review_events"] = []any{}
+		})
+		if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+			t.Fatalf("forward review supersede rejected: %v", err)
+		}
+	})
+
+	t.Run("rejects cycle", func(t *testing.T) {
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			issues := document["issues"].([]any)
+			issueID := issues[1].(map[string]any)["id"]
+			target := ulid.Make().String()
+			one := ulid.Make().String()
+			two := ulid.Make().String()
+			document["version"] = 2
+			document["review_targets"] = []any{map[string]any{"id": target, "issue_id": issueID, "issue_version": 1, "latest_event_id": 0, "artifact_ids": []any{}, "created_at": "2026-07-17T18:24:05Z"}}
+			document["review_requests"] = []any{
+				map[string]any{"id": one, "target_id": target, "issue_id": issueID, "target_issue_version": 1, "target_event_id": 0, "artifact_ids": []any{}, "status": "open", "supersedes_id": two, "created_at": "2026-07-17T18:24:06Z", "resolved_at": nil},
+				map[string]any{"id": two, "target_id": target, "issue_id": issueID, "target_issue_version": 1, "target_event_id": 0, "artifact_ids": []any{}, "status": "open", "supersedes_id": one, "created_at": "2026-07-17T18:24:07Z", "resolved_at": nil},
+			}
+			document["review_outcomes"] = []any{}
+			document["review_events"] = []any{}
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "SUPERSEDES_CYCLE", "$.review_requests[0].supersedes_id")
+	})
+}
+
+func TestParseLogicalProjectImportPlanSupersedesInvalidReferences(t *testing.T) {
+	for _, tt := range []struct {
+		name, entity, reference, code string
+	}{
+		{"missing decision", "decisions", "missing", "INVALID_REFERENCE"},
+		{"self review", "review_requests", "self", "SUPERSEDES_SELF"},
+		{"missing review", "review_requests", "missing", "INVALID_REFERENCE"},
+		{"cross-scope review", "review_requests", "other", "INVALID_REFERENCE"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := buildLogicalProjectDocument(func(document map[string]any) {
+				issues := document["issues"].([]any)
+				issue1, issue2 := issues[0].(map[string]any)["id"], issues[1].(map[string]any)["id"]
+				one, two, missing := ulid.Make().String(), ulid.Make().String(), ulid.Make().String()
+				target1, target2 := ulid.Make().String(), ulid.Make().String()
+				reference := map[string]string{"self": one, "missing": missing, "other": two}[tt.reference]
+				if tt.entity == "decisions" {
+					document["decisions"] = []any{
+						map[string]any{"id": one, "issue_id": issue1, "title": "One", "summary": "S", "content": "C", "status": "active", "supersedes_id": reference, "created_by_session_id": nil, "created_at": "2026-07-17T18:24:05Z"},
+					}
+					return
+				}
+				document["version"] = 2
+				document["review_targets"] = []any{
+					map[string]any{"id": target1, "issue_id": issue1, "issue_version": 1, "latest_event_id": 0, "artifact_ids": []any{}, "created_at": "2026-07-17T18:24:05Z"},
+					map[string]any{"id": target2, "issue_id": issue2, "issue_version": 1, "latest_event_id": 0, "artifact_ids": []any{}, "created_at": "2026-07-17T18:24:05Z"},
+				}
+				document["review_requests"] = []any{
+					map[string]any{"id": one, "target_id": target1, "issue_id": issue1, "target_issue_version": 1, "target_event_id": 0, "artifact_ids": []any{}, "status": "open", "supersedes_id": reference, "created_at": "2026-07-17T18:24:06Z", "resolved_at": nil},
+					map[string]any{"id": two, "target_id": target2, "issue_id": issue2, "target_issue_version": 1, "target_event_id": 0, "artifact_ids": []any{}, "status": "open", "supersedes_id": nil, "created_at": "2026-07-17T18:24:06Z", "resolved_at": nil},
+				}
+			})
+			_, err := domain.ParseLogicalProjectImportPlan(payload)
+			assertDetail(t, err, tt.code, "$."+tt.entity+"[0].supersedes_id")
+		})
+	}
+}
 
 func TestParseLogicalProjectImportPlanValidationRules(t *testing.T) {
 	t.Run("accepts null session references", func(t *testing.T) {
@@ -452,6 +667,17 @@ func TestParseLogicalProjectImportPlanStructuredArtifactReferences(t *testing.T)
 			})
 		}
 	}
+}
+
+func buildLogicalProjectDocumentWithNestedPayload(t *testing.T, wraps int) []byte {
+	t.Helper()
+	nested := "[]"
+	for index := 0; index < wraps; index++ {
+		nested = "[" + nested + "]"
+	}
+	return buildLogicalProjectDocument(func(document map[string]any) {
+		document["events"].([]any)[0].(map[string]any)["payload"] = json.RawMessage(nested)
+	})
 }
 
 func buildLogicalProjectDocument(mutator func(map[string]any)) []byte {

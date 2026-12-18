@@ -19,6 +19,8 @@ every entity type -- comments, events, and the `extensions` namespaces
 alike -- shares that one budget, and the cap has deliberately not been
 raised as sections were added. A project large enough to exceed it needs a
 streaming importer, not a bigger constant.
+JSON containers are limited to 64 levels of nesting, counting the root
+container as level 1; this limit also applies inside extension payloads.
 
 The top-level document (version 2) is:
 
@@ -184,7 +186,9 @@ relation rules, and rejects self-relations, duplicates, and `blocks` cycles.
 `decisions` records contain `id`, `issue_id`, `title`, `summary`, `content`,
 `status`, `supersedes_id`, `created_by_session_id`, and `created_at`.
 `supersedes_id` may be null and, when present, must reference an included
-decision with the same mapped issue scope. `created_by_session_id` imports as
+decision with the same mapped issue scope. Decision and review-request
+supersession references may point forward, but must not be self-references or
+form cycles. `created_by_session_id` imports as
 `null`. All statuses, including historical `superseded` and `rejected`
 records, are retained.
 
@@ -387,7 +391,8 @@ The following are intentionally excluded:
 
 The exclusion of sessions avoids falsely attributing imported history to a
 currently connected client. Nullable session references in retained records
-are imported as `null`.
+are imported as `null`. Workflow policy event session IDs are exported as
+`null` and discarded on import, including from older documents.
 
 ## 6. Import validation and atomicity
 
