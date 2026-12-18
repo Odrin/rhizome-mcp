@@ -224,6 +224,13 @@ func rejectRequestBody(recorder *statusRecorder, status int, logger *slog.Logger
 		logger.Warn("failed to write rejected HTTP response", "error", err)
 	} else if err := writer.Flush(); err != nil {
 		logger.Warn("failed to flush rejected HTTP response", "error", err)
+	} else if halfCloser, ok := conn.(interface{ CloseWrite() error }); ok {
+		if err := halfCloser.CloseWrite(); err != nil {
+			logger.Warn("failed to half-close rejected HTTP connection", "error", err)
+		} else {
+			// Match net/http's bounded delay so clients can receive the 413 before a TCP reset.
+			time.Sleep(500 * time.Millisecond)
+		}
 	}
 	if err := conn.Close(); err != nil {
 		logger.Warn("failed to close rejected HTTP connection", "error", err)
