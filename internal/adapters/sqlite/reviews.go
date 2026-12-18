@@ -286,20 +286,36 @@ func (repository *ReviewRepository) ListReviewRequests(ctx context.Context, quer
 			`) = 0)) = ?`
 		args = append(args, *query.Claimable)
 	}
-	if query.AfterID != "" {
-		where += " AND (review_requests.created_at, review_requests.id) < (?, ?)"
-		args = append(args, query.AfterCreatedAt, query.AfterID)
-	}
 	var items []domain.ReviewRequest
 	staleTargets := map[string]bool{}
 	err := repository.db.readSnapshot(ctx, func(ctx context.Context, queryer Queryer) error {
-		offset := query.Offset
-		if query.AfterID != "" {
-			offset = 0
+		pageWhere := where
+		pageArgs := append([]any(nil), args...)
+		afterCreatedAt, afterID := query.AfterCreatedAt, query.AfterID
+		if afterID == "" && query.Offset > 0 {
+			legacyWhere := ""
+			var legacyArgs []any
+			if query.Status != nil {
+				legacyWhere = " WHERE status = ?"
+				legacyArgs = append(legacyArgs, string(*query.Status))
+			}
+			legacyArgs = append(legacyArgs, query.Offset-1)
+			err := queryer.QueryRowContext(ctx, `SELECT created_at, id FROM review_requests`+legacyWhere+
+				` ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET ?`, legacyArgs...).Scan(&afterCreatedAt, &afterID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if afterID != "" {
+			pageWhere += " AND (review_requests.created_at, review_requests.id) < (?, ?)"
+			pageArgs = append(pageArgs, afterCreatedAt, afterID)
 		}
 		rows, err := queryer.QueryContext(ctx, `SELECT `+reviewRequestColumnsQualified+`
             FROM review_requests
-            `+where+` ORDER BY review_requests.created_at DESC, review_requests.id DESC LIMIT ? OFFSET ?`, append(args, query.Limit+1, offset)...)
+            `+pageWhere+` ORDER BY review_requests.created_at DESC, review_requests.id DESC LIMIT ?`, append(pageArgs, query.Limit+1)...)
 		if err != nil {
 			return err
 		}

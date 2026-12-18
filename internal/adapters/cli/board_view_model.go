@@ -16,6 +16,7 @@ type boardStaticPageViewModel struct {
 	StatusCounts                []boardStatusCountViewModel
 	ActiveAttempts              []boardActiveAttemptViewModel
 	ActiveReservationCount      int
+	UnlistedReservations        []boardUnlistedReservationViewModel
 	BlockedIssues               []boardIssueRowViewModel
 	ReviewRequests              []boardReviewRequestViewModel
 	PlanningGraphSVG            template.HTML
@@ -45,6 +46,7 @@ type boardServedPageViewModel struct {
 	StatusCounts                []boardStatusCountViewModel
 	ActiveAttempts              []boardActiveAttemptViewModel
 	ActiveReservationCount      int
+	UnlistedReservations        []boardUnlistedReservationViewModel
 	BlockedIssues               []boardIssueRowViewModel
 	ReviewRequests              []boardReviewRequestViewModel
 	PlanningGraphSVG            template.HTML
@@ -99,6 +101,12 @@ type boardActiveAttemptViewModel struct {
 type boardReservationRowViewModel struct {
 	Kind         string
 	DisplayValue string
+}
+
+type boardUnlistedReservationViewModel struct {
+	AttemptID    string
+	IssueLabel   string
+	Reservations []boardReservationRowViewModel
 }
 
 type boardIssueRowViewModel struct {
@@ -241,6 +249,7 @@ func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewM
 		StatusCounts:                make([]boardStatusCountViewModel, 0, len(result.StatusCounts)),
 		ActiveAttempts:              make([]boardActiveAttemptViewModel, 0, len(result.ActiveAttempts)),
 		ActiveReservationCount:      len(result.ActiveReservations),
+		UnlistedReservations:        boardUnlistedReservations(result.ActiveReservations, result.ActiveAttempts, reviewMapping),
 		BlockedIssues:               make([]boardIssueRowViewModel, 0, len(result.BlockedIssues)),
 		ReviewRequests:              make([]boardReviewRequestViewModel, 0, len(result.ReviewRequests)),
 		PlanningGraphSVG:            template.HTML(renderBoardGraphSVG(result.PlanningGraph)),
@@ -321,6 +330,7 @@ func newBoardServedPageViewModel(result domain.BoardResult, state servedBoardSea
 		StatusCounts:                make([]boardStatusCountViewModel, 0, len(result.StatusCounts)),
 		ActiveAttempts:              make([]boardActiveAttemptViewModel, 0, len(result.ActiveAttempts)),
 		ActiveReservationCount:      len(result.ActiveReservations),
+		UnlistedReservations:        boardUnlistedReservations(result.ActiveReservations, result.ActiveAttempts, reviewMapping),
 		BlockedIssues:               make([]boardIssueRowViewModel, 0, len(result.BlockedIssues)),
 		ReviewRequests:              make([]boardReviewRequestViewModel, 0, len(result.ReviewRequests)),
 		PlanningGraphSVG:            template.HTML(renderServedBoardGraphSVG(result.PlanningGraph)),
@@ -578,12 +588,7 @@ func buildIssueStatusLine(detail domain.IssueDetail) string {
 	return "Stored status: " + string(detail.Issue.Status) + " · Effective status: " + string(EffectiveStatusForIssue(detail)) + " · Type: " + string(detail.Issue.Type) + " · Priority: " + string(detail.Issue.Priority)
 }
 
-// boardReservationsByAttempt groups active reservations by their owning
-// attempt ID, preserving id ordering within each group (the repository
-// orders ListReservations by created_at DESC, id DESC). Every active
-// reservation's owning attempt is, by definition, active, so grouping by
-// AttemptID against the already-fetched ActiveAttempts needs no separate
-// issue/session/lease-expiry lookup.
+// boardReservationsByAttempt preserves reservation ordering within each group.
 func boardReservationsByAttempt(reservations []domain.Reservation) map[string][]boardReservationRowViewModel {
 	grouped := make(map[string][]boardReservationRowViewModel, len(reservations))
 	for _, reservation := range reservations {
@@ -592,6 +597,33 @@ func boardReservationsByAttempt(reservations []domain.Reservation) map[string][]
 		})
 	}
 	return grouped
+}
+
+func boardUnlistedReservations(reservations []domain.Reservation, attempts []domain.ActiveAttemptSummary, mapping map[string]string) []boardUnlistedReservationViewModel {
+	visible := make(map[string]bool, len(attempts))
+	for _, attempt := range attempts {
+		visible[attempt.AttemptID] = true
+	}
+	groups := make([]boardUnlistedReservationViewModel, 0)
+	indexes := make(map[string]int)
+	for _, reservation := range reservations {
+		if visible[reservation.AttemptID] {
+			continue
+		}
+		index, ok := indexes[reservation.AttemptID]
+		if !ok {
+			index = len(groups)
+			indexes[reservation.AttemptID] = index
+			groups = append(groups, boardUnlistedReservationViewModel{
+				AttemptID:  reservation.AttemptID,
+				IssueLabel: issueDisplayLabel(reservation.IssueID, "", mapping),
+			})
+		}
+		groups[index].Reservations = append(groups[index].Reservations, boardReservationRowViewModel{
+			Kind: string(reservation.Kind), DisplayValue: reservation.DisplayValue,
+		})
+	}
+	return groups
 }
 
 func issueDisplayLabel(identifier string, displayID string, mapping map[string]string) string {

@@ -113,7 +113,8 @@ flag.
 **Active reservations:** only reservations held by active, unexpired attempts
 are counted against the limit. The `truncation.active_reservations` flag
 indicates that additional live reservations exist; overdue rows awaiting an
-expiry sweep cannot displace them.
+expiry sweep cannot displace them. Reservations whose holders fall outside
+the separately bounded attempt list are shown in their own grouped section.
 
 The planning graph is bounded separately, by a node budget (default 100 nodes,
 maximum 500), and it *does* report its cut: the response carries `truncated`

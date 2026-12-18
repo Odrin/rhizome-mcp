@@ -133,6 +133,35 @@ func TestRenderBoardHTMLCoverage(t *testing.T) {
 	})
 }
 
+func TestBoardRendersReservationsForAttemptsOutsideBound(t *testing.T) {
+	now := time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC)
+	result := domain.BoardResult{
+		GeneratedAt:    now,
+		ActiveAttempts: []domain.ActiveAttemptSummary{{AttemptID: "visible-attempt", IssueID: "visible-issue"}},
+		ActiveReservations: []domain.Reservation{
+			{AttemptID: "other-attempt", IssueID: "other-issue", Kind: domain.ResourceKindFile, DisplayValue: "outside/<script>.go"},
+			{AttemptID: "other-attempt", IssueID: "other-issue", Kind: domain.ResourceKindGlob, DisplayValue: "outside/**"},
+			{AttemptID: "visible-attempt", IssueID: "visible-issue", Kind: domain.ResourceKindFile, DisplayValue: "visible.go"},
+		},
+	}
+	for name, render := range map[string]func(domain.BoardResult) (string, error){"static": renderBoardHTML, "served": renderServedBoardHTML} {
+		t.Run(name, func(t *testing.T) {
+			html, err := render(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"other-attempt", "outside/&lt;script&gt;.go", "outside/**", "visible.go"} {
+				if !strings.Contains(html, want) {
+					t.Errorf("missing %q in board", want)
+				}
+			}
+			if strings.Contains(html, "outside/<script>.go") {
+				t.Fatal("unescaped reservation path in board")
+			}
+		})
+	}
+}
+
 func reservationReleaseReasonPtr(value domain.ReservationReleaseReason) *domain.ReservationReleaseReason {
 	return &value
 }

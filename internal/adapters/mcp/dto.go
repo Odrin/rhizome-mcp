@@ -1972,7 +1972,7 @@ func activityItemDTOFromDomain(item domain.ActivityItem) activityItemDTO {
 			TargetIssueVersion: item.Review.TargetIssueVersion, TargetEventID: item.Review.TargetEventID,
 			ArtifactIDs: append([]string{}, item.Review.ArtifactIDs...), Status: string(item.Review.Status),
 			SupersedesID: copyString(item.Review.SupersedesID), ActiveAttemptID: copyString(item.Review.ActiveAttemptID),
-			Claimable: item.Review.Status == domain.ReviewRequestStatusOpen, Version: item.Review.Version,
+			Claimable: item.ReviewClaimable, Version: item.Review.Version,
 			ResolvedAt: copyTime(item.Review.ResolvedAt),
 		}
 		result.Review = &review

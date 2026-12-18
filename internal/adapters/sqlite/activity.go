@@ -124,6 +124,21 @@ func loadIssueActivityFromQuery(ctx context.Context, query Queryer, canonicalIss
 	if err != nil {
 		return domain.IssueActivity{}, err
 	}
+	var reviews []domain.ReviewRequest
+	for _, item := range items {
+		if item.Review != nil && item.Review.Status == domain.ReviewRequestStatusOpen {
+			reviews = append(reviews, *item.Review)
+		}
+	}
+	staleTargets := make(map[string]bool, len(reviews))
+	if err := batchReviewTargetStaleness(ctx, query, reviews, staleTargets); err != nil {
+		return domain.IssueActivity{}, err
+	}
+	for i := range items {
+		if items[i].Review != nil {
+			items[i].ReviewClaimable = items[i].Review.Status == domain.ReviewRequestStatusOpen && !staleTargets[items[i].Review.ID]
+		}
+	}
 	if len(items) == 0 {
 		result.Items = []domain.ActivityItem{}
 	} else {

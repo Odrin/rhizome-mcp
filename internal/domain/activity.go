@@ -169,19 +169,20 @@ func (input GetIssueActivityInput) Validate() (GetIssueActivityInput, error) {
 
 // ActivityItem is one typed, heterogeneous activity result.
 type ActivityItem struct {
-	EntityType   ActivityEntityType  `json:"entity_type"`
-	EntityID     string              `json:"entity_id"`
-	IssueID      string              `json:"issue_id"`
-	OccurredAt   time.Time           `json:"occurred_at"`
-	Comment      *Comment            `json:"comment,omitempty"`
-	Decision     *Decision           `json:"decision,omitempty"`
-	Attempt      *WorkAttempt        `json:"attempt,omitempty"`
-	AttemptNote  *AttemptNote        `json:"attempt_note,omitempty"`
-	Event        *IssueEvent         `json:"event,omitempty"`
-	Artifact     *Artifact           `json:"artifact,omitempty"`
-	Review       *ReviewRequest      `json:"review,omitempty"`
-	GateEvidence *AttemptEvidence    `json:"gate_evidence,omitempty"`
-	Reservation  *ReservationSummary `json:"reservation,omitempty"`
+	EntityType      ActivityEntityType  `json:"entity_type"`
+	EntityID        string              `json:"entity_id"`
+	IssueID         string              `json:"issue_id"`
+	OccurredAt      time.Time           `json:"occurred_at"`
+	Comment         *Comment            `json:"comment,omitempty"`
+	Decision        *Decision           `json:"decision,omitempty"`
+	Attempt         *WorkAttempt        `json:"attempt,omitempty"`
+	AttemptNote     *AttemptNote        `json:"attempt_note,omitempty"`
+	Event           *IssueEvent         `json:"event,omitempty"`
+	Artifact        *Artifact           `json:"artifact,omitempty"`
+	Review          *ReviewRequest      `json:"review,omitempty"`
+	ReviewClaimable bool                `json:"-"`
+	GateEvidence    *AttemptEvidence    `json:"gate_evidence,omitempty"`
+	Reservation     *ReservationSummary `json:"reservation,omitempty"`
 }
 
 // IssueActivity is one cursor-paginated activity result.

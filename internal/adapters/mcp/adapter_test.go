@@ -1904,6 +1904,64 @@ func TestAddCommentAcceptsIdempotencyKey(t *testing.T) {
 	assertDomainError(t, conflicting, "IDEMPOTENCY_CONFLICT", false)
 }
 
+func TestReviewActivityClaimabilityReflectsFreshnessAndArchive(t *testing.T) {
+	ctx := context.Background()
+	db, source := openDatabase(t, filepath.Join(t.TempDir(), "activity-review-claimability.db"))
+	defer db.Close(ctx)
+	client, stop := newClient(t, composeServices(t, db, source))
+	defer stop()
+	createdIssue := call(t, client, "create_issue", map[string]any{"type": "task", "title": "Review activity target"})
+	var issue struct {
+		ID string `json:"id"`
+	}
+	decodeStructured(t, createdIssue, &issue)
+	if createdIssue.IsError {
+		t.Fatal("create issue failed")
+	}
+	repository, err := sqlite.NewReviewRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, eventID := currentReviewTargetPosition(t, db, issue.ID)
+	if _, err := repository.CreateReviewRequest(ctx, ports.CreateReviewRequestCommand{
+		RequestID: "01ARZ3NDEKTSV4RRFFQ69G5FA1", TargetID: "01ARZ3NDEKTSV4RRFFQ69G5FA2",
+		IssueID: issue.ID, TargetIssueVersion: version, TargetEventID: eventID,
+		Purposes: []string{"implementation"}, OccurredAt: source.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertClaimable := func(want bool) {
+		t.Helper()
+		response := call(t, client, "get_issue_activity", map[string]any{"issue_id": issue.ID, "types": []string{"reviews"}})
+		var output struct {
+			Items []struct {
+				Review *struct {
+					Claimable bool `json:"claimable"`
+				} `json:"review"`
+			} `json:"items"`
+		}
+		decodeStructured(t, response, &output)
+		if response.IsError || len(output.Items) != 1 || output.Items[0].Review == nil || output.Items[0].Review.Claimable != want {
+			t.Fatalf("activity = %+v, want claimable=%t", output, want)
+		}
+	}
+	assertClaimable(true)
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE issues SET version = version + 1 WHERE id = ?`, issue.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertClaimable(false)
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE issues SET version = ?, archived_at = ? WHERE id = ?`, version, sqlite.FormatStorageTime(source.Now()), issue.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertClaimable(false)
+}
+
 func TestReviewRequestToolsLifecycle(t *testing.T) {
 	ctx := context.Background()
 	db, source := openDatabase(t, filepath.Join(t.TempDir(), "review-tools.db"))

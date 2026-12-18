@@ -168,9 +168,22 @@ func TestReviewClaimabilityFiltersBeforePagination(t *testing.T) {
 		legacy := "2"
 		input.Cursor = &legacy
 		oldPage, err := service.ListReviewRequests(fixture.ctx, input)
-		if err != nil || len(oldPage.Items) != 2 || oldPage.Items[0].Request.ID != second.Items[0].Request.ID {
+		if err != nil || len(oldPage.Items) != 2 || !oldPage.HasMore || oldPage.Items[0].Request.ID != fmt.Sprintf("%026d", wantFirst-2) {
 			t.Fatalf("claimable=%v legacy offset: %+v, %v", claimable, oldPage, err)
 		}
+	}
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE issues SET archived_at = ? WHERE id = ?`, created, fmt.Sprintf("%026d", 108))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cursor, status, claimable := "2", "open", true
+	page, err := service.ListReviewRequests(fixture.ctx, application.ListReviewRequestsInput{
+		Limit: 2, Cursor: &cursor, Status: &status, Claimable: &claimable,
+	})
+	if err != nil || len(page.Items) != 2 || page.Items[0].Request.ID != fmt.Sprintf("%026d", 305) {
+		t.Fatalf("legacy offset after archive: %+v, %v", page, err)
 	}
 }
 

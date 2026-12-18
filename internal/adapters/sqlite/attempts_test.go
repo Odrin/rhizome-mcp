@@ -579,6 +579,64 @@ func TestReviewAttemptCompletionUpdatesRequestAndIssue(t *testing.T) {
 	}
 }
 
+func TestReviewAttemptRejectsCorruptTargetWithoutCompleting(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "review-corrupt-target")
+	defer fixture.close()
+	issue := createAttemptIssue(t, fixture, "review corrupt target", domain.StatusReview)
+	claim, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := sqlite.NewReviewRepository(fixture.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := repository.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+		RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issue.ID,
+		TargetIssueVersion: issue.Issue.Version, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
+		Purposes: []string{"implementation"}, OccurredAt: fixture.clock.Now(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ClaimReviewRequest(fixture.ctx, ports.ReviewMutationCommand{
+		RequestID: created.Request.ID, ExpectedVersion: created.Request.Version,
+		ActiveAttemptID: &claim.Attempt.ID, OccurredAt: fixture.clock.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE review_targets SET artifact_ids_json = '{}' WHERE id = ?`, created.Target.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	input := finishInput(claim, domain.AttemptOutcomeCompleted)
+	input.ReviewOutcome = reviewPointer(domain.ReviewOutcomeApproved)
+	if _, err := fixture.attempts.FinishAttempt(fixture.ctx, input); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+		t.Fatalf("FinishAttempt() error = %v, want STORAGE_CORRUPT", err)
+	}
+	var requestStatus, attemptStatus, issueStatus string
+	var outcomes, approvals int
+	if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		if err := query.QueryRowContext(ctx, `SELECT status FROM review_requests WHERE id = ?`, created.Request.ID).Scan(&requestStatus); err != nil {
+			return err
+		}
+		if err := query.QueryRowContext(ctx, `SELECT status FROM work_attempts WHERE id = ?`, claim.Attempt.ID).Scan(&attemptStatus); err != nil {
+			return err
+		}
+		if err := query.QueryRowContext(ctx, `SELECT status FROM issues WHERE id = ?`, issue.ID).Scan(&issueStatus); err != nil {
+			return err
+		}
+		return query.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM review_outcomes WHERE request_id = ?), (SELECT COUNT(*) FROM review_approvals WHERE request_id = ?)`, created.Request.ID, created.Request.ID).Scan(&outcomes, &approvals)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if requestStatus != "claimed" || attemptStatus != "active" || issueStatus != "review" || outcomes != 0 || approvals != 0 {
+		t.Fatalf("mutated state after corrupt target: request=%s attempt=%s issue=%s outcomes=%d approvals=%d", requestStatus, attemptStatus, issueStatus, outcomes, approvals)
+	}
+}
+
 func TestReviewAttemptChangesRequestedCompletesIssueToReady(t *testing.T) {
 	fixture := newAttemptTestFixture(t, "review-changes-requested")
 	defer fixture.close()

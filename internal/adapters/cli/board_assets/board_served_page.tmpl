@@ -64,6 +64,11 @@
 </table></div>
 {{else}}<p class="empty">No active attempts.</p>
 {{end}}
+{{if .UnlistedReservations}}<h3>Reservations for other active attempts</h3>
+<div class="table-scroll"><table>
+<thead><tr><th>Attempt</th><th>Issue</th><th>Reservations</th></tr></thead>
+<tbody>{{range .UnlistedReservations}}<tr><td>{{.AttemptID}}</td><td>{{.IssueLabel}}</td><td><ul class="reservations">{{range .Reservations}}<li>{{.Kind}}: {{.DisplayValue}}</li>{{end}}</ul></td></tr>{{end}}</tbody>
+</table></div>{{end}}
 {{if .ActiveAttemptsTruncated}}<p class="empty">Showing the first 100 active attempts; more exist.</p>{{end}}
 {{if .ActiveReservationsTruncated}}<p class="empty">Showing the first 100 resource reservations; more exist.</p>{{end}}
 </section>

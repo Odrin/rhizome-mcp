@@ -197,11 +197,12 @@ Review listing orders by `(created_at DESC, id DESC)` and returns an opaque
 The cursor seeks strictly after the last returned request, including when
 timestamps tie, so newly inserted head rows cannot shift subsequent pages.
 Previously issued non-negative decimal offset cursors remain accepted; their
-first continuation uses the keyset form. Status and claimability filtering
-retain their existing semantics: claimability is derived after the bounded
-status-filtered page, not used to refill a page. Page selection and its
-batched, issue-scoped freshness projection run in one read snapshot. A claim
-still checks freshness inside its authoritative writer transaction.
+offset is interpreted against the original status-filtered list, then the
+first continuation uses keyset form. Status and claimability filters are
+applied before the page limit, and actionable requests on archived issues are
+excluded. Page selection and its batched, issue-scoped freshness projection
+run in one read snapshot. A claim still checks freshness inside its
+authoritative writer transaction.
 
 ## Follow-up and re-review
 
