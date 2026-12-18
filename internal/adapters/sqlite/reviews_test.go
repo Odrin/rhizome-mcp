@@ -3,6 +3,8 @@ package sqlite_test
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -99,6 +101,126 @@ func TestReviewListKeysetKeepsTimestampTiesAndAcceptsLegacyOffsets(t *testing.T)
 			t.Fatalf("cursor %q error = %v", invalid, err)
 		}
 	}
+	for _, payload := range []string{
+		`{"t":"2026-01-01T00:00:00.000000000Z","i":"00000000000000000000000026"}`,
+		`{"t":"2026-01-01T00:00:00.000000000Z","i":"00000000000000000000000026","o":2,"unexpected":1}`,
+		fmt.Sprintf(`{"t":"2026-01-01T00:00:00.000000000Z","i":"00000000000000000000000026","o":%d}`, int(^uint(0)>>1)),
+		fmt.Sprintf(`{"t":"2026-01-01T00:00:00.000000000Z","i":"00000000000000000000000026","o":%d}`, int(^uint(0)>>1)-2),
+	} {
+		invalid := "k1:" + base64.RawURLEncoding.EncodeToString([]byte(payload))
+		if _, err := service.ListReviewRequests(fixture.ctx, application.ListReviewRequestsInput{Limit: 2, Cursor: &invalid}); !errors.Is(err, &domain.Error{Code: domain.CodeInvalidArgument}) {
+			t.Errorf("cursor payload %q error = %v, want invalid argument", payload, err)
+		}
+	}
+}
+
+func TestReviewClaimabilityFiltersBeforePagination(t *testing.T) {
+	fixture := newReviewFixture(t, "review-filtered-pages")
+	defer fixture.close()
+	created := sqlite.FormatStorageTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		for i := 1; i <= 8; i++ {
+			issueID, targetID, requestID := fmt.Sprintf("%026d", 100+i), fmt.Sprintf("%026d", 200+i), fmt.Sprintf("%026d", 300+i)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO issues(id, sequence_no, type, title, status, priority, version, created_at, updated_at)
+				VALUES (?, ?, 'task', 'review', 'review', 'medium', 1, ?, ?)`, issueID, i, created, created); err != nil {
+				return err
+			}
+			targetVersion := 1
+			if i%2 == 0 {
+				targetVersion = 2
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at)
+				VALUES (?, ?, ?, 0, '[]', '["implementation"]', 1, ?)`, targetID, issueID, targetVersion, created); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, version, created_at)
+				VALUES (?, ?, ?, ?, 0, '[]', '["implementation"]', 'open', 1, ?)`, requestID, targetID, issueID, targetVersion, created); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	issues, err := sqlite.NewIssueRepository(fixture.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := application.NewReviewService(fixture.repository, issues, clock.NewFakeClock(time.Now().UTC()), fixture.generator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, claimable := range []bool{true, false} {
+		input := application.ListReviewRequestsInput{Limit: 2, Claimable: &claimable}
+		first, err := service.ListReviewRequests(fixture.ctx, input)
+		wantFirst := 307
+		if !claimable {
+			wantFirst = 308
+		}
+		if err != nil || len(first.Items) != 2 || !first.HasMore || first.NextCursor == nil || first.Items[0].Request.ID != fmt.Sprintf("%026d", wantFirst) {
+			t.Fatalf("claimable=%v first page: %+v, %v", claimable, first, err)
+		}
+		input.Cursor = first.NextCursor
+		second, err := service.ListReviewRequests(fixture.ctx, input)
+		if err != nil || len(second.Items) != 2 || second.HasMore || second.NextCursor != nil || second.Items[0].Request.ID != fmt.Sprintf("%026d", wantFirst-4) {
+			t.Fatalf("claimable=%v second page: %+v, %v", claimable, second, err)
+		}
+		legacy := "2"
+		input.Cursor = &legacy
+		oldPage, err := service.ListReviewRequests(fixture.ctx, input)
+		if err != nil || len(oldPage.Items) != 2 || oldPage.Items[0].Request.ID != second.Items[0].Request.ID {
+			t.Fatalf("claimable=%v legacy offset: %+v, %v", claimable, oldPage, err)
+		}
+	}
+}
+
+func TestReviewReadsRejectCorruptStoredFields(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		table string
+		field string
+		value string
+	}{
+		{"request artifacts", "review_requests", "artifact_ids_json", "{}"},
+		{"target artifacts", "review_targets", "artifact_ids_json", "{}"},
+		{"target purposes", "review_targets", "purposes_json", "[1]"},
+		{"request timestamp", "review_requests", "created_at", "invalid"},
+		{"target timestamp", "review_targets", "created_at", "invalid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newReviewFixture(t, "review-corrupt-fields")
+			defer fixture.close()
+			issueID := fixture.insertIssue(t, "review corruption")
+			created, err := fixture.repository.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+				Purposes: []string{"implementation"}, RequestID: fixture.newID(t), TargetID: fixture.newID(t),
+				IssueID: issueID, TargetIssueVersion: 1, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
+				OccurredAt: time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := created.Request.ID
+			if tc.table == "review_targets" {
+				id = created.Target.ID
+			}
+			if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+				_, err := tx.ExecContext(ctx, `UPDATE `+tc.table+` SET `+tc.field+` = ? WHERE id = ?`, tc.value, id)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, err = fixture.repository.GetReviewRequest(fixture.ctx, created.Request.ID)
+			if !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+				t.Errorf("GetReviewRequest() error = %v, want STORAGE_CORRUPT", err)
+			}
+			if tc.table == "review_requests" {
+				_, err = fixture.repository.ListReviewRequests(fixture.ctx, ports.ListReviewRequestsQuery{Limit: 10})
+				if !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+					t.Errorf("ListReviewRequests() error = %v, want STORAGE_CORRUPT", err)
+				}
+			}
+		})
+	}
 }
 
 func TestReviewRepositoryLifecycleCreatesEventsAndOutcome(t *testing.T) {
@@ -139,22 +261,9 @@ func TestReviewRepositoryLifecycleCreatesEventsAndOutcome(t *testing.T) {
 		t.Fatalf("claimed request = %+v", claimed.Request)
 	}
 
-	resolved, err := fixture.repository.ResolveReviewRequest(fixture.ctx, ports.ResolveReviewRequestCommand{
-		OutcomeID:       fixture.newID(t),
-		RequestID:       claimed.Request.ID,
-		ExpectedVersion: claimed.Request.Version,
-		AttemptID:       attemptID,
-		Outcome:         domain.ReviewOutcomeApproved,
-		OccurredAt:      time.Date(2026, 7, 17, 12, 2, 0, 0, time.UTC),
-	})
-	if err != nil {
-		t.Fatalf("ResolveReviewRequest() error = %v", err)
-	}
+	resolved := fixture.finishReview(t, claimed.Request.ID, attemptID, domain.ReviewOutcomeApproved, nil, time.Date(2026, 7, 17, 12, 2, 0, 0, time.UTC))
 	if resolved.Request.Status != domain.ReviewRequestStatusApproved {
 		t.Fatalf("resolved status = %q, want approved", resolved.Request.Status)
-	}
-	if resolved.Outcome.Outcome != domain.ReviewOutcomeApproved {
-		t.Fatalf("outcome = %+v, want approved", resolved.Outcome)
 	}
 
 	var count int
@@ -165,6 +274,100 @@ func TestReviewRepositoryLifecycleCreatesEventsAndOutcome(t *testing.T) {
 	}
 	if count != 3 {
 		t.Fatalf("review event count = %d, want 3", count)
+	}
+}
+
+func TestReviewRepositoryRejectsDirectResolution(t *testing.T) {
+	fixture := newReviewFixture(t, "review-direct-resolution")
+	defer fixture.close()
+	issueID := fixture.insertIssue(t, "direct resolution")
+	attemptID := fixture.insertReviewAttempt(t, issueID)
+	created, err := fixture.repository.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+		RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issueID,
+		TargetIssueVersion: 1, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
+		Purposes: []string{"implementation"}, OccurredAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := fixture.repository.ClaimReviewRequest(fixture.ctx, ports.ReviewMutationCommand{
+		RequestID: created.Request.ID, ExpectedVersion: created.Request.Version,
+		ActiveAttemptID: &attemptID, OccurredAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, outcome := range []domain.ReviewOutcome{domain.ReviewOutcomeApproved, domain.ReviewOutcomeChangesRequested, domain.ReviewOutcomeBlocked} {
+		_, err := fixture.repository.ResolveReviewRequest(fixture.ctx, ports.ResolveReviewRequestCommand{
+			RequestID: claimed.Request.ID, ExpectedVersion: claimed.Request.Version,
+			OutcomeID: fixture.newID(t), AttemptID: attemptID, Outcome: outcome, OccurredAt: time.Now().UTC(),
+		})
+		if !errors.Is(err, &domain.Error{Code: domain.CodeInvalidArgument}) {
+			t.Fatalf("direct %s resolution error = %v, want invalid argument", outcome, err)
+		}
+	}
+	got, err := fixture.repository.GetReviewRequest(fixture.ctx, claimed.Request.ID)
+	if err != nil || got.Request.Status != domain.ReviewRequestStatusClaimed || got.Request.ActiveAttemptID == nil || *got.Request.ActiveAttemptID != attemptID {
+		t.Fatalf("request changed after direct resolution: %+v, %v", got.Request, err)
+	}
+}
+
+func TestReviewRepositoryGetUsesOneSnapshotDuringConcurrentChanges(t *testing.T) {
+	fixture := newReviewFixture(t, "review-get-snapshot")
+	defer fixture.close()
+	issueID := fixture.insertIssue(t, "snapshot consistency")
+	now := time.Now().UTC()
+	created, err := fixture.repository.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+		RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issueID,
+		TargetIssueVersion: 1, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
+		Purposes: []string{"implementation"}, OccurredAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	writesDone := make(chan error, 1)
+	go func() {
+		<-start
+		for i := 0; i < 300; i++ {
+			version, status := 1, "open"
+			var resolvedAt any
+			if i%2 == 0 {
+				version, status, resolvedAt = 2, "cancelled", sqlite.FormatStorageTime(now)
+			}
+			err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+				if _, err := tx.ExecContext(ctx, `UPDATE issues SET version = ? WHERE id = ?`, version, issueID); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, `UPDATE review_requests SET status = ?, resolved_at = ? WHERE id = ?`, status, resolvedAt, created.Request.ID)
+				return err
+			})
+			if err != nil {
+				writesDone <- err
+				return
+			}
+		}
+		writesDone <- nil
+	}()
+	close(start)
+	var readErr error
+	for i := 0; i < 600; i++ {
+		result, err := fixture.repository.GetReviewRequest(fixture.ctx, created.Request.ID)
+		if err != nil {
+			readErr = err
+			break
+		}
+		if (result.Request.Status == domain.ReviewRequestStatusOpen && result.TargetStale) ||
+			(result.Request.Status == domain.ReviewRequestStatusCancelled && !result.TargetStale) {
+			readErr = fmt.Errorf("inconsistent request status %s and stale=%t", result.Request.Status, result.TargetStale)
+			break
+		}
+	}
+	if err := <-writesDone; err != nil {
+		t.Fatal(err)
+	}
+	if readErr != nil {
+		t.Fatal(readErr)
 	}
 }
 
@@ -197,17 +400,7 @@ func TestReviewRepositorySupportsChangesRequestedFollowUpAndReReview(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolved, err := fixture.repository.ResolveReviewRequest(fixture.ctx, ports.ResolveReviewRequestCommand{
-		OutcomeID:       fixture.newID(t),
-		RequestID:       claimed.Request.ID,
-		ExpectedVersion: claimed.Request.Version,
-		AttemptID:       attemptID,
-		Outcome:         domain.ReviewOutcomeChangesRequested,
-		OccurredAt:      time.Date(2026, 7, 17, 17, 2, 0, 0, time.UTC),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	resolved := fixture.finishReview(t, claimed.Request.ID, attemptID, domain.ReviewOutcomeChangesRequested, nil, time.Date(2026, 7, 17, 17, 2, 0, 0, time.UTC))
 	if resolved.Request.Status != domain.ReviewRequestStatusChangesRequested {
 		t.Fatalf("changes requested status = %q, want changes_requested", resolved.Request.Status)
 	}
@@ -277,23 +470,15 @@ func TestReviewRepositoryBlockedOutcomeKeepsReason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolved, err := fixture.repository.ResolveReviewRequest(fixture.ctx, ports.ResolveReviewRequestCommand{
-		OutcomeID:       fixture.newID(t),
-		RequestID:       claimed.Request.ID,
-		ExpectedVersion: claimed.Request.Version,
-		AttemptID:       attemptID,
-		Outcome:         domain.ReviewOutcomeBlocked,
-		Reason:          reviewStringPtr("needs design"),
-		OccurredAt:      time.Date(2026, 7, 17, 18, 2, 0, 0, time.UTC),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	resolved := fixture.finishReview(t, claimed.Request.ID, attemptID, domain.ReviewOutcomeBlocked, reviewStringPtr("needs design"), time.Date(2026, 7, 17, 18, 2, 0, 0, time.UTC))
 	if resolved.Request.Status != domain.ReviewRequestStatusBlocked {
 		t.Fatalf("blocked status = %q, want blocked", resolved.Request.Status)
 	}
-	if resolved.Outcome.Reason == nil || *resolved.Outcome.Reason != "needs design" {
-		t.Fatalf("blocked reason = %+v", resolved.Outcome.Reason)
+	var reason string
+	if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		return query.QueryRowContext(ctx, `SELECT reason FROM review_outcomes WHERE request_id = ?`, claimed.Request.ID).Scan(&reason)
+	}); err != nil || reason != "needs design" {
+		t.Fatalf("blocked reason = %q, error = %v", reason, err)
 	}
 }
 
@@ -1069,6 +1254,41 @@ func (fixture *reviewRepositoryFixture) insertReviewAttempt(t *testing.T, issueI
 		t.Fatal(err)
 	}
 	return attemptID
+}
+
+func (fixture *reviewRepositoryFixture) finishReview(t *testing.T, requestID, attemptID string, outcome domain.ReviewOutcome, reason *string, now time.Time) ports.GetReviewRequestResult {
+	t.Helper()
+	const token = "review-fixture-token"
+	hash := sha256.Sum256([]byte(token))
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE work_attempts SET lease_token_hash = ? WHERE id = ?`, hash[:], attemptID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE issues SET status = 'review' WHERE id = (SELECT issue_id FROM work_attempts WHERE id = ?)`, attemptID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repository, err := sqlite.NewAttemptRepository(fixture.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := application.NewAttemptService(repository, clock.NewFakeClock(now), fixture.generator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.FinishAttempt(fixture.ctx, domain.FinishAttemptInput{
+		AttemptID: attemptID, LeaseToken: token, Outcome: domain.AttemptOutcomeCompleted,
+		ResultSummary: "review complete", ReviewOutcome: &outcome, BlockedReason: reason,
+	})
+	if err != nil {
+		t.Fatalf("FinishAttempt() error = %v", err)
+	}
+	result, err := fixture.repository.GetReviewRequest(fixture.ctx, requestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
 }
 
 func (fixture *reviewRepositoryFixture) newID(t *testing.T) string {

@@ -58,6 +58,9 @@ type ListReservationHistoryQuery struct {
 // lifecycle states and cursor pagination in one call.
 type ListReservationsCommand struct {
 	Input domain.ListResourceReservationsInput
+	// LiveLeaseAt, when set, restricts results to reservations whose attempts
+	// are active and unexpired at this time, before pagination.
+	LiveLeaseAt *time.Time
 }
 
 // ReservationRepository persists resource reservations and enforces

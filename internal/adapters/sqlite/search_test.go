@@ -124,6 +124,48 @@ func TestSearchRanksPaginatesAndFiltersIndexedEntities(t *testing.T) {
 	_ = second
 }
 
+func TestSearchAcceptsDerivedTitleLengthsAndRejectsOversizeIssueTitle(t *testing.T) {
+	_, db, _ := openIssueService(t)
+	ctx := context.Background()
+	titles := []struct {
+		kind  domain.SearchEntityType
+		id    string
+		title string
+	}{
+		{domain.SearchEntityTypeReview, "01ARZ3NDEKTSV4RRFFQ69G5FA1", strings.Repeat("r", domain.MaxTitleRunes) + " review"},
+		{domain.SearchEntityTypeWorkflowPolicy, "01ARZ3NDEKTSV4RRFFQ69G5FA2", strings.Repeat("p", 500)},
+		{domain.SearchEntityTypeReservation, "01ARZ3NDEKTSV4RRFFQ69G5FA3", strings.Repeat("f", 500)},
+	}
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		for _, item := range titles {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO search_index(entity_type, entity_id, issue_id, title, content) VALUES (?, ?, NULL, ?, 'needle')`, item.kind, item.id, item.title); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repository, err := sqlite.NewSearchRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := repository.Search(ctx, portsSearch(domain.SearchInput{Query: "needle", Limit: 10}))
+	if err != nil || len(page.Results) != len(titles) {
+		t.Fatalf("derived-title search = %+v, %v", page, err)
+	}
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO search_index(entity_type, entity_id, issue_id, title, content) VALUES ('issue', ?, NULL, ?, 'badneedle')`,
+			"01ARZ3NDEKTSV4RRFFQ69G5FA4", strings.Repeat("x", domain.MaxTitleRunes+1))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.Search(ctx, portsSearch(domain.SearchInput{Query: "badneedle", Limit: 10})); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+		t.Fatalf("oversize issue title error = %v, want storage corruption", err)
+	}
+}
+
 func TestSearchClassifiesParserNoSuchColumnAsInvalidQuery(t *testing.T) {
 	service, db, now := openIssueService(t)
 	ctx := context.Background()

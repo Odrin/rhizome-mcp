@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -56,6 +57,57 @@ func latestEventIDForIssue(t *testing.T, db *sqlite.DB, issueID string) int64 {
 func TestNewBoardSnapshotRepositoryRejectsNilDB(t *testing.T) {
 	if _, err := sqlite.NewBoardSnapshotRepository(nil); !errors.Is(err, &domain.Error{Code: domain.CodeStorageConfiguration}) {
 		t.Fatalf("NewBoardSnapshotRepository(nil) error = %v, want %s", err, domain.CodeStorageConfiguration)
+	}
+}
+
+func TestBoardSnapshotFiltersOverdueReservationsBeforeLimit(t *testing.T) {
+	db, _, now, fakeClock, bundle := openBoardSnapshotFixture(t)
+	liveIssueID := "01ARZ3NDEKTSV4RRFFQ69G5FA0"
+	expiredIssueID := "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	liveAttemptID := "01ARZ3NDEKTSV4RRFFQ69G5FA2"
+	expiredAttemptID := "01ARZ3NDEKTSV4RRFFQ69G5FA3"
+	for index, id := range []string{liveIssueID, expiredIssueID} {
+		if err := seedIssue(t, db, id, int64(index+1), domain.StatusReady, "reservation holder", nil, nil, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := seedAttempt(t, db, liveAttemptID, liveIssueID, domain.AttemptStatusActive, now.Add(time.Minute), now.Add(-time.Minute), nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedAttempt(t, db, expiredAttemptID, expiredIssueID, domain.AttemptStatusActive, now, now.Add(-time.Minute), nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedReservation(t, db, "01ARZ3NDEKTSV4RRFFQ69G5FA4", liveIssueID, liveAttemptID, domain.ResourceKindFile, "live.go", domain.ReservationStatusActive, now.Add(-time.Second), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	generator := newTestULIDGenerator(t, now)
+	for i := 0; i <= domain.MaxBoardCollectionLimit; i++ {
+		id, err := generator.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := seedReservation(t, db, id, expiredIssueID, expiredAttemptID, domain.ResourceKindFile, fmt.Sprintf("expired-%d.go", i), domain.ReservationStatusActive, now, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	board, err := bundle.BoardService.GetBoard(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(board.ActiveReservations) != 1 || board.ActiveReservations[0].DisplayValue != "live.go" {
+		t.Fatalf("active reservations = %+v, want the live holder", board.ActiveReservations)
+	}
+	composed, err := application.NewBoardService(bundle.IssueService, bundle.AttemptService, bundle.ReservationService,
+		bundle.ReviewService, bundle.GraphService, bundle.WorkflowPolicyService, fakeClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallback, err := composed.GetBoard(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fallback.ActiveReservations) != 1 || fallback.ActiveReservations[0].DisplayValue != "live.go" || fallback.Truncation.ActiveReservations {
+		t.Fatalf("composed active reservations = %+v (truncation %+v), want the live holder without truncation", fallback.ActiveReservations, fallback.Truncation)
 	}
 }
 

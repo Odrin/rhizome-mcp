@@ -368,67 +368,9 @@ func TestSQLiteReviewEventsPersistSessionAttribution(t *testing.T) {
 	}
 	assertNullStringEqual(t, readNullString(t, fixture.db, `SELECT session_id FROM issue_events WHERE issue_id = ? AND event_type = 'review_claimed' ORDER BY id DESC LIMIT 1`, issueID), sessionA)
 
-	// Attempt-driven resolution persists caller's session_id.
-	if _, err := fixture.repository.ResolveReviewRequest(fixture.ctx, ports.ResolveReviewRequestCommand{
-		OutcomeID:       fixture.newID(t),
+	if _, err := fixture.repository.CancelReviewRequest(fixture.ctx, ports.ReviewMutationCommand{
 		RequestID:       claimed.Request.ID,
 		ExpectedVersion: claimed.Request.Version,
-		AttemptID:       attemptID,
-		SessionID:       &sb,
-		Outcome:         domain.ReviewOutcomeApproved,
-		OccurredAt:      now.Add(3 * time.Minute),
-	}); err != nil {
-		t.Fatalf("ResolveReviewRequest() error = %v", err)
-	}
-	assertNullStringEqual(t, readNullString(t, fixture.db, `SELECT session_id FROM issue_events WHERE issue_id = ? AND event_type = 'review_approved' ORDER BY id DESC LIMIT 1`, issueID), sessionB)
-
-	// Open second request on the same issue after terminating attemptID, claim a fresh active attempt,
-	// and cancel with sessionB: both review_cancelled and attempt_cancelled must carry sessionB.
-	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
-		_, err := tx.ExecContext(ctx, `UPDATE work_attempts SET status = 'completed', finished_at = ? WHERE id = ?`, sqlite.FormatStorageTime(now.Add(3*time.Minute)), attemptID)
-		return err
-	}); err != nil {
-		t.Fatalf("complete first review attempt: %v", err)
-	}
-	second, err := fixture.repository.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
-		RequestID:          fixture.newID(t),
-		TargetID:           fixture.newID(t),
-		IssueID:            issueID,
-		TargetIssueVersion: 1,
-		TargetEventID:      4,
-		ArtifactIDs:        []string{"a-3"},
-		Purposes:           []string{"implementation"},
-		SessionID:          &sa,
-		OccurredAt:         now.Add(4 * time.Minute),
-	})
-	if err != nil {
-		t.Fatalf("CreateReviewRequest(second) error = %v", err)
-	}
-	secondAttemptID := fixture.newID(t)
-	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
-		ts := sqlite.FormatStorageTime(now.Add(4 * time.Minute))
-		exp := sqlite.FormatStorageTime(now.Add(time.Hour))
-		_, err := tx.ExecContext(ctx, `INSERT INTO work_attempts(
-			id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start,
-			lease_token_hash, lease_expires_at, started_at, last_heartbeat_at
-		) VALUES (?, ?, 'review', 'active', 1, 0, X'02', ?, ?, ?)`, secondAttemptID, issueID, exp, ts, ts)
-		return err
-	}); err != nil {
-		t.Fatalf("insert second review attempt: %v", err)
-	}
-	claimedSecond, err := fixture.repository.ClaimReviewRequest(fixture.ctx, ports.ReviewMutationCommand{
-		RequestID:       second.Request.ID,
-		ExpectedVersion: second.Request.Version,
-		ActiveAttemptID: &secondAttemptID,
-		SessionID:       &sa,
-		OccurredAt:      now.Add(4*time.Minute + 30*time.Second),
-	})
-	if err != nil {
-		t.Fatalf("ClaimReviewRequest(second) error = %v", err)
-	}
-	if _, err := fixture.repository.CancelReviewRequest(fixture.ctx, ports.ReviewMutationCommand{
-		RequestID:       claimedSecond.Request.ID,
-		ExpectedVersion: claimedSecond.Request.Version,
 		SessionID:       &sb,
 		OccurredAt:      now.Add(5 * time.Minute),
 	}); err != nil {

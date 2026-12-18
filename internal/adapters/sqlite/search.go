@@ -284,7 +284,16 @@ func scanSearchResult(scanner scanner) (domain.SearchResult, error) {
 			return domain.SearchResult{}, searchCorruptField(err, "issue_id", "INVALID_ULID")
 		}
 	}
-	if err := domain.ValidateText("title", title, domain.MaxTitleRunes); err != nil {
+	titleLimit := domain.MaxTitleRunes
+	switch kind {
+	case domain.SearchEntityTypeReview:
+		titleLimit += len(" review")
+	case domain.SearchEntityTypeWorkflowPolicy:
+		titleLimit = domain.MaxPolicyRequirements*domain.MaxPolicyKeyRunes + domain.MaxPolicyRequirements - 1
+	case domain.SearchEntityTypeReservation:
+		titleLimit = domain.MaxResourcePathRunes
+	}
+	if err := domain.ValidateText("title", title, titleLimit); err != nil {
 		return domain.SearchResult{}, searchCorrupt(err)
 	}
 	if err := domain.ValidateText("snippet", snippet, domain.MaxSearchSnippetRunes); err != nil {

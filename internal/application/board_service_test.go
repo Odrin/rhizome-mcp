@@ -107,6 +107,9 @@ func TestBoardServiceGetBoardAggregatesBoundedCollectionsAndGraph(t *testing.T) 
 	if reservationRepo.listCommand.Input.Limit != domain.MaxBoardCollectionLimit {
 		t.Fatalf("active reservation limit = %d", reservationRepo.listCommand.Input.Limit)
 	}
+	if reservationRepo.listCommand.LiveLeaseAt == nil || !reservationRepo.listCommand.LiveLeaseAt.Equal(now) {
+		t.Fatalf("active reservation lease time = %v, want %v", reservationRepo.listCommand.LiveLeaseAt, now)
+	}
 	if reviewRepo.listQuery.Status == nil || *reviewRepo.listQuery.Status != domain.ReviewRequestStatusOpen {
 		t.Fatalf("review status query = %#v", reviewRepo.listQuery.Status)
 	}
@@ -787,15 +790,9 @@ func TestBoardServiceGetBoardReportsPerCollectionTruncation(t *testing.T) {
 	}
 }
 
-// TestBoardServiceReservationTruncationIsPreFilter verifies that the
-// ActiveReservations truncation flag (D2 guarantee) comes from the
-// pre-filter page's HasMore, not the post-filter reservation count.
-// This proves that truncation detection happens before the attempt-filter,
-// so a reader can trust "more exist" even when the filter removes rows.
-func TestBoardServiceReservationTruncationIsPreFilter(t *testing.T) {
+func TestBoardServiceReservationTruncationUsesLivePage(t *testing.T) {
 	now := time.Date(2026, 8, 25, 11, 0, 0, 0, time.UTC)
 
-	// Create two reservations: one owned by an active attempt, one orphaned.
 	issueRepo := &boardRecordingIssueRepository{}
 	attemptRepo := &boardRecordingAttemptRepository{
 		listResult: domain.ActiveAttemptList{
@@ -809,9 +806,8 @@ func TestBoardServiceReservationTruncationIsPreFilter(t *testing.T) {
 		listResult: domain.ReservationList{
 			Items: []domain.Reservation{
 				{ID: "reservation-1", IssueID: "issue-1", AttemptID: "active-attempt", Kind: domain.ResourceKindFile, DisplayValue: "a.go", Status: domain.ReservationStatusActive},
-				{ID: "reservation-2", IssueID: "issue-2", AttemptID: "orphaned-attempt", Kind: domain.ResourceKindFile, DisplayValue: "b.go", Status: domain.ReservationStatusActive},
 			},
-			HasMore: true, // Pre-filter page has more (indicates truncation)
+			HasMore: true,
 		},
 	}
 	reviewRepo := &boardRecordingReviewRepository{
@@ -830,20 +826,16 @@ func TestBoardServiceReservationTruncationIsPreFilter(t *testing.T) {
 		t.Fatalf("GetBoard() error = %v", err)
 	}
 
-	// The truncation flag must be true because the pre-filter page had HasMore=true
 	if !result.Truncation.ActiveReservations {
-		t.Fatalf("Truncation.ActiveReservations = %v, want true (from pre-filter HasMore)", result.Truncation.ActiveReservations)
+		t.Fatalf("Truncation.ActiveReservations = %v, want true (from live page HasMore)", result.Truncation.ActiveReservations)
 	}
 
-	// After filtering, only one reservation should remain (the one owned by the active attempt)
 	if len(result.ActiveReservations) != 1 {
-		t.Fatalf("len(ActiveReservations) = %d, want 1 (post-filter)", len(result.ActiveReservations))
+		t.Fatalf("len(ActiveReservations) = %d, want 1", len(result.ActiveReservations))
 	}
 	if result.ActiveReservations[0].ID != "reservation-1" {
 		t.Fatalf("ActiveReservations[0].ID = %q, want reservation-1", result.ActiveReservations[0].ID)
 	}
-
-	// D2 guarantee verified: truncation flag survives the filter and doesn't depend on post-filter length
 }
 
 type stubBoardSnapshotLoader struct {

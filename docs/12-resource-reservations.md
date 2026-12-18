@@ -153,8 +153,9 @@ briefly disconnected agent does not lose its work to a transient failure.
 **4. The lease expires and the resource frees itself.**
 
 Expiry is lazy plus swept: every `claim_issue` on that issue expires its own
-stale attempts first, and the server also sweeps expired attempts
-periodically. Either path releases agent A's reservations with
+stale attempts first, a claim or reservation acquisition expires overdue
+overlapping holders inside its write transaction, and the server also sweeps
+expired attempts periodically. Expiry releases agent A's reservations with
 `release_reason: "expired"` and marks the attempt `expired`.
 
 **5. Agent B reacquires.**

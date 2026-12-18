@@ -66,11 +66,15 @@ func NewReviewRepository(db *DB) (*ReviewRepository, error) {
 // went stale (claim).
 func reviewTargetStale(ctx context.Context, queryer Queryer, issueID string, targetIssueVersion, targetEventID int64) (bool, error) {
 	var currentVersion int64
-	if err := queryer.QueryRowContext(ctx, `SELECT version FROM issues WHERE id = ?`, issueID).Scan(&currentVersion); err != nil {
+	var archivedAt sql.NullString
+	if err := queryer.QueryRowContext(ctx, `SELECT version, archived_at FROM issues WHERE id = ?`, issueID).Scan(&currentVersion, &archivedAt); err != nil {
 		if isNoRowsError(err) {
 			return false, domain.NewError(domain.CodeIssueNotFound, "issue not found", false)
 		}
 		return false, err
+	}
+	if archivedAt.Valid {
+		return true, nil
 	}
 	changed, err := reviewedWorkChangedSince(ctx, queryer, issueID, targetEventID)
 	if err != nil {
@@ -87,6 +91,20 @@ func reviewTargetStale(ctx context.Context, queryer Queryer, issueID string, tar
 		return false, err
 	}
 	return currentVersion != targetIssueVersion+priorityOnlyUpdates, nil
+}
+
+func requireUnarchivedReviewIssue(ctx context.Context, queryer Queryer, issueID string) error {
+	var archivedAt sql.NullString
+	if err := queryer.QueryRowContext(ctx, `SELECT archived_at FROM issues WHERE id = ?`, issueID).Scan(&archivedAt); err != nil {
+		if isNoRowsError(err) {
+			return domain.NewError(domain.CodeIssueNotFound, "issue not found", false)
+		}
+		return err
+	}
+	if archivedAt.Valid {
+		return domain.NewError(domain.CodeIssueArchived, "issue is archived", false)
+	}
+	return nil
 }
 
 func staleReviewTargetError() *domain.Error {
@@ -134,6 +152,9 @@ func (repository *ReviewRepository) CreateReviewRequest(ctx context.Context, com
 	var result ports.CreateReviewRequestResult
 	err = repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.CreateReviewRequestResult{}
+		if err := requireUnarchivedReviewIssue(ctx, tx, command.IssueID); err != nil {
+			return err
+		}
 		activeRequest, err := repository.loadActiveRequestForIssueVersion(ctx, tx, command.IssueID, command.TargetIssueVersion)
 		if err != nil {
 			return err
@@ -227,7 +248,7 @@ func (repository *ReviewRepository) GetReviewRequest(ctx context.Context, reques
 	var request domain.ReviewRequest
 	var target domain.ReviewTarget
 	var stale bool
-	err := repository.db.Read(ctx, func(ctx context.Context, queryer Queryer) error {
+	err := repository.db.readSnapshot(ctx, func(ctx context.Context, queryer Queryer) error {
 		var err error
 		request, target, err = repository.loadRequestForMutation(ctx, queryer, requestID)
 		if err != nil {
@@ -251,19 +272,22 @@ func (repository *ReviewRepository) ListReviewRequests(ctx context.Context, quer
 	if query.Offset < 0 {
 		query.Offset = 0
 	}
-	var where string
+	where := `WHERE (review_requests.status NOT IN ('open', 'claimed') OR NOT EXISTS (
+		SELECT 1 FROM issues WHERE issues.id = review_requests.issue_id AND issues.archived_at IS NOT NULL))`
 	var args []any
 	if query.Status != nil {
-		where = "WHERE review_requests.status = ?"
+		where += " AND review_requests.status = ?"
 		args = append(args, string(*query.Status))
 	}
+	if query.Claimable != nil {
+		where += ` AND (review_requests.status = 'open' AND EXISTS (
+			SELECT 1 FROM issues WHERE issues.id = review_requests.issue_id AND (` +
+			reviewTargetStalenessSQL("review_requests.issue_id", "review_requests.target_issue_version", "review_requests.target_event_id") +
+			`) = 0)) = ?`
+		args = append(args, *query.Claimable)
+	}
 	if query.AfterID != "" {
-		if where == "" {
-			where = "WHERE "
-		} else {
-			where += " AND "
-		}
-		where += "(review_requests.created_at, review_requests.id) < (?, ?)"
+		where += " AND (review_requests.created_at, review_requests.id) < (?, ?)"
 		args = append(args, query.AfterCreatedAt, query.AfterID)
 	}
 	var items []domain.ReviewRequest
@@ -322,15 +346,7 @@ func batchReviewTargetStaleness(ctx context.Context, queryer Queryer, items []do
 		args = append(args, request.ID, request.IssueID, request.TargetIssueVersion, request.TargetEventID)
 	}
 	rows, err := queryer.QueryContext(ctx, `WITH page(id, issue_id, target_version, event_id) AS (VALUES `+strings.Join(values, ",")+`)
-		SELECT page.id, issues.id IS NULL, CASE
-			WHEN EXISTS (SELECT 1 FROM issue_events AS event WHERE event.issue_id = page.issue_id
-				AND event.id > page.event_id AND `+reviewedWorkEventScopeSQL+`
-				AND NOT (`+priorityOnlyIssueUpdateSQL+`)) THEN 1
-			WHEN issues.version = page.target_version THEN 0
-			ELSE issues.version != page.target_version + (SELECT COUNT(*) FROM issue_events AS event
-				WHERE event.issue_id = page.issue_id AND event.id > page.event_id
-				AND `+reviewedWorkEventScopeSQL+` AND `+priorityOnlyIssueUpdateSQL+`)
-			END
+		SELECT page.id, issues.id IS NULL, `+reviewTargetStalenessSQL("page.issue_id", "page.target_version", "page.event_id")+`
 		FROM page LEFT JOIN issues ON issues.id = page.issue_id`, args...)
 	if err != nil {
 		return err
@@ -350,6 +366,19 @@ func batchReviewTargetStaleness(ctx context.Context, queryer Queryer, items []do
 		}
 	}
 	return rows.Err()
+}
+
+func reviewTargetStalenessSQL(issueID, version, eventID string) string {
+	return `CASE
+		WHEN issues.archived_at IS NOT NULL THEN 1
+		WHEN EXISTS (SELECT 1 FROM issue_events AS event WHERE event.issue_id = ` + issueID + `
+			AND event.id > ` + eventID + ` AND ` + reviewedWorkEventScopeSQL + `
+			AND NOT (` + priorityOnlyIssueUpdateSQL + `)) THEN 1
+		WHEN issues.version = ` + version + ` THEN 0
+		ELSE issues.version != ` + version + ` + (SELECT COUNT(*) FROM issue_events AS event
+			WHERE event.issue_id = ` + issueID + ` AND event.id > ` + eventID + `
+			AND ` + reviewedWorkEventScopeSQL + ` AND ` + priorityOnlyIssueUpdateSQL + `)
+		END`
 }
 
 // CancelReviewRequest transitions an open or claimed request to cancelled.
@@ -499,6 +528,9 @@ func (repository *ReviewRepository) ReplaceReviewRequest(ctx context.Context, co
 
 		predecessor, _, err := repository.loadRequestForMutation(ctx, tx, command.PredecessorRequestID)
 		if err != nil {
+			return err
+		}
+		if err := requireUnarchivedReviewIssue(ctx, tx, predecessor.IssueID); err != nil {
 			return err
 		}
 		if predecessor.Version != command.PredecessorExpectedVersion {
@@ -767,65 +799,12 @@ func supersedeOpenReviewRequest(ctx context.Context, tx Executor, request domain
 		payloadForReviewEvent(request.ID, request.TargetID, nil, nil, nil), resolvedAt)
 }
 
-// ResolveReviewRequest transitions a claimed request to an outcome state.
+// ResolveReviewRequest cannot safely resolve without an authenticated attempt.
 func (repository *ReviewRepository) ResolveReviewRequest(ctx context.Context, command ports.ResolveReviewRequestCommand) (ports.ResolveReviewRequestResult, error) {
 	if repository == nil || repository.db == nil {
 		return ports.ResolveReviewRequestResult{}, domain.NewError(domain.CodeStorageConfiguration, "SQLite database is required", false)
 	}
-	if stringsTrimmed(command.OutcomeID) == "" {
-		return ports.ResolveReviewRequestResult{}, domain.NewError(domain.CodeInvalidArgument, "outcome_id is required", false)
-	}
-	if _, err := ids.ParseStrict(command.OutcomeID); err != nil {
-		return ports.ResolveReviewRequestResult{}, domain.NewError(domain.CodeInvalidArgument, "outcome_id is invalid", false)
-	}
-	if command.AttemptID == "" {
-		return ports.ResolveReviewRequestResult{}, domain.NewError(domain.CodeInvalidArgument, "attempt_id is required", false)
-	}
-	if !command.Outcome.Valid() {
-		return ports.ResolveReviewRequestResult{}, domain.NewError(domain.CodeInvalidArgument, "review outcome is invalid", false)
-	}
-	var result ports.ResolveReviewRequestResult
-	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
-		result = ports.ResolveReviewRequestResult{}
-		request, target, err := repository.loadRequestForMutation(ctx, tx, command.RequestID)
-		if err != nil {
-			return err
-		}
-		if request.Version != command.ExpectedVersion {
-			return domain.NewError(domain.CodeVersionConflict, "review request version conflict", true)
-		}
-		if request.Status != domain.ReviewRequestStatusClaimed {
-			return domain.NewError(domain.CodeInvalidArgument, "review request cannot be resolved", false)
-		}
-		if request.ActiveAttemptID == nil || *request.ActiveAttemptID != command.AttemptID {
-			return domain.NewError(domain.CodeInvalidArgument, "attempt_id does not match the active review attempt", false)
-		}
-		nextStatus := reviewRequestStatusForOutcome(command.Outcome)
-		resolvedAt := formatStorageTime(command.OccurredAt)
-		outcomeID := command.OutcomeID
-		if _, err := tx.ExecContext(ctx, `UPDATE review_requests SET status = ?, active_attempt_id = NULL, resolved_at = ?, version = version + 1 WHERE id = ? AND version = ?`, nextStatus, resolvedAt, request.ID, request.Version); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO review_outcomes(id, request_id, attempt_id, outcome, reason, version, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)`, outcomeID, request.ID, command.AttemptID, command.Outcome, stringOrNil(command.Reason), resolvedAt); err != nil {
-			return err
-		}
-		if err := appendReviewEvent(ctx, tx, request.IssueID, string(reviewEventTypeForOutcome(command.Outcome)), command.SessionID, &command.AttemptID,
-			payloadForReviewEvent(request.ID, request.TargetID, &command.AttemptID, &command.Outcome, command.Reason), resolvedAt); err != nil {
-			return err
-		}
-		request.Status = nextStatus
-		request.ActiveAttemptID = nil
-		request.ResolvedAt = pointerTime(parseTimestamp(resolvedAt))
-		request.Version += 1
-		result.Request = request
-		result.Target = target
-		result.Outcome = domain.ReviewOutcomeRecord{ID: outcomeID, RequestID: request.ID, AttemptID: command.AttemptID, Outcome: command.Outcome, Reason: copyReviewOptionalString(command.Reason), Version: 1, CreatedAt: parseTimestamp(resolvedAt)}
-		return nil
-	})
-	if err != nil {
-		return ports.ResolveReviewRequestResult{}, err
-	}
-	return result, nil
+	return ports.ResolveReviewRequestResult{}, domain.NewError(domain.CodeInvalidArgument, "resolve review requests through finish_attempt", false)
 }
 
 const reviewRequestColumns = `id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, supersedes_id, active_attempt_id, version, created_at, resolved_at`
@@ -845,13 +824,20 @@ func scanReviewRequestRow(row scanner) (domain.ReviewRequest, error) {
 		&artifactIDsJSON, &purposesJSON, &status, &supersedesID, &activeAttemptID, &request.Version, &createdAtText, &resolvedAtText); err != nil {
 		return domain.ReviewRequest{}, err
 	}
+	if err := populateReviewRequest(&request, artifactIDsJSON, purposesJSON, status, supersedesID, activeAttemptID, createdAtText, resolvedAtText); err != nil {
+		return domain.ReviewRequest{}, err
+	}
+	return request, nil
+}
+
+func populateReviewRequest(request *domain.ReviewRequest, artifactIDsJSON, purposesJSON []byte, status string, supersedesID, activeAttemptID sql.NullString, createdAtText string, resolvedAtText sql.NullString) error {
 	artifactIDs, err := unmarshalArtifactIDs(artifactIDsJSON)
 	if err != nil {
-		return domain.ReviewRequest{}, err
+		return err
 	}
 	purposes, err := unmarshalReviewPurposes(purposesJSON)
 	if err != nil {
-		return domain.ReviewRequest{}, err
+		return err
 	}
 	request.ArtifactIDs = artifactIDs
 	request.Purposes = purposes
@@ -864,12 +850,18 @@ func scanReviewRequestRow(row scanner) (domain.ReviewRequest, error) {
 		value := activeAttemptID.String
 		request.ActiveAttemptID = &value
 	}
-	request.CreatedAt = parseTimestamp(createdAtText)
+	request.CreatedAt, err = parseIssueTimestamp("created_at", createdAtText)
+	if err != nil {
+		return err
+	}
 	if resolvedAtText.Valid {
-		value := parseTimestamp(resolvedAtText.String)
+		value, err := parseIssueTimestamp("resolved_at", resolvedAtText.String)
+		if err != nil {
+			return err
+		}
 		request.ResolvedAt = &value
 	}
-	return request, nil
+	return nil
 }
 
 const reviewTargetColumns = `id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at`
@@ -1064,31 +1056,14 @@ func scanReviewRequestAndTargetRow(row scanner) (domain.ReviewRequest, domain.Re
 	); err != nil {
 		return domain.ReviewRequest{}, domain.ReviewTarget{}, err
 	}
-	artifactIDs, err := unmarshalArtifactIDs(artifactIDsJSON)
+	if err := populateReviewRequest(&request, artifactIDsJSON, purposesJSON, status, supersedesID, activeAttemptID, createdAtText, resolvedAtText); err != nil {
+		return domain.ReviewRequest{}, domain.ReviewTarget{}, err
+	}
+	parsedTarget, err := reviewTargetFromRow(target)
 	if err != nil {
 		return domain.ReviewRequest{}, domain.ReviewTarget{}, err
 	}
-	purposes, err := unmarshalReviewPurposes(purposesJSON)
-	if err != nil {
-		return domain.ReviewRequest{}, domain.ReviewTarget{}, err
-	}
-	request.ArtifactIDs = artifactIDs
-	request.Purposes = purposes
-	request.Status = domain.ReviewRequestStatus(status)
-	if supersedesID.Valid {
-		value := supersedesID.String
-		request.SupersedesID = &value
-	}
-	if activeAttemptID.Valid {
-		value := activeAttemptID.String
-		request.ActiveAttemptID = &value
-	}
-	request.CreatedAt = parseTimestamp(createdAtText)
-	if resolvedAtText.Valid {
-		value := parseTimestamp(resolvedAtText.String)
-		request.ResolvedAt = &value
-	}
-	return request, reviewTargetFromRow(target), nil
+	return request, parsedTarget, nil
 }
 
 // newReviewApprovalID mints a fresh ULID for one review_approvals row. Every
@@ -1326,7 +1301,11 @@ func jsonMarshalArtifacts(values []string) ([]byte, error) {
 	if values == nil {
 		values = []string{}
 	}
-	return json.Marshal(values)
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return nil, domain.WrapError(err, domain.CodeStorageFailure, "cannot encode artifact identifiers", false)
+	}
+	return encoded, nil
 }
 
 func unmarshalArtifactIDs(data []byte) ([]string, error) {
@@ -1335,7 +1314,7 @@ func unmarshalArtifactIDs(data []byte) ([]string, error) {
 	}
 	var values []string
 	if err := json.Unmarshal(data, &values); err != nil {
-		return nil, err
+		return nil, domain.WrapError(err, domain.CodeStorageCorrupt, "stored artifact identifiers are invalid", false)
 	}
 	return values, nil
 }
@@ -1390,9 +1369,19 @@ type reviewTargetRow struct {
 	CreatedAtText   string
 }
 
-func reviewTargetFromRow(row reviewTargetRow) domain.ReviewTarget {
-	artifactIDs, _ := unmarshalArtifactIDs(row.ArtifactIDsJSON)
-	purposes, _ := unmarshalReviewPurposes(row.PurposesJSON)
+func reviewTargetFromRow(row reviewTargetRow) (domain.ReviewTarget, error) {
+	artifactIDs, err := unmarshalArtifactIDs(row.ArtifactIDsJSON)
+	if err != nil {
+		return domain.ReviewTarget{}, err
+	}
+	purposes, err := unmarshalReviewPurposes(row.PurposesJSON)
+	if err != nil {
+		return domain.ReviewTarget{}, err
+	}
+	createdAt, err := parseIssueTimestamp("created_at", row.CreatedAtText)
+	if err != nil {
+		return domain.ReviewTarget{}, err
+	}
 	return domain.ReviewTarget{
 		ID:            row.ID,
 		IssueID:       row.IssueID,
@@ -1401,8 +1390,8 @@ func reviewTargetFromRow(row reviewTargetRow) domain.ReviewTarget {
 		ArtifactIDs:   artifactIDs,
 		Purposes:      purposes,
 		Version:       row.Version,
-		CreatedAt:     parseTimestamp(row.CreatedAtText),
-	}
+		CreatedAt:     createdAt,
+	}, nil
 }
 
 // unmarshalReviewPurposes decodes one purposes_json column. A nil/empty

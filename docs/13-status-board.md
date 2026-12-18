@@ -110,13 +110,10 @@ the query that loaded the collection returned more results than the limit.
 `attempt_gates` is one row per active attempt, so it shares `active_attempts`'s
 flag.
 
-**Active reservations pre-filter semantics:** the `truncation.active_reservations`
-flag is set from the reservation page's result *before* `filterReservationsByActiveAttempts`
-runs. This is deliberate, to detect when the raw query was truncated. Consequently,
-a truncated pre-filter reservation list may show fewer than 100 entries after
-filtering if some reservations belong to attempts that are not currently active.
-Orphaned reservation rows awaiting expiry sweep can also push a live reservation
-out of the visible window.
+**Active reservations:** only reservations held by active, unexpired attempts
+are counted against the limit. The `truncation.active_reservations` flag
+indicates that additional live reservations exist; overdue rows awaiting an
+expiry sweep cannot displace them.
 
 The planning graph is bounded separately, by a node budget (default 100 nodes,
 maximum 500), and it *does* report its cut: the response carries `truncated`

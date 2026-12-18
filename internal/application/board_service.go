@@ -133,20 +133,11 @@ func (service *BoardService) GetBoard(ctx context.Context) (domain.BoardResult, 
 	}
 	activeAttempts := activeAttemptList.Items
 
-	active := true
-	reservationPage, err := service.reservationService.ListReservations(ctx, domain.ListResourceReservationsInput{
-		Active: &active,
-		Limit:  domain.MaxBoardCollectionLimit,
-	})
+	reservationPage, err := service.reservationService.listBoardReservations(ctx, service.clock.Now().UTC())
 	if err != nil {
 		return domain.BoardResult{}, err
 	}
-	// Truncation.ActiveReservations is set from the pre-filter page's HasMore;
-	// this is deliberate (per D2) to detect truncation before the filter runs.
-	// A truncated reservation list may show fewer than 100 entries after
-	// filtering, and orphaned rows awaiting sweep can push a live reservation
-	// out of the window.
-	activeReservations := domain.FilterReservationsByActiveAttempts(reservationPage.Items, activeAttempts)
+	activeReservations := reservationPage.Items
 
 	// One gate-progress row per active attempt (ISSUE-175 AC2): the gate the
 	// attempt holder will actually hit, evaluated against the attempt's

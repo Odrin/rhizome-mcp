@@ -60,6 +60,7 @@ type GetReviewRequestResult struct {
 // ListReviewRequestsQuery carries filtering and pagination for review requests.
 type ListReviewRequestsQuery struct {
 	Status         *domain.ReviewRequestStatus
+	Claimable      *bool
 	Limit          int
 	Offset         int
 	AfterCreatedAt string
@@ -78,7 +79,8 @@ type ListReviewRequestsResult struct {
 	StaleTargets  map[string]bool
 }
 
-// ResolveReviewRequestCommand carries the outcome for a reviewed request.
+// ResolveReviewRequestCommand is retained for compatibility; direct
+// resolution must be rejected in favor of authenticated attempt completion.
 type ResolveReviewRequestCommand struct {
 	RequestID       string
 	ExpectedVersion int64
@@ -135,6 +137,7 @@ type ReviewRepository interface {
 	ListReviewRequests(context.Context, ListReviewRequestsQuery) (ListReviewRequestsResult, error)
 	CancelReviewRequest(context.Context, ReviewMutationCommand) (ReviewMutationResult, error)
 	ClaimReviewRequest(context.Context, ReviewMutationCommand) (ReviewMutationResult, error)
+	// ResolveReviewRequest rejects direct resolution; use FinishAttempt.
 	ResolveReviewRequest(context.Context, ResolveReviewRequestCommand) (ResolveReviewRequestResult, error)
 	ReplaceReviewRequest(context.Context, ReplaceReviewRequestCommand) (ReplaceReviewRequestResult, error)
 	LookupReplaceReviewRequest(context.Context, string, []byte) (ReplaceReviewRequestResult, bool, error)

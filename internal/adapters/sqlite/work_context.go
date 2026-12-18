@@ -95,7 +95,7 @@ func (repository *WorkContextRepository) GetWorkContext(ctx context.Context, com
 			}
 		}
 
-		result.ActiveReservationCount, err = countActiveReservationsForIssue(ctx, query, resolvedIssueID)
+		result.ActiveReservationCount, err = countActiveReservationsForIssue(ctx, query, resolvedIssueID, now)
 		if err != nil {
 			return err
 		}
@@ -107,7 +107,7 @@ func (repository *WorkContextRepository) GetWorkContext(ctx context.Context, com
 
 		conflicts := []domain.ReservationConflict{}
 		if len(input.DesiredResources) > 0 {
-			conflicts, err = findReservationConflicts(ctx, query, input.DesiredResources)
+			conflicts, err = findReservationConflicts(ctx, query, input.DesiredResources, now)
 			if err != nil {
 				return err
 			}
@@ -568,9 +568,10 @@ func loadWorkContextResourceReservations(ctx context.Context, query Queryer, iss
 // reservations. An issue has at most one active work attempt at a time, so
 // this is equivalently "reservations the issue's active attempt owns" --
 // ISSUE-181's default-context count, populated unconditionally.
-func countActiveReservationsForIssue(ctx context.Context, query Queryer, issueID string) (int64, error) {
+func countActiveReservationsForIssue(ctx context.Context, query Queryer, issueID string, now time.Time) (int64, error) {
 	var count int64
-	if err := query.QueryRowContext(ctx, `SELECT count(*) FROM resource_reservations WHERE issue_id = ? AND status = 'active'`, issueID).Scan(&count); err != nil {
+	if err := query.QueryRowContext(ctx, `SELECT count(*) FROM resource_reservations
+		WHERE issue_id = ? AND `+liveReservationPredicate, issueID, formatStorageTime(now)).Scan(&count); err != nil {
 		return 0, workContextCorrupt(err)
 	}
 	return count, nil
@@ -583,12 +584,12 @@ func countActiveReservationsForIssue(ctx context.Context, query Queryer, issueID
 // anything. desiredResources is assumed already validated (domain.
 // GetWorkContextInput.Validate ran PrepareReservationRequest). Ordered by
 // desired index, then by the conflicting reservation's id, for determinism.
-func findReservationConflicts(ctx context.Context, query Queryer, desiredResources []domain.Resource) ([]domain.ReservationConflict, error) {
+func findReservationConflicts(ctx context.Context, query Queryer, desiredResources []domain.Resource, now time.Time) ([]domain.ReservationConflict, error) {
 	prepared, err := domain.PrepareReservationRequest(desiredResources)
 	if err != nil {
 		return nil, err
 	}
-	active, err := loadActiveReservations(ctx, query)
+	active, err := loadReservationsMatching(ctx, query, liveReservationPredicate, formatStorageTime(now))
 	if err != nil {
 		return nil, workContextCorrupt(err)
 	}

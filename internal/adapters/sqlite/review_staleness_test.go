@@ -20,6 +20,64 @@ import (
 // enforcement points -- create/replace, claim, and the release path -- plus
 // the claimability projection they feed.
 
+func TestArchivedReviewTargetsAreNotActionable(t *testing.T) {
+	fixture := newReviewFixture(t, "review-archived-target")
+	defer fixture.close()
+	issueID := fixture.insertIssue(t, "archived review")
+	now := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	command := ports.CreateReviewRequestCommand{
+		Purposes: []string{"implementation"}, RequestID: fixture.newID(t), TargetID: fixture.newID(t),
+		IssueID: issueID, TargetIssueVersion: 1, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db), OccurredAt: now,
+	}
+	created, err := fixture.repository.CreateReviewRequest(fixture.ctx, command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE issues SET archived_at = ? WHERE id = ?`, sqlite.FormatStorageTime(now), issueID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	command.RequestID, command.TargetID = fixture.newID(t), fixture.newID(t)
+	if _, err := fixture.repository.CreateReviewRequest(fixture.ctx, command); !errors.Is(err, &domain.Error{Code: domain.CodeIssueArchived}) {
+		t.Errorf("create on archived target = %v, want ISSUE_ARCHIVED", err)
+	}
+	if _, err := fixture.repository.ReplaceReviewRequest(fixture.ctx, ports.ReplaceReviewRequestCommand{
+		PredecessorRequestID: created.Request.ID, PredecessorExpectedVersion: created.Request.Version,
+		SuccessorID: fixture.newID(t), SuccessorTargetID: fixture.newID(t), TargetIssueVersion: 1,
+		TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db), OccurredAt: now,
+	}); !errors.Is(err, &domain.Error{Code: domain.CodeIssueArchived}) {
+		t.Errorf("replace on archived target = %v, want ISSUE_ARCHIVED", err)
+	}
+	got, err := fixture.repository.GetReviewRequest(fixture.ctx, created.Request.ID)
+	if err != nil || !got.TargetStale {
+		t.Errorf("archived request must not be claimable: %+v, %v", got, err)
+	}
+	list, err := fixture.repository.ListReviewRequests(fixture.ctx, ports.ListReviewRequestsQuery{Limit: 10})
+	if err != nil || len(list.Items) != 0 {
+		t.Errorf("archived open request list = %+v, %v", list.Items, err)
+	}
+	boardRepository, err := sqlite.NewBoardSnapshotRepository(fixture.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	board, err := boardRepository.LoadBoardSnapshot(fixture.ctx, now)
+	if err != nil || len(board.ReviewRequests) != 0 {
+		t.Errorf("archived open reviews on board = %+v, %v", board.ReviewRequests, err)
+	}
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE review_requests SET status='approved', resolved_at=? WHERE id=?`, sqlite.FormatStorageTime(now), created.Request.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	list, err = fixture.repository.ListReviewRequests(fixture.ctx, ports.ListReviewRequestsQuery{Limit: 10})
+	if err != nil || len(list.Items) != 1 || list.Items[0].ID != created.Request.ID {
+		t.Errorf("archived resolved review history = %+v, %v", list.Items, err)
+	}
+}
+
 func TestCreateReviewRequestRejectsTargetThatDoesNotMatchTheIssue(t *testing.T) {
 	fixture := newReviewFixture(t, "review-create-stale")
 	defer fixture.close()

@@ -224,9 +224,21 @@ func acquireReservationsForAttempt(
 		existingShapes[index] = domain.PrepareOverlap(existing.normalized)
 	}
 	var conflicts []domain.Detail
+	expiredAttempts := make(map[string]bool)
 	for index, candidate := range prepared {
 		for rowIndex, existing := range active {
 			if candidates[index].Overlaps(existingShapes[rowIndex]) {
+				expired, checked := expiredAttempts[existing.attemptID]
+				if !checked {
+					expired, err = expireAttempt(ctx, tx, existing.attemptID, now)
+					if err != nil {
+						return nil, err
+					}
+					expiredAttempts[existing.attemptID] = expired
+				}
+				if expired {
+					continue
+				}
 				conflicts = append(conflicts, conflictDetail(ctx, tx, candidate, existing))
 				break
 			}
@@ -675,6 +687,10 @@ func (repository *ReservationRepository) ListReservations(ctx context.Context, c
 				where += " AND status = 'released'"
 			}
 		}
+		if command.LiveLeaseAt != nil {
+			where += " AND " + liveReservationPredicate
+			args = append(args, formatStorageTime(*command.LiveLeaseAt))
+		}
 		statement := `SELECT ` + reservationColumns + ` FROM resource_reservations WHERE ` + where
 		if after != nil {
 			statement += " AND (created_at < ? OR (created_at = ? AND id < ?))"
@@ -816,8 +832,18 @@ func loadCandidateReservations(ctx context.Context, query Queryer, prepared []do
 	return result, nil
 }
 
+const liveReservationPredicate = `status = 'active' AND EXISTS (
+	SELECT 1 FROM work_attempts
+	WHERE work_attempts.id = resource_reservations.attempt_id
+		AND work_attempts.status = 'active' AND work_attempts.lease_expires_at > ?
+)`
+
 func loadActiveReservations(ctx context.Context, query Queryer) ([]reservationRow, error) {
-	rows, err := query.QueryContext(ctx, `SELECT `+reservationColumns+` FROM resource_reservations WHERE status = 'active' ORDER BY id ASC`)
+	return loadReservationsMatching(ctx, query, `status = 'active'`)
+}
+
+func loadReservationsMatching(ctx context.Context, query Queryer, where string, args ...any) ([]reservationRow, error) {
+	rows, err := query.QueryContext(ctx, `SELECT `+reservationColumns+` FROM resource_reservations WHERE `+where+` ORDER BY id ASC`, args...)
 	if err != nil {
 		return nil, err
 	}

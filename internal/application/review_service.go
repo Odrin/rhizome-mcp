@@ -2,10 +2,12 @@
 package application
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -204,28 +206,38 @@ func (service *ReviewService) ListReviewRequests(ctx context.Context, input List
 	}
 	input = normalized
 	limit := input.Limit
-	page := ports.ListReviewRequestsQuery{Limit: limit}
+	page := ports.ListReviewRequestsQuery{Limit: limit, Claimable: input.Claimable}
 	if input.Cursor != nil {
 		cursorValue := strings.TrimSpace(*input.Cursor)
+		if len(cursorValue) > 4096 {
+			return ListReviewRequestsResult{}, domain.NewError(domain.CodeInvalidArgument, "invalid review cursor", false)
+		}
 		if cursorValue != "" {
 			if strings.HasPrefix(cursorValue, "k1:") {
 				var position struct {
-					CreatedAt string `json:"t"`
-					ID        string `json:"i"`
-					Offset    int    `json:"o"`
+					CreatedAt *string `json:"t"`
+					ID        *string `json:"i"`
+					Offset    *int    `json:"o"`
 				}
-				data, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(cursorValue, "k1:"))
-				if err != nil || json.Unmarshal(data, &position) != nil {
+				data, err := base64.RawURLEncoding.Strict().DecodeString(strings.TrimPrefix(cursorValue, "k1:"))
+				if err != nil {
 					return ListReviewRequestsResult{}, domain.NewError(domain.CodeInvalidArgument, "invalid review cursor", false)
 				}
-				createdAt, err := time.Parse(time.RFC3339Nano, position.CreatedAt)
-				if err != nil || createdAt.Location() != time.UTC || position.CreatedAt != createdAt.UTC().Format("2006-01-02T15:04:05.000000000Z") || position.Offset < 0 {
+				decoder := json.NewDecoder(bytes.NewReader(data))
+				decoder.DisallowUnknownFields()
+				var trailing any
+				if decoder.Decode(&position) != nil || decoder.Decode(&trailing) != io.EOF ||
+					position.CreatedAt == nil || position.ID == nil || position.Offset == nil {
 					return ListReviewRequestsResult{}, domain.NewError(domain.CodeInvalidArgument, "invalid review cursor", false)
 				}
-				if _, err := ids.ParseStrict(position.ID); err != nil {
+				createdAt, err := time.Parse(time.RFC3339Nano, *position.CreatedAt)
+				if err != nil || createdAt.Location() != time.UTC || *position.CreatedAt != createdAt.UTC().Format("2006-01-02T15:04:05.000000000Z") || *position.Offset < 0 || *position.Offset > int(^uint(0)>>1)-limit {
 					return ListReviewRequestsResult{}, domain.NewError(domain.CodeInvalidArgument, "invalid review cursor", false)
 				}
-				page.AfterCreatedAt, page.AfterID, page.Offset = position.CreatedAt, position.ID, position.Offset
+				if _, err := ids.ParseStrict(*position.ID); err != nil {
+					return ListReviewRequestsResult{}, domain.NewError(domain.CodeInvalidArgument, "invalid review cursor", false)
+				}
+				page.AfterCreatedAt, page.AfterID, page.Offset = *position.CreatedAt, *position.ID, *position.Offset
 			} else {
 				parsed, err := strconv.Atoi(cursorValue)
 				if err != nil || parsed < 0 {
@@ -251,15 +263,15 @@ func (service *ReviewService) ListReviewRequests(ctx context.Context, input List
 	items := make([]ReviewRequestListItem, 0, len(result.Items))
 	for _, request := range result.Items {
 		claimable := reviewRequestClaimable(request.Status, result.StaleTargets[request.ID])
-		if input.Claimable != nil && claimable != *input.Claimable {
-			continue
-		}
 		items = append(items, ReviewRequestListItem{Request: request, Claimable: claimable})
 	}
 	nextCursor := (*string)(nil)
 	if result.HasMore {
 		if result.LastID == "" {
 			return ListReviewRequestsResult{}, domain.NewError(domain.CodeStorageCorrupt, "review page has no continuation key", false)
+		}
+		if result.NextOffset > int(^uint(0)>>1)-limit {
+			return ListReviewRequestsResult{}, domain.NewError(domain.CodeInvalidArgument, "invalid review cursor", false)
 		}
 		payload, err := json.Marshal(struct {
 			CreatedAt string `json:"t"`

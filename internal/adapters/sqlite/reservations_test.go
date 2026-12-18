@@ -444,10 +444,14 @@ func TestReservationsAcquireAcrossProcesses(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		now, err := time.Parse(time.RFC3339Nano, os.Getenv("RHIZOME_RESERVATION_RACE_NOW"))
+		if err != nil {
+			t.Fatal(err)
+		}
 		_, err = repository.AcquireReservations(ctx, ports.AcquireReservationsCommand{
 			IssueID:    os.Getenv("RHIZOME_RESERVATION_RACE_ISSUE"),
 			AttemptID:  os.Getenv("RHIZOME_RESERVATION_RACE_ATTEMPT"),
-			OccurredAt: time.Now().UTC(),
+			OccurredAt: now,
 			Resources: []ports.ReservationResourceInput{{
 				ID:       os.Getenv("RHIZOME_RESERVATION_RACE_ID"),
 				Resource: domain.Resource{Kind: domain.ResourceKindGlob, Path: "race/**"},
@@ -484,7 +488,8 @@ func TestReservationsAcquireAcrossProcesses(t *testing.T) {
 				"RHIZOME_RESERVATION_RACE_DB="+fixture.path,
 				"RHIZOME_RESERVATION_RACE_ISSUE="+claim.Issue.ID,
 				"RHIZOME_RESERVATION_RACE_ATTEMPT="+claim.Attempt.ID,
-				"RHIZOME_RESERVATION_RACE_ID="+id)
+				"RHIZOME_RESERVATION_RACE_ID="+id,
+				"RHIZOME_RESERVATION_RACE_NOW="+fixture.clock.Now().UTC().Format(time.RFC3339Nano))
 			result, err := cmd.CombinedOutput()
 			outputs <- processResult{output: string(result), err: err}
 		}()

@@ -265,11 +265,10 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 			return err
 		}
 
-		reservationRows, hasMoreReservations, err := loadReservationsSnapshot(ctx, query, "status = 'active'", nil, domain.MaxBoardCollectionLimit)
+		activeReservations, hasMoreReservations, err := loadReservationsSnapshot(ctx, query, liveReservationPredicate, []any{formatStorageTime(now)}, domain.MaxBoardCollectionLimit)
 		if err != nil {
 			return err
 		}
-		activeReservations := domain.FilterReservationsByActiveAttempts(reservationRows, activeAttempts.Items)
 
 		attemptGates, err := loadAttemptGatesSnapshot(ctx, query, activeAttempts.Items, now)
 		if err != nil {
@@ -545,6 +544,7 @@ func loadOpenReviewRequestsSnapshot(ctx context.Context, query Queryer, limit in
 	rows, err := query.QueryContext(ctx, `SELECT `+reviewRequestColumnsQualified+`
 		FROM review_requests
 		WHERE review_requests.status = 'open'
+			AND EXISTS (SELECT 1 FROM issues WHERE issues.id = review_requests.issue_id AND issues.archived_at IS NULL)
 		ORDER BY review_requests.created_at DESC, review_requests.id DESC
 		LIMIT ?`, limit+1)
 	if err != nil {

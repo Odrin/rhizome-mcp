@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"time"
 
 	"rhizome-mcp/internal/domain"
 	"rhizome-mcp/internal/ports"
@@ -33,6 +34,15 @@ func (service *ReservationService) ListReservations(ctx context.Context, input d
 		return domain.ReservationList{}, err
 	}
 	return service.repository.ListReservations(ctx, ports.ListReservationsCommand{Input: normalized})
+}
+
+func (service *ReservationService) listBoardReservations(ctx context.Context, now time.Time) (domain.ReservationList, error) {
+	active := true
+	input, err := (domain.ListResourceReservationsInput{Active: &active, Limit: domain.MaxBoardCollectionLimit}).Validate()
+	if err != nil {
+		return domain.ReservationList{}, err
+	}
+	return service.repository.ListReservations(ctx, ports.ListReservationsCommand{Input: input, LiveLeaseAt: &now})
 }
 
 // GetReservation loads one reservation, active or released, by id.

@@ -1289,6 +1289,38 @@ func TestWorkContextRepositoryBoundsResourceReservations(t *testing.T) {
 	}
 }
 
+func TestWorkContextExcludesOverdueReservationsFromActiveProjections(t *testing.T) {
+	db, _, now, target := newWorkContextTestFixture(t)
+	repository, err := sqlite.NewWorkContextRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attemptID := "01ARZ3NDEKTSV4RRFFQ69G5FA7"
+	if err := seedAttempt(t, db, attemptID, target.ID, domain.AttemptStatusActive, now, now.Add(-time.Minute), nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedReservation(t, db, "01ARZ3NDEKTSV4RRFFQ69G5FB1", target.ID, attemptID, domain.ResourceKindFile, "expired.go", domain.ReservationStatusActive, now, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	result, err := repository.GetWorkContext(context.Background(), ports.GetWorkContextCommand{
+		Input: domain.GetWorkContextInput{
+			IssueID:          target.ID,
+			Include:          []domain.WorkContextInclude{domain.WorkContextIncludeResourceReservations, domain.WorkContextIncludeReservationConflicts},
+			DesiredResources: []domain.Resource{{Kind: domain.ResourceKindFile, Path: "expired.go"}},
+		},
+		Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.ActiveReservationCount != 0 || result.ConflictCount != 0 || len(result.ReservationConflicts) != 0 {
+		t.Fatalf("overdue active projections: count=%d conflicts=%+v", result.ActiveReservationCount, result.ReservationConflicts)
+	}
+	if len(result.ResourceReservations) != 1 {
+		t.Fatalf("reservation history = %+v, want the unswept row preserved", result.ResourceReservations)
+	}
+}
+
 // ISSUE-181: reservation_conflicts diagnoses a caller-supplied desired set
 // against active reservations elsewhere in the project, without acquiring
 // anything, mirroring acquireReservationsForAttempt's own overlap check.

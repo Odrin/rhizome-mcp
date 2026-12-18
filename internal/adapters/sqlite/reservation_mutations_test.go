@@ -2,6 +2,7 @@ package sqlite_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -95,6 +96,40 @@ func TestClaimIssueReservationConflictAbortsClaimEntirely(t *testing.T) {
 	}
 	if retry.Attempt.IssueID != contested.ID {
 		t.Fatalf("retry claim issue = %s, want %s", retry.Attempt.IssueID, contested.ID)
+	}
+}
+
+func TestClaimIssueExpiresOverdueReservationOnAnotherIssue(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "claim-expired-other-issue")
+	defer fixture.close()
+	holder := createAttemptIssue(t, fixture, "holder", domain.StatusReady)
+	contender := createAttemptIssue(t, fixture, "contender", domain.StatusReady)
+	resource := domain.Resource{Kind: domain.ResourceKindFile, Path: "contested.go"}
+	claim, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{
+		IssueID: holder.ID, LeaseSeconds: intPointer(60), Resources: []domain.Resource{resource},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := domain.ClaimIssueInput{IssueID: contender.ID, Resources: []domain.Resource{resource}}
+	if _, err := fixture.attempts.ClaimIssue(fixture.ctx, input); !errors.Is(err, &domain.Error{Code: domain.CodeResourceReservationConflict}) {
+		t.Fatalf("live holder conflict = %v", err)
+	}
+	fixture.clock.Advance(60 * time.Second)
+	replacement, err := fixture.attempts.ClaimIssue(fixture.ctx, input)
+	if err != nil {
+		t.Fatalf("claim after other issue's lease expired: %v", err)
+	}
+	if len(replacement.Reservations) != 1 {
+		t.Fatalf("replacement reservations = %+v", replacement.Reservations)
+	}
+	repository, err := sqlite.NewReservationRepository(fixture.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertReservationReleased(t, fixture, repository, claim.Attempt.ID, claim.Reservations[0].ID, domain.ReservationReleaseReasonExpired)
+	if got := countAttemptEvents(t, fixture, claim.Attempt.ID, "reservation_released"); got != 1 {
+		t.Fatalf("expiry release events = %d, want 1", got)
 	}
 }
 

@@ -211,8 +211,8 @@ func TestReviewServiceValidationAndDelegation(t *testing.T) {
 		}
 	})
 
-	t.Run("filters list results and derives next cursor", func(t *testing.T) {
-		reviewRepo := &recordingReviewRepository{listItems: []domain.ReviewRequest{{ID: "req-open", Status: domain.ReviewRequestStatusOpen}, {ID: "req-claimed", Status: domain.ReviewRequestStatusClaimed}, {ID: "req-approved", Status: domain.ReviewRequestStatusApproved}}, listHasMore: true, nextOffset: 7}
+	t.Run("passes claimability filter and derives next cursor", func(t *testing.T) {
+		reviewRepo := &recordingReviewRepository{listItems: []domain.ReviewRequest{{ID: "req-open", Status: domain.ReviewRequestStatusOpen}}, listHasMore: true, nextOffset: 7}
 		fakeClock := clock.NewFakeClock(fixedTime)
 		generator, _ := ids.NewGenerator(fakeClock, rand.Reader)
 		service, err := NewReviewService(reviewRepo, &recordingIssueRepository{}, fakeClock, generator)
@@ -228,6 +228,9 @@ func TestReviewServiceValidationAndDelegation(t *testing.T) {
 		}
 		if reviewRepo.lastListQuery.Status == nil || *reviewRepo.lastListQuery.Status != domain.ReviewRequestStatusOpen {
 			t.Fatalf("list status = %#v", reviewRepo.lastListQuery.Status)
+		}
+		if reviewRepo.lastListQuery.Claimable == nil || !*reviewRepo.lastListQuery.Claimable {
+			t.Fatalf("list claimable = %#v", reviewRepo.lastListQuery.Claimable)
 		}
 		if reviewRepo.lastListQuery.Offset != 3 || reviewRepo.lastListQuery.Limit != 20 {
 			t.Fatalf("list query = %#v", reviewRepo.lastListQuery)
