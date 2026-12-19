@@ -106,6 +106,66 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 				if err != nil {
 					t.Fatal(err)
 				}
+				for _, tc := range []struct {
+					name       string
+					target     int64
+					offset     int64
+					sourceID   int64
+					second     bool
+					wantCode   string
+					wantDetail string
+					wantField  string
+				}{
+					{name: "negative implied head", target: 0, offset: 1, sourceID: 1, wantCode: domain.CodeInvalidArgument, wantDetail: "INVALID"},
+					{name: "head behind retained event", target: 1, offset: 1, sourceID: 1, wantCode: domain.CodeInvalidArgument, wantDetail: "INVALID"},
+					{name: "guaranteed destination overflow", target: math.MaxInt64, offset: math.MaxInt64, sourceID: 0, wantCode: domain.CodeLimitExceeded, wantDetail: "MAX_CURSOR"},
+					{name: "conflicting implied heads", target: 3, offset: 1, sourceID: 1, second: true, wantCode: domain.CodeInvalidArgument, wantDetail: "INVALID", wantField: "$.extensions.gates.review_approvals[1].future_cursor_offset"},
+					{name: "sparse excluded history", target: 3, offset: 1, sourceID: 1},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						mutated := plan.Document
+						mutated.Events = append([]domain.LogicalEvent(nil), plan.Document.Events...)
+						mutated.Events[0].SourceID = tc.sourceID
+						changedGates, err := plan.Document.DecodeGatesExtension()
+						if err != nil {
+							t.Fatal(err)
+						}
+						changedGates.ReviewApprovals[0].TargetEventID = tc.target
+						changedGates.ReviewApprovals[0].FutureCursorOffset = tc.offset
+						if tc.second {
+							approval := changedGates.ReviewApprovals[0]
+							approval.ID = "01ARZ3NDEKTSV4RRFFQ69G5FA6"
+							approval.Purpose = "other"
+							approval.TargetEventID++
+							changedGates.ReviewApprovals = append(changedGates.ReviewApprovals, approval)
+						}
+						payload, err := json.Marshal(changedGates)
+						if err != nil {
+							t.Fatal(err)
+						}
+						mutated.Extensions = map[string]json.RawMessage{domain.LogicalGatesExtensionKey: payload}
+						payload, err = json.Marshal(mutated)
+						if err != nil {
+							t.Fatal(err)
+						}
+						_, err = domain.ParseLogicalProjectImportPlan(payload)
+						if tc.wantCode == "" {
+							if err != nil {
+								t.Fatalf("valid sparse offset rejected: %v", err)
+							}
+							return
+						}
+						var domainErr *domain.Error
+						field := tc.wantField
+						if field == "" {
+							field = "$.extensions.gates.review_approvals[0].future_cursor_offset"
+						}
+						if !errors.As(err, &domainErr) || domainErr.Code != tc.wantCode || len(domainErr.Details) != 1 ||
+							domainErr.Details[0].Code != tc.wantDetail || domainErr.Details[0].Field != field {
+							t.Fatalf("offset validation error = %#v, want %s/%s at future_cursor_offset", err, tc.wantCode, tc.wantDetail)
+						}
+					})
+				}
 				gates.ReviewApprovals[0].FutureCursorOffset = math.MaxInt64
 				overflowPayload, err := json.Marshal(gates)
 				if err != nil {

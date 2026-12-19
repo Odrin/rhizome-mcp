@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -2258,6 +2259,14 @@ func validateLogicalGates(
 		}
 	}
 
+	var maxSourceEventID int64
+	for _, event := range document.Events {
+		if event.SourceID > maxSourceEventID {
+			maxSourceEventID = event.SourceID
+		}
+	}
+	var futureSourceHead int64
+	hasFutureSourceHead := false
 	approvalPurposes := make(map[string]struct{}, len(gates.ReviewApprovals))
 	for index, approval := range gates.ReviewApprovals {
 		path := fmt.Sprintf("%s.review_approvals[%d]", base, index)
@@ -2305,6 +2314,22 @@ func validateLogicalGates(
 		}
 		if approval.TargetEventID < 0 {
 			return invalidArgumentPath(path+".target_event_id", "INVALID", "must be >= 0")
+		}
+		if approval.FutureCursorOffset > 0 {
+			offsetPath := path + ".future_cursor_offset"
+			if approval.FutureCursorOffset > approval.TargetEventID {
+				return invalidArgumentPath(offsetPath, "INVALID", "implied source event head must be nonnegative")
+			}
+			sourceHead := approval.TargetEventID - approval.FutureCursorOffset
+			if sourceHead < maxSourceEventID || (hasFutureSourceHead && sourceHead != futureSourceHead) {
+				return invalidArgumentPath(offsetPath, "INVALID", "implied source event head must agree with retained events and other future offsets")
+			}
+			if approval.FutureCursorOffset > math.MaxInt64-int64(len(document.Events)) {
+				return NewError(CodeLimitExceeded, "approval future cursor exceeds the destination event range", false,
+					Detail{Field: offsetPath, Code: "MAX_CURSOR", Message: "offset cannot fit after replaying events"})
+			}
+			futureSourceHead = sourceHead
+			hasFutureSourceHead = true
 		}
 		if approval.Version < 1 {
 			return invalidArgumentPath(path+".version", "INVALID", "must be >= 1")

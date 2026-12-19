@@ -401,7 +401,10 @@ is excluded. This marker is specific to the approval: historical imports
 can have approval and request cursors that differ. A future approval cursor
 is carried with a positive `future_cursor_offset`, measured from the full
 source event head; import adds that offset to the destination event head
-after replay. The import fails atomically if that addition would overflow.
+after replay. Its implied source head must be nonnegative, at least every
+retained event ID, and the same for all future offsets. Dry-run rejects
+offsets that cannot fit even in an empty destination after replay; import
+fails atomically if the actual destination head would cause overflow.
 Versions 1 through 3 reject these approval fields.
 
 Export uses version 4 when any included review request or its approval is
