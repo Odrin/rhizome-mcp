@@ -82,19 +82,22 @@ shellcheck_needles.each { |needle| raise "ci.yml: missing #{needle}" unless ci.i
 vscode_path = ".github/workflows/vscode-ci.yml"
 vscode = File.read(vscode_path)
 vscode_workflow = YAML.load_file(vscode_path)
-predicate = "github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)"
+predicate = "(github.event_name == 'push' && github.actor != 'dependabot[bot]') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]')"
 parsed_predicate = vscode_workflow.fetch("jobs").fetch("verify-marketplace-pat").fetch("if")
 raise "vscode-ci.yml: marketplace PAT predicate is not parsed from verify-marketplace-pat.if" unless parsed_predicate == predicate
 predicate_cases = {
-  ["push", false] => true,
-  ["push", true] => true,
-  ["pull_request", true] => true,
-  ["pull_request", false] => false,
+  ["Dependabot PR rerun by human", "pull_request", "human", "dependabot[bot]", true] => false,
+  ["Dependabot PR actor", "pull_request", "dependabot[bot]", "human", true] => false,
+  ["Dependabot-triggered push", "push", "dependabot[bot]", nil, false] => false,
+  ["fork PR", "pull_request", "human", "human", false] => false,
+  ["same-repository human PR", "pull_request", "human", "human", true] => true,
+  ["trusted push", "push", "human", nil, false] => true,
 }
-predicate_cases.each do |(_event, same_repo), expected|
-  event = _event
-  actual = (event == "push") || (event == "pull_request" && same_repo)
-  raise "vscode-ci.yml: marketplace PAT predicate case failed" unless actual == expected
+predicate_cases.each do |(label, event, actor, pr_author, same_repo), expected|
+  actual = (event == "push" && actor != "dependabot[bot]") ||
+    (event == "pull_request" && same_repo &&
+      actor != "dependabot[bot]" && pr_author != "dependabot[bot]")
+  raise "vscode-ci.yml: #{label} marketplace PAT predicate case failed" unless actual == expected
 end
 
 docs_path = ".github/workflows/docs.yml"

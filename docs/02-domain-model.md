@@ -1185,7 +1185,7 @@ INVALID_UTF8 / NUL_NOT_ALLOWED  from ValidateText (docs/02 general convention)
 MAX_RUNES                       path exceeds 4096 runes
 BACKSLASH_NOT_ALLOWED           path contains '\'
 ABSOLUTE_PATH_NOT_ALLOWED       path starts with '/'
-VOLUME_FORM_NOT_ALLOWED         path starts with a Windows drive letter and ':'
+VOLUME_FORM_NOT_ALLOWED         the first nonempty/non-dot segment starts with an ASCII letter and ':'
 PARENT_SEGMENT_NOT_ALLOWED      any segment is '..'
 EMPTY_ROOT_NOT_ALLOWED          every segment was empty or '.' (nothing left)
 ```

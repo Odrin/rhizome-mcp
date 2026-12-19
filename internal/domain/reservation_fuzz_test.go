@@ -13,7 +13,7 @@ import (
 // fixed point.
 func FuzzNormalizePathIdempotent(f *testing.F) {
 	for _, seed := range []string{
-		"a/b/c", "./a", "a//b", "a/../b", "/abs", "C:/vol", "a\\b",
+		"a/b/c", "./a", "a//b", "a/../b", "/abs", "C:/vol", "./C:/vol", "a/C:/vol", "a\\b",
 		"*", "**", "a/*/b", "a/**", "a/?/b", "a/[x]/b", "a*b",
 		"", ".", "././", "a/./b/../c", strings.Repeat("x/", 300),
 	} {

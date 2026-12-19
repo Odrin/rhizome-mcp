@@ -156,12 +156,18 @@ func normalizePath(input Resource) (NormalizedResource, error) {
 		return NormalizedResource{}, validationError("path", "ABSOLUTE_PATH_NOT_ALLOWED",
 			"must be project-relative, not absolute")
 	}
-	if isWindowsVolumeForm(input.Path) {
-		return NormalizedResource{}, validationError("path", "VOLUME_FORM_NOT_ALLOWED",
-			"must not use a Windows volume prefix")
-	}
 
 	raw := strings.Split(input.Path, "/")
+	for _, part := range raw {
+		if part == "" || part == "." {
+			continue
+		}
+		if isWindowsVolumeForm(part) {
+			return NormalizedResource{}, validationError("path", "VOLUME_FORM_NOT_ALLOWED",
+				"must not use a Windows volume prefix")
+		}
+		break
+	}
 	segments := make([]globSegment, 0, len(raw))
 	for _, part := range raw {
 		if part == "" || part == "." {
