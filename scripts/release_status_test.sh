@@ -82,6 +82,94 @@ rmdir -- "$fixture/workflow-source/scripts" "$fixture/workflow-source" \
   "$fixture/release-source/editors" "$fixture/release-source/vsix-dist" \
   "$fixture/release-source" "$fixture"
 
+git_fixture=$(mktemp -d)
+trap 'rm -r -- "$git_fixture"' EXIT
+git_repo="$git_fixture/repository"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+git init -q "$git_repo"
+git -C "$git_repo" config user.name "Rhizome MCP fixture"
+git -C "$git_repo" config user.email "fixture@localhost"
+git -C "$git_repo" config commit.gpgsign false
+git -C "$git_repo" config tag.gpgSign false
+
+printf 'lightweight-tag commit\n' > "$git_repo/marker.txt"
+git -C "$git_repo" add marker.txt
+git -C "$git_repo" commit -q -m "lightweight tag commit"
+lightweight_commit=$(git -C "$git_repo" rev-parse --verify 'HEAD^{commit}')
+git -C "$git_repo" tag v1.0.1
+
+git -C "$git_repo" checkout -q -b v1.0.1
+printf 'same-name branch commit\n' > "$git_repo/marker.txt"
+git -C "$git_repo" add marker.txt
+git -C "$git_repo" commit -q -m "same-name branch commit"
+branch_commit=$(git -C "$git_repo" rev-parse --verify 'HEAD^{commit}')
+[ "$lightweight_commit" != "$branch_commit" ] || {
+  echo "same-name branch and lightweight tag unexpectedly share a commit" >&2
+  exit 1
+}
+
+lightweight_resolved=$(git -C "$git_repo" rev-parse --verify 'refs/tags/v1.0.1^{commit}')
+[ "$lightweight_resolved" = "$lightweight_commit" ] || {
+  echo "refs/tags/v1.0.1 did not select the lightweight tag commit" >&2
+  exit 1
+}
+git -C "$git_repo" checkout -q --detach refs/tags/v1.0.1
+[ "$(git -C "$git_repo" rev-parse --verify 'HEAD^{commit}')" = "$lightweight_commit" ] || {
+  echo "qualified lightweight tag checkout selected the wrong commit" >&2
+  exit 1
+}
+
+printf 'annotated-tag commit\n' > "$git_repo/marker.txt"
+git -C "$git_repo" add marker.txt
+git -C "$git_repo" commit -q -m "annotated tag commit"
+annotated_commit=$(git -C "$git_repo" rev-parse --verify 'HEAD^{commit}')
+git -C "$git_repo" tag -a v1.0.2 -m "annotated fixture tag"
+
+git -C "$git_repo" checkout -q -b v1.0.2
+printf 'annotated same-name branch commit\n' > "$git_repo/marker.txt"
+git -C "$git_repo" add marker.txt
+git -C "$git_repo" commit -q -m "annotated same-name branch commit"
+annotated_branch_commit=$(git -C "$git_repo" rev-parse --verify 'HEAD^{commit}')
+[ "$annotated_commit" != "$annotated_branch_commit" ] || {
+  echo "same-name branch and annotated tag unexpectedly share a commit" >&2
+  exit 1
+}
+
+annotated_resolved=$(git -C "$git_repo" rev-parse --verify 'refs/tags/v1.0.2^{commit}')
+[ "$annotated_resolved" = "$annotated_commit" ] || {
+  echo "refs/tags/v1.0.2 did not peel the annotated tag to its commit" >&2
+  exit 1
+}
+git -C "$git_repo" checkout -q --detach refs/tags/v1.0.2
+[ "$(git -C "$git_repo" rev-parse --verify 'HEAD^{commit}')" = "$annotated_commit" ] || {
+  echo "qualified annotated tag checkout selected the wrong commit" >&2
+  exit 1
+}
+
+captured_commit="$lightweight_commit"
+if [[ ! "$captured_commit" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "captured commit is not exactly 40 lowercase hexadecimal characters" >&2
+  exit 1
+fi
+git -C "$git_repo" tag -f v1.0.1 "$branch_commit"
+moved_commit=$(git -C "$git_repo" rev-parse --verify 'refs/tags/v1.0.1^{commit}')
+[ "$moved_commit" = "$branch_commit" ] || {
+  echo "moving lightweight tag fixture failed" >&2
+  exit 1
+}
+[ "$moved_commit" != "$captured_commit" ] || {
+  echo "moving lightweight tag did not change resolved commit" >&2
+  exit 1
+}
+git -C "$git_repo" checkout -q --detach "$captured_commit"
+[ "$(git -C "$git_repo" rev-parse --verify 'HEAD^{commit}')" = "$captured_commit" ] || {
+  echo "captured source SHA did not survive the simulated tag move" >&2
+  exit 1
+}
+
+rm -r -- "$git_fixture"
+trap - EXIT
+
 if ! env -i EVENT_NAME=release TARGET='' "${base_env[@]}" PATH="$PATH" "$script" >/dev/null 2>&1; then
   echo "baseline successful release unexpectedly failed" >&2
   exit 1

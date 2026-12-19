@@ -62,6 +62,17 @@ Marketplace publisher may attach the shared artifact back to the GitHub
 release. Targeted VS Code workflow dispatches package and republish only
 through `package-vsix` plus those two publisher jobs.
 
+After its release tag passes validation, `package-vsix` checks out
+`refs/tags/<tag>` and peels the selected tag to a verified lowercase 40-hex
+commit SHA. It exposes that SHA as a job output, and both VSIX publisher jobs
+check out exactly that captured commit for their tagged source code,
+dependencies, and tooling. This prevents a tag move between jobs from changing
+which source revision the publisher jobs use. MCP Registry publication remains
+independent and checks out `refs/tags/<validated-tag>` itself. These release
+assets are not retroactively modified and their sidecars do not create
+cryptographically bound provenance: the sidecars attest archive checksums,
+but they do not prove that pre-existing assets were built from this commit.
+
 ## Version and channel policy
 
 The Marketplace requires a plain `major.minor.patch` version with no semver prerelease suffix, but this project's tags look like `v1.0.1-beta.3`. The packaging pipeline (`editors/vscode/scripts/package-platforms.mjs`) maps a tag to a Marketplace version:

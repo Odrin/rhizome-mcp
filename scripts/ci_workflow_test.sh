@@ -148,6 +148,13 @@ raise "release.yml: registry missing fixed npm tag validator" unless registry_ta
 registry_tag_run = registry_tag_step.fetch("run")
 raise "release.yml: registry must invoke validate-npm-tag" unless registry_tag_run.include?("validate-npm-tag \"$TAG\"")
 raise "release.yml: registry retains Marketplace numeric caps" if registry_tag_run.include?("decimal_le") || registry_tag_run.include?("BASH_REMATCH")
+raise "release.yml: registry release tag step must write a tag output" unless registry_tag_run.include?('echo "tag=$TAG" >> "$GITHUB_OUTPUT"') && registry_tag_step.fetch("id") == "resolve-tag"
+registry_release_checkouts = registry_steps.select do |step|
+  step.fetch("uses", "").match?(/\Aactions\/checkout@[0-9a-f]{40}\z/) &&
+    !step.fetch("with", {}).key?("path")
+end
+raise "release.yml: registry missing dedicated validated-tag checkout" unless registry_release_checkouts.length == 1
+raise "release.yml: registry release checkout must use a fully qualified tag ref" unless registry_release_checkouts.first.fetch("with").fetch("ref") == "refs/tags/${{ steps.resolve-tag.outputs.tag }}"
 
 %w[publish-vscode-extension publish-open-vsx].each do |job|
   publisher = jobs.fetch(job)
@@ -215,7 +222,11 @@ raise "release.yml: VSIX publisher manual sidecar parsing remains" if release.in
   raise "release.yml: #{job_name} missing dedicated workflow-source checkout" unless workflow_checkouts.length == 1
   raise "release.yml: #{job_name} workflow checkout must use github.sha" unless workflow_checkouts.first.fetch("with").fetch("ref") == "${{ github.sha }}"
   raise "release.yml: #{job_name} missing dedicated release-source checkout" unless release_checkouts.length == 1
-  raise "release.yml: #{job_name} release checkout must use selected tag" unless release_checkouts.first.fetch("with").fetch("ref") == "${{ steps.resolve-tag.outputs.tag }}"
+  if job_name == "package-vsix"
+    raise "release.yml: package-vsix release checkout must use a fully qualified tag ref" unless release_checkouts.first.fetch("with").fetch("ref") == "refs/tags/${{ steps.resolve-tag.outputs.tag }}"
+  else
+    raise "release.yml: #{job_name} release checkout must use the package-vsix captured SHA" unless release_checkouts.first.fetch("with").fetch("ref") == "${{ needs.package-vsix.outputs.source_sha }}"
+  end
 
   resolve = steps.find { |step| step.fetch("name", "") == "Resolve release tag" }
   raise "release.yml: #{job_name} missing Resolve release tag step" unless resolve
@@ -230,9 +241,39 @@ raise "release.yml: VSIX publisher manual sidecar parsing remains" if release.in
   raise "release.yml: #{job_name} missing setup-node" unless setup_node
   raise "release.yml: #{job_name} setup-node cache is not release-source lockfile" unless setup_node.fetch("with").fetch("cache-dependency-path") == "release-source/editors/vscode/package-lock.json"
   raise "release.yml: #{job_name} editor dependencies not from release-source" unless steps.any? { |step| step.fetch("working-directory", "") == "release-source/editors/vscode" && step.fetch("run", "").include?("npm ci") }
+  if job_name != "package-vsix"
+    workflow_checkout_pos = steps.index { |step| step.fetch("with", {})["path"] == "workflow-source" }
+    resolve_tag_pos = steps.index { |step| step.fetch("name", "") == "Resolve release tag" }
+    validate_source_pos = steps.index { |step| step.fetch("name", "") == "Validate immutable source commit" }
+    release_checkout_pos = steps.index { |step| step.fetch("with", {})["path"] == "release-source" }
+    setup_node_pos = steps.index { |step| step.fetch("uses", "").start_with?("actions/setup-node@") }
+    raise "release.yml: #{job_name} immutable source checkout order changed" unless workflow_checkout_pos && resolve_tag_pos && validate_source_pos && release_checkout_pos && setup_node_pos &&
+      workflow_checkout_pos < resolve_tag_pos && resolve_tag_pos < validate_source_pos &&
+      validate_source_pos < release_checkout_pos && release_checkout_pos < setup_node_pos
+    source_validator = steps.fetch(validate_source_pos)
+    raise "release.yml: #{job_name} source SHA must come from package-vsix" unless source_validator.fetch("env").fetch("SOURCE_SHA") == "${{ needs.package-vsix.outputs.source_sha }}"
+    raise "release.yml: #{job_name} must fail closed on invalid source SHA" unless source_validator.fetch("run").include?('[[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]') && source_validator.fetch("run").include?("exit 1")
+  end
 end
 
 package_job = jobs.fetch("package-vsix")
+raise "release.yml: package-vsix missing source_sha job output" unless package_job.fetch("outputs") == {"source_sha"=>"${{ steps.resolve-source.outputs.source_sha }}"}
+package_steps = package_job.fetch("steps")
+resolve_source = package_steps.find { |step| step.fetch("name", "") == "Resolve immutable source commit" }
+raise "release.yml: package-vsix missing immutable source commit resolution" unless resolve_source
+raise "release.yml: package-vsix source resolver missing fixed step id" unless resolve_source.fetch("id") == "resolve-source"
+resolve_source_run = resolve_source.fetch("run")
+raise "release.yml: package-vsix source resolver does not peel HEAD to commit" unless resolve_source_run.include?("git -C \"$GITHUB_WORKSPACE/release-source\" rev-parse --verify 'HEAD^{commit}'")
+raise "release.yml: package-vsix source resolver does not enforce 40 lowercase hex" unless resolve_source_run.include?("^[0-9a-f]{40}$")
+raise "release.yml: package-vsix source resolver does not write step output" unless resolve_source_run.include?('echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"')
+workflow_checkout_pos = package_steps.index { |step| step.fetch("with", {})["path"] == "workflow-source" }
+resolve_tag_pos = package_steps.index { |step| step.fetch("name", "") == "Resolve release tag" }
+release_checkout_pos = package_steps.index { |step| step.fetch("with", {})["path"] == "release-source" }
+resolve_source_pos = package_steps.index { |step| step.fetch("name", "") == "Resolve immutable source commit" }
+setup_node_pos = package_steps.index { |step| step.fetch("uses", "").start_with?("actions/setup-node@") }
+raise "release.yml: package-vsix source resolution order changed" unless workflow_checkout_pos && resolve_tag_pos && release_checkout_pos && resolve_source_pos && setup_node_pos &&
+  workflow_checkout_pos < resolve_tag_pos && resolve_tag_pos < release_checkout_pos &&
+  release_checkout_pos < resolve_source_pos && resolve_source_pos < setup_node_pos
 raise "release.yml: package-vsix packaging script is not release-source" unless package_job.fetch("steps").any? { |step| step.fetch("run", "").to_s.include?("$GITHUB_WORKSPACE/release-source/editors/vscode/scripts/package-platforms.mjs") }
 raise "release.yml: package-vsix archives are not from release-source" unless package_job.fetch("steps").any? { |step| step.fetch("run", "").to_s.include?("$GITHUB_WORKSPACE/release-source/dist") }
 raise "release.yml: package-vsix helper is not workflow-source" unless package_job.fetch("steps").any? { |step| step.fetch("run", "").to_s.include?("$GITHUB_WORKSPACE/workflow-source/scripts/release-archive.sh") }
