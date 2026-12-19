@@ -664,34 +664,42 @@ func TestIntegrationConnectNewTargetsCreateAndMergeConfigs(t *testing.T) {
 		unrelatedKeys map[string]any
 	}{
 		{
-			name:       "cursor",
-			configKey:  "mcpServers",
-			configPath: func(env integrationEnvironment, _ string) string { return filepath.Join(env.repository, ".cursor", "mcp.json") },
+			name:      "cursor",
+			configKey: "mcpServers",
+			configPath: func(env integrationEnvironment, _ string) string {
+				return filepath.Join(env.repository, ".cursor", "mcp.json")
+			},
 			unrelatedKeys: map[string]any{
 				"cursorOption": "preserve-me",
 			},
 		},
 		{
-			name:       "windsurf",
-			configKey:  "mcpServers",
-			configPath: func(_ integrationEnvironment, home string) string { return filepath.Join(home, ".codeium", "windsurf", "mcp_config.json") },
+			name:      "windsurf",
+			configKey: "mcpServers",
+			configPath: func(_ integrationEnvironment, home string) string {
+				return filepath.Join(home, ".codeium", "windsurf", "mcp_config.json")
+			},
 			unrelatedKeys: map[string]any{
 				"windsurfOption": true,
 			},
 		},
 		{
-			name:       "zed",
-			configKey:  "context_servers",
-			configPath: func(env integrationEnvironment, _ string) string { return filepath.Join(env.repository, ".zed", "settings.json") },
+			name:      "zed",
+			configKey: "context_servers",
+			configPath: func(env integrationEnvironment, _ string) string {
+				return filepath.Join(env.repository, ".zed", "settings.json")
+			},
 			unrelatedKeys: map[string]any{
 				"theme":    "One Dark",
 				"tab_size": float64(4),
 			},
 		},
 		{
-			name:       "gemini",
-			configKey:  "mcpServers",
-			configPath: func(env integrationEnvironment, _ string) string { return filepath.Join(env.repository, ".gemini", "settings.json") },
+			name:      "gemini",
+			configKey: "mcpServers",
+			configPath: func(env integrationEnvironment, _ string) string {
+				return filepath.Join(env.repository, ".gemini", "settings.json")
+			},
 			unrelatedKeys: map[string]any{
 				"selectedAuthType": "oauth-personal",
 			},
@@ -840,38 +848,47 @@ func TestIntegrationConnectGlobalTargets(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 				t.Fatalf("create parent dir: %v", err)
 			}
-			if err := os.WriteFile(targetPath, []byte(`{"keepMe":true}`), 0o644); err != nil {
-				t.Fatalf("write seed global config: %v", err)
-			}
 
-			if _, stderr, err := runIntegrationCommandWithHome(t, outsideDir, home, "--data-root", dataRoot, "connect", tc.target, "--global"); err != nil {
-				t.Fatalf("connect %s --global failed: %v\nstderr:\n%s", tc.target, err, stderr)
-			}
-			data, err := os.ReadFile(targetPath)
-			if err != nil {
-				t.Fatalf("read %s: %v", targetPath, err)
-			}
-			var cfg map[string]any
-			if err := json.Unmarshal(data, &cfg); err != nil {
-				t.Fatalf("parse %s: %v", targetPath, err)
-			}
-			if cfg["keepMe"] != true {
-				t.Fatalf("%s lost keepMe top-level key", tc.target)
-			}
-			servers, ok := cfg[tc.configKey].(map[string]any)
-			if !ok {
-				t.Fatalf("%s missing %s object in %s", tc.target, tc.configKey, targetPath)
-			}
-			entry, ok := servers["rhizome-mcp"].(map[string]any)
-			if !ok {
-				t.Fatalf("%s missing rhizome-mcp object in %s", tc.target, targetPath)
-			}
-			if tc.wantType && entry["type"] != "stdio" {
-				t.Fatalf("%s global type = %v, want stdio", tc.target, entry["type"])
-			}
-			wantArgs := []any{"serve", "--data-root", dataRoot}
-			if !reflect.DeepEqual(entry["args"], wantArgs) {
-				t.Fatalf("%s global args = %#v, want %#v", tc.target, entry["args"], wantArgs)
+			seed := []byte(`{"keepMe":true}`)
+			for _, updating := range []bool{false, true} {
+				if updating {
+					// Seed the config created by connect so its private Windows ACL stays intact.
+					if err := os.WriteFile(targetPath, seed, 0o644); err != nil {
+						t.Fatalf("write seed global config: %v", err)
+					}
+				}
+				if _, stderr, err := runIntegrationCommandWithHome(t, outsideDir, home, "--data-root", dataRoot, "connect", tc.target, "--global"); err != nil {
+					if updating && expectedWindowsAuditRefusal(t, targetPath, seed, stderr) {
+						return
+					}
+					t.Fatalf("connect %s --global failed (updating=%v): %v\nstderr:\n%s", tc.target, updating, err, stderr)
+				}
+				data, err := os.ReadFile(targetPath)
+				if err != nil {
+					t.Fatalf("read %s: %v", targetPath, err)
+				}
+				var cfg map[string]any
+				if err := json.Unmarshal(data, &cfg); err != nil {
+					t.Fatalf("parse %s: %v", targetPath, err)
+				}
+				if updating && cfg["keepMe"] != true {
+					t.Fatalf("%s lost keepMe top-level key", tc.target)
+				}
+				servers, ok := cfg[tc.configKey].(map[string]any)
+				if !ok {
+					t.Fatalf("%s missing %s object in %s", tc.target, tc.configKey, targetPath)
+				}
+				entry, ok := servers["rhizome-mcp"].(map[string]any)
+				if !ok {
+					t.Fatalf("%s missing rhizome-mcp object in %s", tc.target, targetPath)
+				}
+				if tc.wantType && entry["type"] != "stdio" {
+					t.Fatalf("%s global type = %v, want stdio", tc.target, entry["type"])
+				}
+				wantArgs := []any{"serve", "--data-root", dataRoot}
+				if !reflect.DeepEqual(entry["args"], wantArgs) {
+					t.Fatalf("%s global args = %#v, want %#v", tc.target, entry["args"], wantArgs)
+				}
 			}
 		})
 	}
@@ -1095,10 +1112,21 @@ func TestIntegrationConnectZedJSONCAndXDGPath(t *testing.T) {
 		t.Fatalf("create home dir: %v", err)
 	}
 	zedSettings := filepath.Join(xdgConfig, "zed", "settings.json")
-	if err := os.MkdirAll(filepath.Dir(zedSettings), 0o755); err != nil {
-		t.Fatalf("create xdg zed dir: %v", err)
+	env := map[string]string{
+		"HOME":            home,
+		"USERPROFILE":     home,
+		"XDG_CONFIG_HOME": xdgConfig,
+		"APPDATA":         xdgConfig,
+		"RHIZOME_MCP_NPX": "0",
 	}
-	initialJSONC := `{
+	args := []string{"--data-root", dataRoot, "connect", "zed", "--global"}
+	if _, stderr, err := runIntegrationCommandWithEnv(t, outsideDir, env, args...); err != nil {
+		t.Fatalf("create global Zed config: %v\nstderr:\n%s", err, stderr)
+	}
+	if _, err := os.Stat(zedSettings); err != nil {
+		t.Fatalf("connect did not create %s: %v", zedSettings, err)
+	}
+	initialJSONC := []byte(`{
   // Real Zed configuration with comments and trailing commas
   "theme": "Ayu Dark",
   "context_servers": {
@@ -1107,19 +1135,16 @@ func TestIntegrationConnectZedJSONCAndXDGPath(t *testing.T) {
     },
   },
 }
-`
-	if err := os.WriteFile(zedSettings, []byte(initialJSONC), 0o644); err != nil {
+`)
+	if err := os.WriteFile(zedSettings, initialJSONC, 0o644); err != nil {
 		t.Fatalf("write initial JSONC settings: %v", err)
 	}
 
-	stdout, stderr, err := runIntegrationCommandWithEnv(t, outsideDir, map[string]string{
-		"HOME":            home,
-		"USERPROFILE":     home,
-		"XDG_CONFIG_HOME": xdgConfig,
-		"APPDATA":         xdgConfig,
-		"RHIZOME_MCP_NPX": "0",
-	}, "--data-root", dataRoot, "connect", "zed", "--global")
+	stdout, stderr, err := runIntegrationCommandWithEnv(t, outsideDir, env, args...)
 	if err != nil {
+		if expectedWindowsAuditRefusal(t, zedSettings, initialJSONC, stderr) {
+			return
+		}
 		t.Fatalf("connect zed --global on JSONC failed: %v\nstderr:\n%s", err, stderr)
 	}
 	if !strings.Contains(stdout, "Wrote ") || !strings.Contains(stdout, "settings.json.") {
