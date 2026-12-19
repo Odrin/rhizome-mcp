@@ -2339,6 +2339,11 @@ func validateLogicalGates(
 		}
 	}
 	if hasFutureSourceHead {
+		for index, approval := range gates.ReviewApprovals {
+			if approval.TargetEventID > futureSourceHead && approval.FutureCursorOffset == 0 {
+				return invalidArgumentPath(fmt.Sprintf("%s.review_approvals[%d].target_event_id", base, index), "INCONSISTENT_VALUE", "an approval beyond the source event head must preserve its future cursor offset")
+			}
+		}
 		for index, request := range document.ReviewRequests {
 			if request.TargetEventID > futureSourceHead && (!request.KnownStale || !request.ApprovalStale) {
 				return invalidArgumentPath(fmt.Sprintf("$.review_requests[%d].target_event_id", index), "INCONSISTENT_VALUE", "a request beyond the source event head must preserve both stale markers")

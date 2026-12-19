@@ -217,6 +217,59 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 						}
 					})
 				}
+				for _, tc := range []struct {
+					name     string
+					cursor   int64
+					offset   int64
+					reversed bool
+					valid    bool
+				}{
+					{name: "unmarked future approval", cursor: 3},
+					{name: "unmarked future approval before evidence", cursor: 3, reversed: true},
+					{name: "marked future approval", cursor: 3, offset: 2, valid: true},
+					{name: "historical approval", cursor: 1, valid: true},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						mutated := plan.Document
+						changedGates, err := plan.Document.DecodeGatesExtension()
+						if err != nil {
+							t.Fatal(err)
+						}
+						approval := changedGates.ReviewApprovals[0]
+						approval.ID = "01ARZ3NDEKTSV4RRFFQ69G5FA6"
+						approval.Purpose = "other"
+						approval.TargetEventID = tc.cursor
+						approval.FutureCursorOffset = tc.offset
+						changedGates.ReviewApprovals = append(changedGates.ReviewApprovals, approval)
+						index := 1
+						if tc.reversed {
+							changedGates.ReviewApprovals[0], changedGates.ReviewApprovals[1] = changedGates.ReviewApprovals[1], changedGates.ReviewApprovals[0]
+							index = 0
+						}
+						payload, err := json.Marshal(changedGates)
+						if err != nil {
+							t.Fatal(err)
+						}
+						mutated.Extensions = map[string]json.RawMessage{domain.LogicalGatesExtensionKey: payload}
+						payload, err = json.Marshal(mutated)
+						if err != nil {
+							t.Fatal(err)
+						}
+						_, err = domain.ParseLogicalProjectImportPlan(payload)
+						if tc.valid {
+							if err != nil {
+								t.Fatalf("valid approval rejected: %v", err)
+							}
+							return
+						}
+						var domainErr *domain.Error
+						wantField := fmt.Sprintf("$.extensions.gates.review_approvals[%d].target_event_id", index)
+						if !errors.As(err, &domainErr) || domainErr.Code != domain.CodeInvalidArgument || len(domainErr.Details) != 1 ||
+							domainErr.Details[0].Code != "INCONSISTENT_VALUE" || domainErr.Details[0].Field != wantField {
+							t.Fatalf("unmarked future approval validation error = %#v", err)
+						}
+					})
+				}
 				gates.ReviewApprovals[0].FutureCursorOffset = math.MaxInt64
 				overflowPayload, err := json.Marshal(gates)
 				if err != nil {
