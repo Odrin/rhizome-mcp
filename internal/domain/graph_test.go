@@ -33,6 +33,28 @@ func TestGetIssueGraphInputValidationDefaultsAndBounds(t *testing.T) {
 	}
 }
 
+func TestBuildGraphShortPlanningEntryPointSlice(t *testing.T) {
+	count := 20
+	result := BuildGraph(GraphSnapshot{
+		PlanningEntryPointCount: &count,
+		PlanningEntryPoints:     []string{"a"},
+	}, GraphTraversal{PreferNonTerminal: true, MaxNodes: 3})
+	if result.Summary.EntryPointCount != count || !reflect.DeepEqual(result.EntryPoints, []string{"a"}) || !result.Truncated {
+		t.Fatalf("unexpected result: %#v", result)
+	}
+}
+
+func TestBuildGraphBoundsPlanningEntriesWhenCountIsTooSmall(t *testing.T) {
+	count := 1
+	result := BuildGraph(GraphSnapshot{
+		PlanningEntryPointCount: &count,
+		PlanningEntryPoints:     []string{"a", "b", "c", "d"},
+	}, GraphTraversal{PreferNonTerminal: true, MaxNodes: 3})
+	if result.Summary.EntryPointCount != 4 || len(result.EntryPoints) != 3 || !result.Truncated || len(result.Warnings) == 0 {
+		t.Fatalf("unexpected result: %#v", result)
+	}
+}
+
 func TestBuildGraphDeduplicatesExactEdgeIdentityAcrossBothPasses(t *testing.T) {
 	want := []GraphEdge{
 		{SourceIssueID: "b", TargetIssueID: "a", Type: "blocks"},

@@ -189,12 +189,61 @@ func main() {
 	}
 
 	if err := runCLI(ctx, cfg, os.Stdout, os.Stderr, os.Args[1:], startingPath, pathInputs); err != nil {
+		if ctx.Err() != nil && cancellationOnly(err) {
+			return
+		}
 		// A usage mistake, a failed doctor check and a runtime failure are
 		// different things to a script, so they get different exit codes.
 		// cliadapter.ExitCodeFor owns the mapping (docs/05 section 14).
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(cliadapter.ExitCodeFor(err))
 	}
+}
+
+func cancellationOnly(err error) bool {
+	if err == nil {
+		return false
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		children := joined.Unwrap()
+		if len(children) == 0 {
+			return false
+		}
+		for _, child := range children {
+			if !cancellationOnly(child) {
+				return false
+			}
+		}
+		return true
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return cancellationOnly(wrapped)
+	}
+	return err == context.Canceled
+}
+
+func cliFlagValuePositions(args []string) map[int]bool {
+	values := make(map[int]bool)
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
+		if arg == "--" {
+			break
+		}
+		if arg == "-" || !strings.HasPrefix(arg, "-") || strings.Contains(arg, "=") {
+			continue
+		}
+		switch strings.TrimLeft(arg, "-") {
+		case "version", "v", "help", "h", "full", "print", "command", "global",
+			"overwrite", "dry-run", "apply", "include-archived", "serve",
+			"include-hierarchy", "include-terminal":
+			continue
+		}
+		if index+1 < len(args) {
+			index++
+			values[index] = true
+		}
+	}
+	return values
 }
 
 func runCLI(ctx context.Context, cfg *config.Config, stdout, stderr io.Writer, args []string, startingPath string, pathInputs projectconfig.PathInputs) error {
@@ -204,7 +253,14 @@ func runCLI(ctx context.Context, cfg *config.Config, stdout, stderr io.Writer, a
 		fmt.Fprintln(stdout, versionStr)
 		return nil
 	}
-	for _, arg := range args {
+	valuePositions := cliFlagValuePositions(args)
+	for index, arg := range args {
+		if valuePositions[index] {
+			continue
+		}
+		if arg == "--" {
+			break
+		}
 		if arg == "--version" || arg == "-v" {
 			versionStr := formatVersionOutput(cfg.Version, cfg.VersionCommit, cfg.VersionDate)
 			fmt.Fprintln(stdout, versionStr)
@@ -226,7 +282,7 @@ func runCLI(ctx context.Context, cfg *config.Config, stdout, stderr io.Writer, a
 
 	initHandler := func(ctx context.Context, dataRoot string) error {
 		if dataRootOverride != "" && dataRoot != "" {
-			return errors.New("data root may only be specified once")
+			return cliadapter.NewUsageError("data root may only be specified once")
 		}
 		if dataRoot == "" {
 			dataRoot = dataRootOverride
@@ -422,26 +478,38 @@ func runCLI(ctx context.Context, cfg *config.Config, stdout, stderr io.Writer, a
 func extractDataRootOption(args []string) ([]string, string, error) {
 	remaining := make([]string, 0, len(args))
 	var dataRoot string
+	valuePositions := cliFlagValuePositions(args)
 	for index := 0; index < len(args); index++ {
 		value := args[index]
+		if valuePositions[index] {
+			remaining = append(remaining, value)
+			continue
+		}
+		if value == "--" {
+			remaining = append(remaining, args[index:]...)
+			break
+		}
 		if value == "--data-root" {
 			if index+1 >= len(args) {
-				return nil, "", errors.New("data root requires a path")
+				return nil, "", cliadapter.NewUsageError("data root requires a path")
 			}
 			if dataRoot != "" {
-				return nil, "", errors.New("data root may only be specified once")
+				return nil, "", cliadapter.NewUsageError("data root may only be specified once")
 			}
 			dataRoot = args[index+1]
+			if dataRoot == "" {
+				return nil, "", cliadapter.NewUsageError("data root requires a path")
+			}
 			index++
 			continue
 		}
 		if strings.HasPrefix(value, "--data-root=") {
 			if dataRoot != "" {
-				return nil, "", errors.New("data root may only be specified once")
+				return nil, "", cliadapter.NewUsageError("data root may only be specified once")
 			}
 			dataRoot = strings.TrimPrefix(value, "--data-root=")
 			if dataRoot == "" {
-				return nil, "", errors.New("data root requires a path")
+				return nil, "", cliadapter.NewUsageError("data root requires a path")
 			}
 			continue
 		}
@@ -456,26 +524,38 @@ func extractServeProjectRootOption(args []string) ([]string, string, error) {
 	}
 	remaining := make([]string, 0, len(args))
 	var projectRoot string
+	valuePositions := cliFlagValuePositions(args)
 	for index := 1; index < len(args); index++ {
 		value := args[index]
+		if valuePositions[index] {
+			remaining = append(remaining, value)
+			continue
+		}
+		if value == "--" {
+			remaining = append(remaining, args[index:]...)
+			break
+		}
 		if value == "--project-root" {
 			if index+1 >= len(args) {
-				return nil, "", errors.New("project root requires a path")
+				return nil, "", cliadapter.NewUsageError("project root requires a path")
 			}
 			if projectRoot != "" {
-				return nil, "", errors.New("project root may only be specified once")
+				return nil, "", cliadapter.NewUsageError("project root may only be specified once")
 			}
 			projectRoot = args[index+1]
+			if projectRoot == "" {
+				return nil, "", cliadapter.NewUsageError("project root requires a path")
+			}
 			index++
 			continue
 		}
 		if strings.HasPrefix(value, "--project-root=") {
 			if projectRoot != "" {
-				return nil, "", errors.New("project root may only be specified once")
+				return nil, "", cliadapter.NewUsageError("project root may only be specified once")
 			}
 			projectRoot = strings.TrimPrefix(value, "--project-root=")
 			if projectRoot == "" {
-				return nil, "", errors.New("project root requires a path")
+				return nil, "", cliadapter.NewUsageError("project root requires a path")
 			}
 			continue
 		}
@@ -1065,14 +1145,33 @@ func canExecuteCodex() bool {
 	return err == nil
 }
 
-func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, configKey string, serverKey string) error {
+func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, configKey string, serverKey string) (resultErr error) {
 	var existingConfig map[string]interface{}
+	var originalInfo os.FileInfo
+	mode := os.FileMode(0o600)
 
-	if _, err := os.Stat(filePath); err == nil {
-		data, err := os.ReadFile(filePath)
+	if info, err := os.Lstat(filePath); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("read config file: destination must be a regular file, not a symlink or special file")
+		}
+		file, err := os.OpenFile(filePath, os.O_RDWR, 0)
 		if err != nil {
+			return fmt.Errorf("write config file: %w", err)
+		}
+		openedInfo, statErr := file.Stat()
+		if statErr != nil || !os.SameFile(info, openedInfo) {
+			closeErr := file.Close()
+			if statErr == nil {
+				statErr = errors.New("config file changed before opening")
+			}
+			return fmt.Errorf("read config file: %w", errors.Join(statErr, closeErr))
+		}
+		data, readErr := io.ReadAll(file)
+		if err := errors.Join(readErr, file.Close()); err != nil {
 			return fmt.Errorf("read config file: %w", err)
 		}
+		originalInfo = info
+		mode = info.Mode().Perm()
 		normalized, err := normalizeJSONC(data)
 		if err != nil {
 			return fmt.Errorf("parse config file: %w", err)
@@ -1118,7 +1217,46 @@ func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, 
 		return fmt.Errorf("create config directory: %w", err)
 	}
 
-	if err := os.WriteFile(filePath, data, 0o644); err != nil {
+	temp, err := os.CreateTemp(filepath.Dir(filePath), ".rhizome-config-*")
+	if err != nil {
+		return fmt.Errorf("write config file: %w", err)
+	}
+	tempPath := temp.Name()
+	closed := false
+	defer func() {
+		if !closed {
+			resultErr = errors.Join(resultErr, temp.Close())
+		}
+		if err := os.Remove(tempPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			resultErr = errors.Join(resultErr, fmt.Errorf("remove temporary config file: %w", err))
+		}
+	}()
+	if err := temp.Chmod(mode); err != nil {
+		return fmt.Errorf("write config file: %w", err)
+	}
+	if _, err := temp.Write(data); err != nil {
+		return fmt.Errorf("write config file: %w", err)
+	}
+	if err := temp.Sync(); err != nil {
+		return fmt.Errorf("write config file: %w", err)
+	}
+	err = temp.Close()
+	closed = true
+	if err != nil {
+		return fmt.Errorf("write config file: %w", err)
+	}
+	currentInfo, err := os.Lstat(filePath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat config file: %w", err)
+	}
+	if originalInfo == nil {
+		if err == nil {
+			return fmt.Errorf("write config file: destination appeared during update")
+		}
+	} else if err != nil || !currentInfo.Mode().IsRegular() || !os.SameFile(originalInfo, currentInfo) {
+		return fmt.Errorf("write config file: destination changed during update")
+	}
+	if err := os.Rename(tempPath, filePath); err != nil {
 		return fmt.Errorf("write config file: %w", err)
 	}
 

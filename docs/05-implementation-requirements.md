@@ -376,6 +376,16 @@ to each appropriately:
   so CI can tell "the data is unhealthy" from "the health check could not run".
 
 The mapping lives in `cli.ExitCodeFor` and is the single place that decides it.
+Normal SIGINT or SIGTERM shutdown exits successfully; a separate cleanup
+failure remains an error. Option values may begin with `-`, and `--` ends
+option processing.
+
+`connect` rejects symlink and non-regular configuration destinations, stages
+updates in the destination directory, and atomically replaces the file.
+Existing permissions are preserved; newly created files use private
+permissions. Failed parsing or staging leaves the original unchanged.
+Project import reads at most the logical-document limit plus one detection
+byte from files or stdin.
 
 ### Error output
 

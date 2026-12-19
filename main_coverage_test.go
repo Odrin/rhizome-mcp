@@ -1,21 +1,25 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,6 +33,224 @@ import (
 )
 
 type testBoardServeService struct{}
+
+func TestConnectConfigRejectsSymlinksAndPreservesMode(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.json")
+	original := []byte(`{"other":{"retained":true},"mcpServers":{}}`)
+	if err := os.WriteFile(target, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config := map[string]interface{}{"mcpServers": map[string]interface{}{"rhizome-mcp": map[string]interface{}{"command": "rhizome-mcp"}}}
+	for _, name := range []string{"existing", "dangling"} {
+		link := filepath.Join(dir, name+".json")
+		linkTarget := target
+		if name == "dangling" {
+			linkTarget = filepath.Join(dir, "missing")
+		}
+		if err := os.Symlink(linkTarget, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if err := mergeAndWriteJSONConfig(link, config, "mcpServers", "rhizome-mcp"); err == nil {
+			t.Errorf("%s symlink accepted", name)
+		}
+		if got, err := os.ReadFile(target); err != nil || !bytes.Equal(got, original) {
+			t.Fatalf("symlink changed target: %s (%v)", got, err)
+		}
+	}
+	if err := mergeAndWriteJSONConfig(target, config, "mcpServers", "rhizome-mcp"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %v", info.Mode().Perm())
+	}
+	data, err := os.ReadFile(target)
+	if err != nil || !bytes.Contains(data, []byte(`"retained": true`)) {
+		t.Fatalf("unrelated config lost: %s (%v)", data, err)
+	}
+	newPath := filepath.Join(dir, "new.json")
+	if err := mergeAndWriteJSONConfig(newPath, config, "mcpServers", "rhizome-mcp"); err != nil {
+		t.Fatal(err)
+	}
+	info, err = os.Stat(newPath)
+	if err != nil || info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("new config is not private: %v, %v", info, err)
+	}
+	malformed := filepath.Join(dir, "malformed.json")
+	bad := []byte("{")
+	if err := os.WriteFile(malformed, bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mergeAndWriteJSONConfig(malformed, config, "mcpServers", "rhizome-mcp"); err == nil {
+		t.Fatal("malformed config was accepted")
+	}
+	if got, err := os.ReadFile(malformed); err != nil || !bytes.Equal(got, bad) {
+		t.Fatalf("failed merge changed original: %s (%v)", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".rhizome-config-") {
+			t.Fatalf("temporary config left behind: %s", entry.Name())
+		}
+	}
+}
+
+func TestConnectConfigFailedStagingPreservesOriginal(t *testing.T) {
+	if goruntime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("directory permissions do not reliably prohibit writes")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	original := []byte(`{"mcpServers":{}}`)
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Errorf("restore directory permissions: %v", err)
+		}
+	})
+	config := map[string]interface{}{"mcpServers": map[string]interface{}{"rhizome-mcp": map[string]interface{}{"command": "rhizome-mcp"}}}
+	if err := mergeAndWriteJSONConfig(path, config, "mcpServers", "rhizome-mcp"); err == nil {
+		t.Fatal("staging succeeded in a read-only directory")
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+		t.Fatalf("failed staging changed original: %s (%v)", got, err)
+	}
+}
+
+func TestGlobalOptionScansRespectTerminator(t *testing.T) {
+	args := []string{"serve", "--", "--project-root", "x", "--data-root", "y"}
+	remaining, dataRoot, err := extractDataRootOption(args)
+	if err != nil || dataRoot != "" || !reflect.DeepEqual(remaining, args) {
+		t.Fatalf("data-root: %v, %q, %v", remaining, dataRoot, err)
+	}
+	remaining, projectRoot, err := extractServeProjectRootOption(args)
+	if err != nil || projectRoot != "" || !reflect.DeepEqual(remaining, args) {
+		t.Fatalf("project-root: %v, %q, %v", remaining, projectRoot, err)
+	}
+	var stdout, stderr bytes.Buffer
+	err = runCLI(context.Background(), &config.Config{}, &stdout, &stderr, []string{"unknown", "--", "--version"}, t.TempDir(), projectconfig.PathInputs{})
+	if err == nil || cliadapter.ExitCodeFor(err) != cliadapter.ExitUsage || stdout.Len() != 0 {
+		t.Fatalf("terminator version scan: stdout=%q err=%v", stdout.String(), err)
+	}
+	args = []string{"project", "import", "--input", "--data-root", "--dry-run"}
+	remaining, dataRoot, err = extractDataRootOption(args)
+	if err != nil || dataRoot != "" || !reflect.DeepEqual(remaining, args) {
+		t.Fatalf("flag value mistaken for data-root: %v, %q, %v", remaining, dataRoot, err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	err = runCLI(context.Background(), &config.Config{}, &stdout, &stderr, []string{"unknown", "--input", "--version"}, t.TempDir(), projectconfig.PathInputs{})
+	if err == nil || stdout.Len() != 0 {
+		t.Fatalf("flag value mistaken for version: stdout=%q err=%v", stdout.String(), err)
+	}
+}
+
+func TestSignalShutdownAndCleanupErrors(t *testing.T) {
+	if os.Getenv("RHIZOME_TEST_SIGNAL_CHILD") == "1" {
+		dir := os.Getenv("RHIZOME_TEST_SIGNAL_DIR")
+		if err := os.Chdir(dir); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("RHIZOME_PROJECT_ROOT", "")
+		t.Setenv("RHIZOME_LOG_LEVEL", "info")
+		t.Setenv("RHIZOME_TOOL_PROFILE", "full")
+		t.Setenv("RHIZOME_TOOLSETS", "")
+		t.Setenv("RHIZOME_CONTENT_MODE", "")
+		t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+		os.Args = []string{"rhizome-mcp", "serve", "--http-address", "127.0.0.1:0"}
+		main()
+		return
+	}
+	if cancellationOnly(errors.Join(context.Canceled, errors.New("cleanup failed"))) {
+		t.Fatal("cancellation suppressed an independent cleanup failure")
+	}
+	if !cancellationOnly(errors.Join(context.Canceled, fmt.Errorf("wrapped: %w", context.Canceled))) {
+		t.Fatal("pure cancellation was not recognized")
+	}
+	if goruntime.GOOS == "windows" {
+		t.Skip("process signals are not supported on Windows")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		signal os.Signal
+	}{{"interrupt", os.Interrupt}, {"terminate", syscall.SIGTERM}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cmd := exec.Command(executable, "-test.run=^TestSignalShutdownAndCleanupErrors$")
+			cmd.Env = append(os.Environ(), "RHIZOME_TEST_SIGNAL_CHILD=1", "RHIZOME_TEST_SIGNAL_DIR="+dir)
+			cmd.Stdout = io.Discard
+			stderr, err := cmd.StderrPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			wait := make(chan error, 1)
+			go func() { wait <- cmd.Wait() }()
+			reaped := false
+			t.Cleanup(func() {
+				if !reaped {
+					select {
+					case <-wait:
+						return
+					default:
+					}
+					_ = cmd.Process.Kill()
+					<-wait
+				}
+			})
+			ready := make(chan struct{})
+			stderrOutput := &captureWriter{}
+			go func() {
+				scanner := bufio.NewScanner(stderr)
+				for scanner.Scan() {
+					_, _ = fmt.Fprintln(stderrOutput, scanner.Text())
+					if strings.Contains(scanner.Text(), "http server listening") {
+						close(ready)
+						return
+					}
+				}
+			}()
+			select {
+			case <-ready:
+			case err := <-wait:
+				reaped = true
+				t.Fatalf("server exited before readiness: %v; stderr: %s", err, stderrOutput.String())
+			case <-time.After(15 * time.Second):
+				t.Fatal("server did not become ready")
+			}
+			if err := cmd.Process.Signal(tc.signal); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-wait:
+				reaped = true
+				if err != nil {
+					t.Fatalf("signal shutdown: %v", err)
+				}
+			case <-time.After(15 * time.Second):
+				t.Fatal("server did not exit")
+			}
+		})
+	}
+}
 
 func (testBoardServeService) GetBoard(context.Context) (domain.BoardResult, error) {
 	return domain.BoardResult{}, nil

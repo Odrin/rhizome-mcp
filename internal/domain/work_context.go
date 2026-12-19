@@ -423,6 +423,11 @@ func CloneWorkContext(value WorkContext) WorkContext {
 	result.ChangesSincePreviousAttempt = cloneIssueEvents(value.ChangesSincePreviousAttempt)
 	result.ResourceReservations = cloneReservations(value.ResourceReservations)
 	result.ReservationConflicts = cloneReservationConflicts(value.ReservationConflicts)
+	result.Gates.SnapshotFingerprint = copyOptionalString(value.Gates.SnapshotFingerprint)
+	if value.Gates.Unmet != nil {
+		result.Gates.Unmet = append([]WorkContextUnmetRequirement{}, value.Gates.Unmet...)
+	}
+	result.Gates.NextActions = cloneStringSlice(value.Gates.NextActions)
 	result.TruncatedSections = cloneWorkContextIncludes(value.TruncatedSections)
 	return result
 }

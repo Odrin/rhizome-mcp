@@ -25,6 +25,21 @@ import (
 	"rhizome-mcp/internal/ports"
 )
 
+func TestClaimIssueIdempotencyNormalizesDisplayIdentifier(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "claim-normalized-idempotency")
+	defer fixture.close()
+	issue := createAttemptIssue(t, fixture, "normalized claim", domain.StatusReady)
+	key := "normalized-claim"
+	first, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: strings.ToLower(issue.DisplayID), IdempotencyKey: &key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.DisplayID, IdempotencyKey: &key})
+	if err != nil || second.Attempt.ID != first.Attempt.ID {
+		t.Fatalf("normalized replay = %#v, %v", second.Attempt, err)
+	}
+}
+
 func TestClaimIssueIdempotentReplayAndConflict(t *testing.T) {
 	fixture := newAttemptTestFixture(t, "claim-idempotency")
 	defer fixture.close()

@@ -47,11 +47,7 @@ func TestMaintenanceNormalizeIssueTimestamps(t *testing.T) {
 				return IssueTimestampNormalizationReport{}, nil
 			})
 			err := adapter.Run(context.Background(), append([]string{"maintenance", "normalize-issue-timestamps"}, args...))
-			wantExit := 2
-			if len(args) == 1 && args[0] == "--unsupported" {
-				wantExit = 1
-			}
-			if err == nil || ExitCodeFor(err) != wantExit || stdout.Len() != 0 {
+			if err == nil || ExitCodeFor(err) != ExitUsage || stdout.Len() != 0 {
 				t.Fatalf("invalid input = %v, output %q", err, stdout.String())
 			}
 		})

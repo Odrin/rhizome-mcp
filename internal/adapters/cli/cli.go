@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -292,13 +291,13 @@ func (c *CLI) runServe(ctx context.Context, args []string) error {
 		return NewUsageError("--profile and --toolsets are mutually exclusive; pass at most one")
 	}
 	if _, err := domain.ParseToolProfile(*profile); err != nil {
-		return err
+		return NewUsageError(err.Error())
 	}
 	if _, err := domain.ParseToolsets(*toolsets); err != nil {
-		return err
+		return NewUsageError(err.Error())
 	}
 	if _, err := domain.ParseContentMode(*contentMode); err != nil {
-		return err
+		return NewUsageError(err.Error())
 	}
 	return c.serveHandler(ctx, ServeOptions{
 		HTTPAddress: *httpAddress,
@@ -323,7 +322,7 @@ func (c *CLI) runBackup(ctx context.Context, args []string) error {
 		return c.usageError()
 	}
 	if *output == "" {
-		return fmt.Errorf("output is required")
+		return NewUsageError("output is required")
 	}
 	if *format != "table" && *format != "json" {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
@@ -429,10 +428,10 @@ func (c *CLI) runConnect(ctx context.Context, args []string) error {
 		return NewUsageError("--profile and --toolsets are mutually exclusive; pass at most one")
 	}
 	if _, err := domain.ParseToolProfile(*profileFlag); err != nil {
-		return err
+		return NewUsageError(err.Error())
 	}
 	if _, err := domain.ParseToolsets(*toolsetsFlag); err != nil {
-		return err
+		return NewUsageError(err.Error())
 	}
 
 	return c.connectHandler(ctx, ConnectOptions{
@@ -559,7 +558,7 @@ func (c *CLI) runProjectExport(ctx context.Context, args []string) error {
 		return c.usageError()
 	}
 	if *output == "" {
-		return fmt.Errorf("output is required")
+		return NewUsageError("output is required")
 	}
 	data, err := c.services.ProjectService.ExportLogicalProject(ctx)
 	if err != nil {
@@ -598,13 +597,13 @@ func (c *CLI) runProjectImport(ctx context.Context, args []string) error {
 		return c.usageError()
 	}
 	if *inputPath == "" {
-		return fmt.Errorf("input is required")
+		return NewUsageError("input is required")
 	}
 	if *dryRun && *apply {
-		return fmt.Errorf("--dry-run and --apply are mutually exclusive")
+		return NewUsageError("--dry-run and --apply are mutually exclusive")
 	}
 	if !*dryRun && !*apply {
-		return fmt.Errorf("--dry-run or --apply is required")
+		return NewUsageError("--dry-run or --apply is required")
 	}
 	if *format != "table" && *format != "json" {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
@@ -703,26 +702,29 @@ func (c *CLI) writeProjectImportResultTable(result domain.LogicalProjectImportAp
 }
 
 func readProjectImportInput(path string, stdin io.Reader) ([]byte, error) {
-	const maxProjectImportBytes = 1 << 20
+	var reader io.Reader
+	var file *os.File
 	if path == "-" {
 		if stdin == nil {
 			return nil, fmt.Errorf("stdin is not available")
 		}
-		var buf bytes.Buffer
-		_, err := io.Copy(&buf, io.LimitReader(stdin, maxProjectImportBytes+1))
+		reader = stdin
+	} else {
+		var err error
+		file, err = os.Open(path)
 		if err != nil {
 			return nil, err
 		}
-		if buf.Len() > maxProjectImportBytes {
-			return nil, fmt.Errorf("input exceeds the maximum size of 1048576 bytes")
-		}
-		return buf.Bytes(), nil
+		reader = file
 	}
-	data, err := os.ReadFile(path)
+	data, err := io.ReadAll(io.LimitReader(reader, domain.MaxLogicalProjectImportBytes+1))
+	if file != nil {
+		err = errors.Join(err, file.Close())
+	}
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxProjectImportBytes {
+	if len(data) > domain.MaxLogicalProjectImportBytes {
 		return nil, fmt.Errorf("input exceeds the maximum size of 1048576 bytes")
 	}
 	return data, nil
@@ -988,7 +990,7 @@ func (c *CLI) runBoard(ctx context.Context, args []string) error {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
 	}
 	if *serve && *output != "" {
-		return fmt.Errorf("--serve and --output are mutually exclusive")
+		return NewUsageError("--serve and --output are mutually exclusive")
 	}
 	if *serve {
 		if c.boardServeHandler == nil {
@@ -1386,6 +1388,7 @@ func (c *CLI) parseFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 		if err != flag.ErrHelp {
 			fmt.Fprintln(c.stderrWriter())
 			fs.Usage()
+			return nil, NewUsageError(err.Error())
 		}
 		return nil, err
 	}
@@ -1413,7 +1416,7 @@ func splitFlagArgs(fs *flag.FlagSet, args []string) ([]string, []string) {
 		if name == "" {
 			continue
 		}
-		if flagExpectsValue(fs, name) && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+		if flagExpectsValue(fs, name) && i+1 < len(args) {
 			flagArgs = append(flagArgs, args[i+1])
 			i++
 		}

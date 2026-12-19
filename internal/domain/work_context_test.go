@@ -298,6 +298,22 @@ func TestNewEmptyWorkContext(t *testing.T) {
 	}
 }
 
+func TestCloneWorkContextGateSummaryIsIndependent(t *testing.T) {
+	fingerprint := "original"
+	source := domain.WorkContext{Gates: domain.WorkContextGateSummary{
+		SnapshotFingerprint: &fingerprint,
+		Unmet:               []domain.WorkContextUnmetRequirement{{Reason: "original"}},
+		NextActions:         []string{"original"},
+	}}
+	cloned := domain.CloneWorkContext(source)
+	*cloned.Gates.SnapshotFingerprint = "changed"
+	cloned.Gates.Unmet[0].Reason = "changed"
+	cloned.Gates.NextActions[0] = "changed"
+	if *source.Gates.SnapshotFingerprint != "original" || source.Gates.Unmet[0].Reason != "original" || source.Gates.NextActions[0] != "original" {
+		t.Fatal("cloned gates share mutable state")
+	}
+}
+
 func TestCloneWorkContext(t *testing.T) {
 	const ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 	issueID := ulid

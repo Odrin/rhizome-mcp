@@ -27,6 +27,28 @@ func TestAttemptLeaseInputValidation(t *testing.T) {
 	}
 }
 
+func TestClaimNormalizesIdentifierAndRenewalRequiresCanonicalULID(t *testing.T) {
+	first, err := (domain.ClaimIssueInput{IssueID: "issue-42"}).Validate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := (domain.ClaimIssueInput{IssueID: "ISSUE-42"}).Validate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := domain.CanonicalClaimIssueRequest(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := domain.CanonicalClaimIssueRequest(second)
+	if err != nil || !bytes.Equal(a, b) {
+		t.Fatalf("canonical claim mismatch: %s, %s, %v", a, b, err)
+	}
+	if _, err := (domain.RenewAttemptInput{AttemptID: "01arz3ndektsv4rrffq69g5fav", LeaseToken: "token"}).Validate(); err == nil {
+		t.Fatal("lowercase renewal ULID was accepted")
+	}
+}
+
 func TestSaveAttemptNoteInputValidation(t *testing.T) {
 	title := "artifact"
 	metadata := json.RawMessage(`{"kind":"source"}`)

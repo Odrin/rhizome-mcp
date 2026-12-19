@@ -443,10 +443,16 @@ func BuildGraph(snapshot GraphSnapshot, traversal GraphTraversal) GraphResult {
 	entryPointCount := len(result.EntryPoints)
 	if traversal.PreferNonTerminal && snapshot.PlanningEntryPointCount != nil {
 		entryPointCount = *snapshot.PlanningEntryPointCount
+		if entryPointCount < len(result.EntryPoints) {
+			entryPointCount = len(result.EntryPoints)
+			result.Warnings = append(result.Warnings, "planning entry point count is smaller than its returned list")
+		}
 	}
 	entryPointsCapped := false
 	if traversal.MaxNodes > 0 && entryPointCount > traversal.MaxNodes {
-		result.EntryPoints = result.EntryPoints[:traversal.MaxNodes]
+		if len(result.EntryPoints) > traversal.MaxNodes {
+			result.EntryPoints = result.EntryPoints[:traversal.MaxNodes]
+		}
 		entryPointsCapped = true
 	}
 

@@ -245,7 +245,7 @@ func NewServices(project *runtime.Project, source clock.Clock) (*Services, error
 }
 
 // Open opens a new project from a starting path.
-func Open(ctx context.Context, startingPath string, pathInputs projectconfig.PathInputs, dataRootOverride string) (*Services, *runtime.Project, error) {
+func Open(ctx context.Context, startingPath string, pathInputs projectconfig.PathInputs, dataRootOverride string) (services *Services, resultProject *runtime.Project, err error) {
 	project, err := openProject(ctx, startingPath, pathInputs, dataRootOverride)
 	if err != nil {
 		return nil, nil, err
@@ -256,11 +256,7 @@ func Open(ctx context.Context, startingPath string, pathInputs projectconfig.Pat
 		if keepProject {
 			return
 		}
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if closeErr := openedProject.Close(closeCtx); closeErr != nil {
-			err = errors.Join(err, closeErr)
-		}
+		joinFailedOpenClose(&err, openedProject.Close)
 	}()
 
 	bundle, err := NewServices(project, nil)
@@ -272,7 +268,7 @@ func Open(ctx context.Context, startingPath string, pathInputs projectconfig.Pat
 }
 
 // OpenExisting opens an existing project given its ID and data root.
-func OpenExisting(ctx context.Context, projectID, dataRoot string, source clock.Clock, sqliteOptions sqlite.Options) (*Services, *runtime.Project, error) {
+func OpenExisting(ctx context.Context, projectID, dataRoot string, source clock.Clock, sqliteOptions sqlite.Options) (services *Services, resultProject *runtime.Project, err error) {
 	if source == nil {
 		source = clock.RealClock{}
 	}
@@ -286,11 +282,7 @@ func OpenExisting(ctx context.Context, projectID, dataRoot string, source clock.
 		if keepProject {
 			return
 		}
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if closeErr := openedProject.Close(closeCtx); closeErr != nil {
-			err = errors.Join(err, closeErr)
-		}
+		joinFailedOpenClose(&err, openedProject.Close)
 	}()
 
 	bundle, err := NewServices(project, source)
@@ -299,6 +291,12 @@ func OpenExisting(ctx context.Context, projectID, dataRoot string, source clock.
 	}
 	keepProject = true
 	return bundle, project, nil
+}
+
+func joinFailedOpenClose(resultErr *error, closeProject func(context.Context) error) {
+	closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	*resultErr = errors.Join(*resultErr, closeProject(closeCtx))
 }
 
 func openProject(ctx context.Context, startingPath string, pathInputs projectconfig.PathInputs, dataRootOverride string) (*runtime.Project, error) {

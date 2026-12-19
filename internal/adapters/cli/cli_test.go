@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -23,6 +24,58 @@ import (
 	"rhizome-mcp/internal/ids"
 	"rhizome-mcp/internal/migrations"
 )
+
+func TestFlagParsingPreservesDashValuesAndTerminator(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	value := fs.String("input", "", "")
+	cli := New(Services{}, io.Discard, io.Discard, nil, nil)
+	positionals, err := cli.parseFlags(fs, []string{"before", "--input", "-filename", "--", "--input", "after"})
+	if err != nil || *value != "-filename" || !reflect.DeepEqual(positionals, []string{"before", "--input", "after"}) {
+		t.Fatalf("value=%q positionals=%v err=%v", *value, positionals, err)
+	}
+	fs = flag.NewFlagSet("test", flag.ContinueOnError)
+	value = fs.String("input", "", "")
+	positionals, err = cli.parseFlags(fs, []string{"--input", "--", "after"})
+	if err != nil || *value != "--" || !reflect.DeepEqual(positionals, []string{"after"}) {
+		t.Fatalf("terminator as value=%q positionals=%v err=%v", *value, positionals, err)
+	}
+}
+
+func TestInvocationErrorsUseUsageExitCode(t *testing.T) {
+	project := &stubProjectService{}
+	cli := New(Services{ProjectService: project}, io.Discard, io.Discard, nil, nil)
+	for _, args := range [][]string{
+		{"project", "import", "--unknown"},
+		{"project", "import"},
+		{"project", "import", "--input", "file", "--dry-run", "--apply"},
+		{"project", "export"},
+	} {
+		err := cli.Run(context.Background(), args)
+		if got := ExitCodeFor(err); got != ExitUsage {
+			t.Errorf("%v: exit=%d, err=%v", args, got, err)
+		}
+	}
+	if project.calls != 0 {
+		t.Fatalf("invalid requests reached project service %d times", project.calls)
+	}
+}
+
+func TestReadProjectImportInputFileBoundaries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "project.json")
+	for _, size := range []int{domain.MaxLogicalProjectImportBytes, domain.MaxLogicalProjectImportBytes + 1} {
+		if err := os.WriteFile(path, bytes.Repeat([]byte("x"), size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		data, err := readProjectImportInput(path, nil)
+		if size == domain.MaxLogicalProjectImportBytes {
+			if err != nil || len(data) != size {
+				t.Fatalf("exact limit: %d bytes, %v", len(data), err)
+			}
+		} else if err == nil || data != nil {
+			t.Fatalf("over limit: %d bytes, %v", len(data), err)
+		}
+	}
+}
 
 type stubProjectService struct {
 	project domain.Project
@@ -487,13 +540,13 @@ func TestConnectCommandRejectsInvalidFlagCombinationsAndValues(t *testing.T) {
 			name:         "unknown profile rejected",
 			args:         []string{"connect", "cursor", "--profile", "admin"},
 			wantContains: []string{"admin", "valid profiles"},
-			wantExitCode: ExitError,
+			wantExitCode: ExitUsage,
 		},
 		{
 			name:         "unknown toolsets rejected",
 			args:         []string{"connect", "cursor", "--toolsets", "issues,unknown"},
 			wantContains: []string{"unknown", "valid toolsets"},
-			wantExitCode: ExitError,
+			wantExitCode: ExitUsage,
 		},
 		{
 			name:         "vscode global without print rejected",

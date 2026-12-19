@@ -515,7 +515,8 @@ type ClaimIssueInput struct {
 }
 
 func (input ClaimIssueInput) Validate() (ClaimIssueInput, error) {
-	if _, err := ParseIssueIdentifier(input.IssueID); err != nil {
+	issueID, err := ParseIssueIdentifier(input.IssueID)
+	if err != nil {
 		return ClaimIssueInput{}, err
 	}
 	lease, err := validateLeaseSeconds(input.LeaseSeconds)
@@ -553,7 +554,7 @@ func (input ClaimIssueInput) Validate() (ClaimIssueInput, error) {
 		idempotencyKey = &key
 	}
 	return ClaimIssueInput{
-		IssueID: input.IssueID, LeaseSeconds: lease, SessionID: sessionID,
+		IssueID: issueID.Value, LeaseSeconds: lease, SessionID: sessionID,
 		Resources: resources, IdempotencyKey: idempotencyKey,
 	}, nil
 }
@@ -585,7 +586,8 @@ type RenewAttemptInput struct {
 }
 
 func (input RenewAttemptInput) Validate() (RenewAttemptInput, error) {
-	if _, err := ulid.ParseStrict(input.AttemptID); err != nil || len(input.AttemptID) != 26 {
+	id, err := ulid.ParseStrict(input.AttemptID)
+	if err != nil || len(input.AttemptID) != 26 || id.String() != input.AttemptID {
 		return RenewAttemptInput{}, validationError("attempt_id", "INVALID_ULID", "must be a canonical ULID")
 	}
 	if strings.TrimSpace(input.LeaseToken) == "" {
