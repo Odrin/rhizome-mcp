@@ -2571,6 +2571,114 @@ func TestProjectRepositoryRemapsReviewEventPayloadsSoReExportParses(t *testing.T
 	}
 }
 
+// TestProjectRepositoryAuditPreservesIssueSourcedReviewEventPayloadRemapping
+// is ISSUE-364's audit-payload regression. A recognized review event type is
+// not enough to make an issue-sourced payload a review-workflow record:
+// only review-sourced events may remap payload identities. Issue-sourced,
+// omitted-source, and version 1 events preserve opaque JSON values.
+func TestProjectRepositoryAuditPreservesIssueSourcedReviewEventPayloadRemapping(t *testing.T) {
+	const (
+		sourceIssueID = "01ARZ3NDEKTSV4RRFFQ69G5KB1"
+	)
+	sourcePayload := json.RawMessage(`{"issue_id":"` + sourceIssueID + `","audit":"opaque","nested":{"issue_id":"` + sourceIssueID + `"}}`)
+
+	for _, testCase := range []struct {
+		name       string
+		version    int
+		source     string
+		wantSource string
+	}{
+		{name: "version 1 omitted source", version: 1, source: "", wantSource: domain.LogicalEventSourceIssue},
+		{name: "version 2 omitted source", version: 2, source: "", wantSource: domain.LogicalEventSourceIssue},
+		{name: "version 2 explicit issue source", version: 2, source: domain.LogicalEventSourceIssue, wantSource: domain.LogicalEventSourceIssue},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			db, _ := openProjectDatabase(t, "audit payload destination", "instructions")
+			ctx := context.Background()
+			document := domain.LogicalProjectDocument{
+				Format:     "rhizome-logical-project",
+				Version:    testCase.version,
+				ExportedAt: "2026-07-17T18:24:20Z",
+				Project: domain.LogicalProjectProject{
+					ID: "01ARZ3NDEKTSV4RRFFQ69G5KB0", Name: stringValuePointer("Audit payload project"),
+					CreatedAt: "2026-07-17T18:24:06Z", UpdatedAt: "2026-07-17T18:24:06Z",
+				},
+				Issues: []domain.LogicalIssue{{
+					ID: sourceIssueID, Type: "task", Title: "Audit payload issue", Status: "ready", Priority: "medium",
+					CreatedAt: "2026-07-17T18:24:06Z", UpdatedAt: "2026-07-17T18:24:07Z",
+				}},
+				Events: []domain.LogicalEvent{{
+					SourceID: 1, IssueID: stringValuePointer(sourceIssueID),
+					EventType: "review_requested", Payload: sourcePayload,
+					CreatedAt: "2026-07-17T18:24:08Z", Source: testCase.source,
+				}},
+			}
+
+			data, err := domain.MarshalLogicalProjectDocument(document)
+			if err != nil {
+				t.Fatalf("MarshalLogicalProjectDocument() error = %v", err)
+			}
+			plan, err := domain.ParseLogicalProjectImportPlan(data)
+			if err != nil {
+				t.Fatalf("ParseLogicalProjectImportPlan() error = %v", err)
+			}
+			plan = assignImportDestinationIDs(t, plan)
+			destinationIssueID := plan.DestinationIDs.IssueIDs[sourceIssueID]
+			if destinationIssueID == "" || destinationIssueID == sourceIssueID {
+				t.Fatalf("destination issue mapping = %q, want a distinct included source remap", destinationIssueID)
+			}
+
+			repository, err := sqlite.NewProjectRepository(db)
+			if err != nil {
+				t.Fatalf("NewProjectRepository() error = %v", err)
+			}
+			if _, err := repository.ApplyLogicalProjectImport(ctx, plan); err != nil {
+				t.Fatalf("ApplyLogicalProjectImport() error = %v", err)
+			}
+
+			reExported, err := repository.ExportLogicalProject(ctx)
+			if err != nil {
+				t.Fatalf("ExportLogicalProject() error = %v", err)
+			}
+			reExportedData, err := domain.MarshalLogicalProjectDocument(reExported)
+			if err != nil {
+				t.Fatalf("MarshalLogicalProjectDocument() re-export error = %v", err)
+			}
+			if _, err := domain.ParseLogicalProjectImportPlan(reExportedData); err != nil {
+				t.Fatalf("re-exported document does not parse: %v", err)
+			}
+
+			var found bool
+			for _, event := range reExported.Events {
+				if event.EventType != "review_requested" {
+					continue
+				}
+				found = true
+				if event.Source != testCase.wantSource {
+					t.Fatalf("re-exported event source = %q, want %q", event.Source, testCase.wantSource)
+				}
+				var payload map[string]any
+				if err := json.Unmarshal(event.Payload, &payload); err != nil {
+					t.Fatalf("re-exported payload is not JSON: %v", err)
+				}
+				if payload["issue_id"] != sourceIssueID {
+					t.Fatalf("re-exported payload issue_id = %#v, want source ID %q (destination issue ID %q)", payload["issue_id"], sourceIssueID, destinationIssueID)
+				}
+				if payload["audit"] != "opaque" {
+					t.Fatalf("re-exported opaque payload audit = %#v, want %q", payload["audit"], "opaque")
+				}
+				nested, ok := payload["nested"].(map[string]any)
+				if !ok || nested["issue_id"] != sourceIssueID {
+					t.Fatalf("re-exported nested payload = %#v, want source ID %q", payload["nested"], sourceIssueID)
+				}
+			}
+			if !found {
+				t.Fatalf("re-exported events = %#v, want recognized review event type retained", reExported.Events)
+			}
+		})
+	}
+}
+
 // TestProjectRepositoryRejectsExtensionOnlyDestinations is ISSUE-233's
 // regression. Both empty-destination guards listed only the tables that
 // existed when logical interchange was written, so a project holding nothing
