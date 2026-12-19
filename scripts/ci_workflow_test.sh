@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ruby <<'RUBY'
+require "json"
 require "yaml"
 
 workflow_names = %w[
@@ -325,13 +326,6 @@ expected_pairs = [
   ["gomod", "/"],
   ["npm", "/site"],
   ["npm", "/editors/vscode"],
-  ["npm", "/packages/npm/rhizome-mcp"],
-  ["npm", "/packages/npm/darwin-x64"],
-  ["npm", "/packages/npm/darwin-arm64"],
-  ["npm", "/packages/npm/linux-x64"],
-  ["npm", "/packages/npm/linux-arm64"],
-  ["npm", "/packages/npm/win32-x64"],
-  ["npm", "/packages/npm/win32-arm64"],
 ]
 raise "Dependabot ecosystem/directory set changed" unless pairs.sort == expected_pairs.sort
 expected_manifests = [
@@ -348,8 +342,19 @@ expected_manifests = [
 ]
 expected_manifests.each { |path| raise "Dependabot expected manifest missing: #{path}" unless File.exist?(path) }
 raise "Dependabot must weekly" unless updates.all? { |entry| entry.dig("schedule", "interval") == "weekly" }
-main_npm = updates.find { |entry| entry["directory"] == "/packages/npm/rhizome-mcp" }
-raise "Dependabot main npm launcher missing platform ignore" unless main_npm.to_s.include?("@rhizome-mcp/*")
+dependency_fields = %w[dependencies devDependencies optionalDependencies peerDependencies]
+expected_manifests.grep(%r{\Apackages/npm/}).each do |manifest_path|
+  manifest = JSON.parse(File.read(manifest_path))
+  dependency_fields.each do |field|
+    dependencies = manifest.fetch(field, {})
+    raise "#{manifest_path}: #{field} must be an object" unless dependencies.is_a?(Hash)
+    dependencies.each_key do |name|
+      next if manifest_path == "packages/npm/rhizome-mcp/package.json" &&
+        field == "optionalDependencies" && name.start_with?("@rhizome-mcp/")
+      raise "#{manifest_path}: add Dependabot coverage for #{field} dependency #{name}"
+    end
+  end
+end
 
 ci_workflow = YAML.load_file(ci_path)
 ci_workflow.fetch("concurrency")

@@ -20,39 +20,5 @@ updates:
     schedule:
       interval: weekly
 
-  - package-ecosystem: npm
-    directory: /packages/npm/rhizome-mcp
-    schedule:
-      interval: weekly
-    ignore:
-      - dependency-name: "@rhizome-mcp/*"
-
-  - package-ecosystem: npm
-    directory: /packages/npm/darwin-x64
-    schedule:
-      interval: weekly
-
-  - package-ecosystem: npm
-    directory: /packages/npm/darwin-arm64
-    schedule:
-      interval: weekly
-
-  - package-ecosystem: npm
-    directory: /packages/npm/linux-x64
-    schedule:
-      interval: weekly
-
-  - package-ecosystem: npm
-    directory: /packages/npm/linux-arm64
-    schedule:
-      interval: weekly
-
-  - package-ecosystem: npm
-    directory: /packages/npm/win32-x64
-    schedule:
-      interval: weekly
-
-  - package-ecosystem: npm
-    directory: /packages/npm/win32-arm64
-    schedule:
-      interval: weekly
+  # Binary packages have no dependencies; the launcher only references the
+  # project's own platform packages, whose versions are managed at release.
