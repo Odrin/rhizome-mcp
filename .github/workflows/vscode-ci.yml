@@ -79,9 +79,13 @@ jobs:
           VSIX=$(ls "${{ runner.temp }}"/vscode-smoke/*.vsix)
           UNZIP_DIR="${{ runner.temp }}/vsix-unzipped"
           mkdir -p "$UNZIP_DIR"
-          unzip -q "$VSIX" -d "$UNZIP_DIR"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$VSIX" -C "$UNZIP_DIR"
+          else
+            unzip -q "$VSIX" -d "$UNZIP_DIR"
+          fi
           test -f "$UNZIP_DIR/extension/dist/extension.js"
-          if [ "${{ runner.os }}" = "Windows" ]; then
+          if [ "$RUNNER_OS" = "Windows" ]; then
             BIN="$UNZIP_DIR/extension/bin/rhizome-mcp.exe"
           else
             BIN="$UNZIP_DIR/extension/bin/rhizome-mcp"
