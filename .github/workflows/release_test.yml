@@ -6,10 +6,18 @@ on:
     paths:
       - .github/workflows/release.yml
       - .github/workflows/release_test.yml
+      - scripts/release_status.sh
+      - scripts/release_status_test.sh
+      - scripts/release-archive.sh
+      - scripts/release_archive_test.sh
   pull_request:
     paths:
       - .github/workflows/release.yml
       - .github/workflows/release_test.yml
+      - scripts/release_status.sh
+      - scripts/release_status_test.sh
+      - scripts/release-archive.sh
+      - scripts/release_archive_test.sh
   workflow_dispatch:
 
 permissions:
@@ -24,184 +32,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-      - name: Check publication dependencies and conditions
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Run fixed release status tests
         shell: bash
-        run: |
-          ruby <<'RUBY'
-          require "yaml"
-          require "open3"
+        run: bash scripts/release_status_test.sh
 
-          jobs = YAML.load_file(".github/workflows/release.yml").fetch("jobs")
-          check = ->(name, passed) { raise "Publication gate assertion failed: #{name}" unless passed }
-          needs = ->(name) { Array(jobs.fetch(name).fetch("needs")) }
-          condition = ->(name) { jobs.fetch(name).fetch("if", "success()").delete(" \t\r\n") }
-          successful_dependencies = ->(name, results) { needs.call(name).all? { |dependency| results.fetch(dependency) == "success" } }
+      - name: Run release archive fixture tests
+        shell: bash
+        run: bash scripts/release_archive_test.sh
 
-          check.call("npm explicitly depends on verify", needs.call("publish-npm").include?("verify"))
-          check.call("npm retains implicit success gating", condition.call("publish-npm") == "success()")
-          check.call("asset upload depends on verify", needs.call("upload-release-assets").include?("verify"))
-          check.call("asset upload retains implicit success gating", condition.call("upload-release-assets") == "success()")
-          check.call("registry depends on npm publication", needs.call("publish-mcp-registry") == ["publish-npm"])
-          registry_condition = "always()&&((github.event_name=='release'&&needs.publish-npm.result=='success')||(github.event_name=='workflow_dispatch'&&inputs.target=='mcp-registry'))"
-          check.call("registry release and dispatch safety condition", condition.call("publish-mcp-registry") == registry_condition)
-          registry_allowed = ->(event, target, npm_result) {
-            (event == "release" && npm_result == "success") || (event == "workflow_dispatch" && target == "mcp-registry")
-          }
-
-          extension_jobs = ["publish-vscode-extension", "publish-open-vsx"]
-          extension_condition = "always()&&(needs.upload-release-assets.result=='success'||(github.event_name=='workflow_dispatch'&&needs.upload-release-assets.result=='skipped'))&&(github.event_name=='release'||inputs.target=='vscode')"
-          extension_jobs.each do |name|
-            check.call("#{name} depends on verified uploaded assets", needs.call(name) == ["upload-release-assets"])
-            check.call("#{name} skipped assets are dispatch-only", condition.call(name) == extension_condition)
-          end
-          extension_allowed = ->(event, target, upload_result) {
-            (upload_result == "success" || (event == "workflow_dispatch" && upload_result == "skipped")) &&
-              (event == "release" || target == "vscode")
-          }
-
-          results = { "build-release-assets" => "success", "npm-launcher" => "success", "verify" => "success" }
-          %w[success failure cancelled skipped].each do |verify_result|
-            current = results.merge("verify" => verify_result)
-            npm_allowed = successful_dependencies.call("publish-npm", current)
-            upload_allowed = successful_dependencies.call("upload-release-assets", current)
-            expected = verify_result == "success"
-            check.call("npm with #{verify_result} verify", npm_allowed == expected)
-            check.call("registry with #{verify_result} verify", registry_allowed.call("release", "", npm_allowed ? "success" : "skipped") == expected)
-            check.call("extension publishers with #{verify_result} verify", extension_allowed.call("release", "", upload_allowed ? "success" : "skipped") == expected)
-          end
-
-          %w[build-release-assets npm-launcher].each do |dependency|
-            %w[failure cancelled skipped].each do |result|
-              npm_allowed = successful_dependencies.call("publish-npm", results.merge(dependency => result))
-              check.call("npm with #{result} #{dependency}", !npm_allowed)
-              check.call("registry with #{result} #{dependency}", !registry_allowed.call("release", "", npm_allowed ? "success" : "skipped"))
-            end
-          end
-          %w[failure cancelled skipped].each do |result|
-            check.call("registry with #{result} npm publication", !registry_allowed.call("release", "", result))
-            check.call("extensions with #{result} asset upload", !extension_allowed.call("release", "", result))
-          end
-
-          dispatch_results = results.transform_values { "skipped" }
-          check.call("dispatch does not publish npm", !successful_dependencies.call("publish-npm", dispatch_results))
-          check.call("dispatch does not upload release assets", !successful_dependencies.call("upload-release-assets", dispatch_results))
-          %w[vscode mcp-registry unknown].each do |target|
-            check.call("registry dispatch target #{target}", registry_allowed.call("workflow_dispatch", target, "skipped") == (target == "mcp-registry"))
-            check.call("extension dispatch target #{target}", extension_allowed.call("workflow_dispatch", target, "skipped") == (target == "vscode"))
-          end
-
-          release_status = jobs.fetch("release-status")
-          status_needs = release_status.fetch("needs")
-          required_status_needs = %w[
-            build-release-assets
-            verify
-            upload-release-assets
-            npm-launcher
-            publish-npm
-            publish-mcp-registry
-            publish-vscode-extension
-            publish-open-vsx
-          ]
-          check.call("release-status exact needs set", status_needs.sort == required_status_needs.sort)
-          check.call("release-status runs always", release_status.fetch("if").delete(" \t\r\n") == "always()")
-
-          stamp = jobs.fetch("stamp-plugin-manifest")
-          check.call("stamp depends on release-status", stamp.fetch("needs") == ["release-status"])
-          check.call("stamp requires release event", stamp.fetch("if").delete(" \t\r\n") == "github.event_name=='release'")
-
-          # Build the delimiter at runtime so Actions does not parse the test literals.
-          expression_open = "$" + "{{"
-          expression = ->(body) { "#{expression_open} #{body} }}" }
-          status_step = release_status.fetch("steps").find { |step| step.fetch("name") == "Check publish job results" }
-          status_script = status_step.fetch("run")
-          check.call("status shell has no untrusted expression interpolation", !status_script.include?(expression_open))
-          status_env = status_step.fetch("env")
-          check.call("status shell receives event as step environment", status_env.fetch("EVENT_NAME") == expression.call("github.event_name"))
-          check.call("status shell receives target as step environment", status_env.fetch("TARGET") == expression.call("inputs.target"))
-
-          env_names = {
-            "build-release-assets" => "BUILD_RELEASE_ASSETS_RESULT",
-            "verify" => "VERIFY_RESULT",
-            "upload-release-assets" => "UPLOAD_RELEASE_ASSETS_RESULT",
-            "npm-launcher" => "NPM_LAUNCHER_RESULT",
-            "publish-npm" => "PUBLISH_NPM_RESULT",
-            "publish-mcp-registry" => "PUBLISH_MCP_REGISTRY_RESULT",
-            "publish-vscode-extension" => "PUBLISH_VSCODE_EXTENSION_RESULT",
-            "publish-open-vsx" => "PUBLISH_OPEN_VSX_RESULT"
-          }
-          check.call("status shell receives all 8 job results", env_names.all? { |job, name| status_env.fetch(name) == expression.call("needs.#{job}.result") })
-
-          run_status = ->(event, target, result_map, missing_job = nil) {
-            env = {
-              "EVENT_NAME" => event,
-              "TARGET" => target
-            }
-            env_names.each do |job, name|
-              env[name] = result_map.fetch(job) if job != missing_job && result_map.key?(job)
-            end
-            _stdout, stderr, process = Open3.capture3(env, "bash", "-se", stdin_data: status_script)
-            [process.success?, stderr]
-          }
-
-          baseline_release = required_status_needs.to_h { |job| [job, "success"] }
-          passed, message = run_status.call("release", "", baseline_release)
-          check.call("baseline successful real release passes", passed)
-
-          %w[failure cancelled skipped].each do |bad_result|
-            required_status_needs.each do |job|
-              passed, message = run_status.call("release", "", baseline_release.merge(job => bad_result))
-              check.call("real release rejects #{job} #{bad_result}", !passed)
-            end
-          end
-          passed, message = run_status.call("release", "", baseline_release.merge("upload-release-assets" => "failure",
-            "publish-npm" => "skipped", "publish-mcp-registry" => "skipped",
-            "publish-vscode-extension" => "skipped", "publish-open-vsx" => "skipped"))
-          check.call("real release rejects upload failure with skipped downstream jobs", !passed)
-
-          skipped = required_status_needs.to_h { |job| [job, "skipped"] }
-          vscode_dispatch = skipped.merge(
-            "publish-vscode-extension" => "success",
-            "publish-open-vsx" => "success"
-          )
-          passed, message = run_status.call("workflow_dispatch", "vscode", vscode_dispatch)
-          check.call("VS Code dispatch pattern passes", passed)
-
-          mcp_dispatch = skipped.merge("publish-mcp-registry" => "success")
-          passed, message = run_status.call("workflow_dispatch", "mcp-registry", mcp_dispatch)
-          check.call("MCP Registry dispatch pattern passes", passed)
-
-          %w[failure cancelled skipped].each do |bad_result|
-            passed, message = run_status.call("workflow_dispatch", "vscode",
-              vscode_dispatch.merge("publish-vscode-extension" => bad_result))
-            check.call("VS Code dispatch rejects publish-vscode-extension #{bad_result}", !passed)
-
-            passed, message = run_status.call("workflow_dispatch", "vscode",
-              vscode_dispatch.merge("publish-open-vsx" => bad_result))
-            check.call("VS Code dispatch rejects publish-open-vsx #{bad_result}", !passed)
-
-            passed, message = run_status.call("workflow_dispatch", "mcp-registry",
-              mcp_dispatch.merge("publish-mcp-registry" => bad_result))
-            check.call("MCP Registry dispatch rejects publish-mcp-registry #{bad_result}", !passed)
-          end
-
-          passed, message = run_status.call("workflow_dispatch", "vscode",
-            vscode_dispatch.merge("publish-mcp-registry" => "success"))
-          check.call("VS Code dispatch rejects unexpected MCP Registry execution", !passed)
-
-          passed, message = run_status.call("workflow_dispatch", "mcp-registry",
-            mcp_dispatch.merge("publish-vscode-extension" => "success"))
-          check.call("MCP Registry dispatch rejects unexpected VS Code execution", !passed)
-
-          %w[unknown another-target].each do |target|
-            passed, message = run_status.call("workflow_dispatch", target, skipped)
-            check.call("workflow_dispatch rejects unknown target #{target}", !passed)
-          end
-          passed, message = run_status.call("push", "", skipped)
-          check.call("unknown event rejects", !passed)
-          passed, message = run_status.call("release", "", baseline_release.merge("verify" => "unknown"))
-          check.call("release rejects unknown result", !passed)
-          passed, message = run_status.call("release", "", baseline_release, "verify")
-          check.call("release rejects missing result", !passed)
-          puts "Release publication gate assertions passed"
-          RUBY
+      - name: Check release workflow structure
+        shell: bash
+        run: bash scripts/ci_workflow_test.sh

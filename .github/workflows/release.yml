@@ -59,13 +59,14 @@ jobs:
             goarch: arm64
             ext: zip
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
+          cache: true
 
       - name: Build archive
         env:
@@ -96,7 +97,7 @@ jobs:
           rm -f "dist/${BIN_NAME}"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-${{ matrix.goos }}-${{ matrix.goarch }}
           path: |
@@ -111,19 +112,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
+          cache: true
 
       - name: Run unit tests
         run: go test ./...
 
       - name: Download linux-amd64 release artifact
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-linux-amd64
           path: verify-dist
@@ -135,17 +137,9 @@ jobs:
           set -euo pipefail
           VERSION="${TAG#v}"
           ARCHIVE="verify-dist/rhizome-mcp_${VERSION}_linux_amd64.tar.gz"
-          if [ ! -f "$ARCHIVE" ]; then
-            echo "Missing archive: $ARCHIVE" >&2
-            exit 1
-          fi
           mkdir -p verify-bin
-          tar -xzf "$ARCHIVE" -C verify-bin
           BINARY="verify-bin/rhizome-mcp"
-          if [ ! -f "$BINARY" ]; then
-            echo "Binary not found in archive" >&2
-            exit 1
-          fi
+          bash scripts/release-archive.sh extract "$ARCHIVE" "$BINARY" rhizome-mcp
           chmod +x "$BINARY"
           # Verify --version output contains the tag's version
           OUTPUT=$("$BINARY" --version)
@@ -164,8 +158,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
       - name: Download release artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: release-*
           merge-multiple: true
@@ -205,6 +201,12 @@ jobs:
             files+=("$path")
           done
 
+          for archive in "${files[@]}"; do
+            case "$archive" in
+              *.tar.gz|*.zip) bash scripts/release-archive.sh verify "$archive" ;;
+            esac
+          done
+
           actual_files=(dist/*)
           if [ "${#actual_files[@]}" -ne 12 ]; then
             echo "Expected 12 files in dist, found ${#actual_files[@]}" >&2
@@ -234,9 +236,9 @@ jobs:
       # --provenance` with no NODE_AUTH_TOKEN/NPM_TOKEN secret at all).
       id-token: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
           registry-url: 'https://registry.npmjs.org'
@@ -244,10 +246,10 @@ jobs:
       - name: Ensure npm supports OIDC trusted publishing
         # Trusted Publishing via OIDC requires a recent npm CLI (>= 11.5.1).
         # Don't rely on whatever ships with actions/setup-node's Node build.
-        run: npm install -g npm@latest
+        run: npm install -g npm@11.21.3
 
       - name: Download release artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: release-*
           merge-multiple: true
@@ -283,17 +285,9 @@ jobs:
             bin_name="rhizome-mcp"
             [ "$goos" = "windows" ] && bin_name="rhizome-mcp.exe"
 
-            extract_dir=$(mktemp -d)
-            if [ "$ext" = "zip" ]; then
-              unzip -q "$archive" -d "$extract_dir"
-            else
-              tar -xzf "$archive" -C "$extract_dir"
-            fi
-
             dest="npm-binaries/rhizome-mcp_${goos}_${goarch}"
             [ "$goos" = "windows" ] && dest="${dest}.exe"
-            cp "$extract_dir/$bin_name" "$dest"
-            rm -rf "$extract_dir"
+            bash scripts/release-archive.sh extract "$archive" "$dest" "$bin_name"
           done
 
           echo "Extracted binaries:"
@@ -350,7 +344,26 @@ jobs:
       # Required for `mcp-publisher login github-oidc`.
       id-token: write
     steps:
-      - uses: actions/checkout@v5
+      - name: Check out workflow revision helpers
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          path: workflow-source
+
+      - name: Validate release tag
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          DISPATCH_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG:-$DISPATCH_TAG}"
+          if [ -z "$TAG" ]; then
+            echo "No release tag resolved." >&2
+            exit 1
+          fi
+          bash workflow-source/scripts/release_status.sh validate-npm-tag "$TAG"
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.event.release.tag_name || inputs.tag }}
 
@@ -451,31 +464,152 @@ jobs:
           echo "MCP Registry did not expose io.github.Odrin/rhizome-mcp@$VERSION in time." >&2
           exit 1
 
-  publish-vscode-extension:
-    name: Publish VS Code extension
-    # Depends on upload-release-assets (not build-release-assets) because it
-    # fetches binaries via `gh release download` from the tag's own permanent
-    # release assets, not this run's ephemeral build-release-assets workflow
-    # artifacts (1-day retention — long gone by the time a workflow_dispatch
-    # re-publish might run). needs: upload-release-assets skips by default on
-    # workflow_dispatch (it cascades from build-release-assets' `if` above),
-    # so this job's own `if` explicitly allows that "skipped" case through.
+  package-vsix:
+    name: Package VSIX artifacts
     needs:
       - upload-release-assets
     if: >-
       always() &&
-      (needs.upload-release-assets.result == 'success' ||
-      (github.event_name == 'workflow_dispatch' && needs.upload-release-assets.result == 'skipped')) &&
+      ((github.event_name == 'release' && needs.upload-release-assets.result == 'success') ||
+      (github.event_name == 'workflow_dispatch' && inputs.target == 'vscode' &&
+       needs.upload-release-assets.result == 'skipped'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out workflow revision helpers
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          path: workflow-source
+
+      - name: Resolve release tag
+        id: resolve-tag
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          DISPATCH_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG:-$DISPATCH_TAG}"
+          if [ -z "$TAG" ]; then
+            echo "No tag resolved from the release or workflow_dispatch." >&2
+            exit 1
+          fi
+          bash workflow-source/scripts/release_status.sh validate-tag "$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ steps.resolve-tag.outputs.tag }}
+          path: release-source
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: release-source/editors/vscode/package-lock.json
+
+      - name: Install extension dependencies
+        working-directory: release-source/editors/vscode
+        run: npm ci
+
+      - name: Download verified release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/release-source/dist"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'rhizome-mcp_*' --dir "$GITHUB_WORKSPACE/release-source/dist"
+
+      - name: Verify all release archives and extract binaries
+        env:
+          TAG: ${{ steps.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          mkdir -p "$GITHUB_WORKSPACE/release-source/vscode-binaries"
+          triples=(
+            "linux amd64 tar.gz"
+            "linux arm64 tar.gz"
+            "darwin amd64 tar.gz"
+            "darwin arm64 tar.gz"
+            "windows amd64 zip"
+            "windows arm64 zip"
+          )
+          shopt -s nullglob
+          assets=("$GITHUB_WORKSPACE"/release-source/dist/rhizome-mcp_*)
+          if [ "${#assets[@]}" -ne 12 ]; then
+            echo "Expected 12 permanent release files, found ${#assets[@]}" >&2
+            exit 1
+          fi
+          for triple in "${triples[@]}"; do
+            read -r goos goarch ext <<< "$triple"
+            archive="$GITHUB_WORKSPACE/release-source/dist/rhizome-mcp_${VERSION}_${goos}_${goarch}.${ext}"
+            bin_name="rhizome-mcp"
+            [ "$goos" = "windows" ] && bin_name="rhizome-mcp.exe"
+            dest="$GITHUB_WORKSPACE/release-source/vscode-binaries/rhizome-mcp_${goos}_${goarch}"
+            [ "$goos" = "windows" ] && dest="${dest}.exe"
+            bash "$GITHUB_WORKSPACE/workflow-source/scripts/release-archive.sh" extract "$archive" "$dest" "$bin_name"
+          done
+
+      - name: Package all platform VSIXes
+        env:
+          TAG: ${{ steps.resolve-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          node "$GITHUB_WORKSPACE/release-source/editors/vscode/scripts/package-platforms.mjs" \
+            --binaries-dir "$GITHUB_WORKSPACE/release-source/vscode-binaries" \
+            --out "$GITHUB_WORKSPACE/release-source/vsix-dist" \
+            --tag "$TAG"
+
+      - name: Checksum VSIXes
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          vsixes=("$GITHUB_WORKSPACE"/release-source/vsix-dist/*.vsix)
+          if [ "${#vsixes[@]}" -ne 8 ]; then
+            echo "Expected 8 VSIXes, found ${#vsixes[@]}" >&2
+            exit 1
+          fi
+          for f in "${vsixes[@]}"; do
+            shasum -a 256 "$f" | awk '{print $1}' > "${f}.sha256"
+          done
+          ls -la "$GITHUB_WORKSPACE/release-source/vsix-dist"
+
+      - name: Upload shared VSIX artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: vsix-packages
+          path: |
+            release-source/vsix-dist/*.vsix
+            release-source/vsix-dist/*.vsix.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-vscode-extension:
+    name: Publish VS Code extension
+    needs:
+      - package-vsix
+    if: >-
+      always() &&
+      needs.package-vsix.result == 'success' &&
       (github.event_name == 'release' || inputs.target == 'vscode')
     runs-on: ubuntu-latest
     timeout-minutes: 120
     # Marketplace failures remain isolated from release assets, while
     # release-status reports the partial release.
     permissions:
-      # write, unlike publish-npm/publish-mcp-registry: this job's last step
-      # attaches VSIX assets to the GitHub release via `gh release upload`.
       contents: write
     steps:
+      - name: Check out workflow revision helpers
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          path: workflow-source
+
       - name: Resolve release tag
         id: resolve-tag
         env:
@@ -488,103 +622,53 @@ jobs:
             echo "No tag resolved from either the release event or a workflow_dispatch 'tag' input." >&2
             exit 1
           fi
+          bash workflow-source/scripts/release_status.sh validate-tag "$TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ steps.resolve-tag.outputs.tag }}
+          path: release-source
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: editors/vscode/package-lock.json
+          cache-dependency-path: release-source/editors/vscode/package-lock.json
 
       - name: Install extension dependencies
-        working-directory: editors/vscode
+        working-directory: release-source/editors/vscode
         run: npm ci
 
-      - name: Download release archives
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.resolve-tag.outputs.tag }}
+      - name: Download shared VSIX artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: vsix-packages
+          path: release-source/vsix-dist
+
+      - name: Validate shared VSIX artifact
         run: |
           set -euo pipefail
-          mkdir -p dist
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'rhizome-mcp_*' --dir dist
-
-      - name: Extract binaries for packaging
-        env:
-          TAG: ${{ steps.resolve-tag.outputs.tag }}
-        run: |
-          set -euo pipefail
-
-          VERSION="${TAG#v}"
-          mkdir -p vscode-binaries
-
-          # goos/goarch/ext triples, matching build-release-assets' matrix.
-          triples=(
-            "linux amd64 tar.gz"
-            "linux arm64 tar.gz"
-            "darwin amd64 tar.gz"
-            "darwin arm64 tar.gz"
-            "windows amd64 zip"
-            "windows arm64 zip"
-          )
-
-          for triple in "${triples[@]}"; do
-            read -r goos goarch ext <<< "$triple"
-            archive="dist/rhizome-mcp_${VERSION}_${goos}_${goarch}.${ext}"
-            if [ ! -f "$archive" ]; then
-              echo "Missing expected archive: $archive" >&2
-              exit 1
-            fi
-
-            bin_name="rhizome-mcp"
-            [ "$goos" = "windows" ] && bin_name="rhizome-mcp.exe"
-
-            extract_dir=$(mktemp -d)
-            if [ "$ext" = "zip" ]; then
-              unzip -q "$archive" -d "$extract_dir"
-            else
-              tar -xzf "$archive" -C "$extract_dir"
-            fi
-
-            dest="vscode-binaries/rhizome-mcp_${goos}_${goarch}"
-            [ "$goos" = "windows" ] && dest="${dest}.exe"
-            cp "$extract_dir/$bin_name" "$dest"
-            rm -rf "$extract_dir"
+          shopt -s nullglob
+          vsixes=("$GITHUB_WORKSPACE"/release-source/vsix-dist/*.vsix)
+          sidecars=("$GITHUB_WORKSPACE"/release-source/vsix-dist/*.vsix.sha256)
+          if [ "${#vsixes[@]}" -ne 8 ] || [ "${#sidecars[@]}" -ne 8 ]; then
+            echo "Shared VSIX artifact must contain 8 VSIXes and 8 sidecars." >&2
+            exit 1
+          fi
+          for f in "${vsixes[@]}"; do
+            bash "$GITHUB_WORKSPACE/workflow-source/scripts/release-archive.sh" verify "$f"
           done
-
-          echo "Extracted binaries:"
-          ls -la vscode-binaries
-
-      - name: Package all platform VSIXes
-        env:
-          TAG: ${{ steps.resolve-tag.outputs.tag }}
-        run: |
-          set -euo pipefail
-          node editors/vscode/scripts/package-platforms.mjs \
-            --binaries-dir "$GITHUB_WORKSPACE/vscode-binaries" \
-            --out "$GITHUB_WORKSPACE/vsix-dist" \
-            --tag "$TAG"
-
-      - name: Checksum VSIXes
-        run: |
-          set -euo pipefail
-          for f in vsix-dist/*.vsix; do
-            shasum -a 256 "$f" | awk '{print $1}' > "${f}.sha256"
-          done
-          ls -la vsix-dist
+          ls -la "$GITHUB_WORKSPACE/release-source/vsix-dist"
 
       - name: Publish to the Marketplace
-        working-directory: editors/vscode
+        working-directory: release-source/editors/vscode
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          vsixes=("$GITHUB_WORKSPACE"/vsix-dist/*.vsix)
+          vsixes=("$GITHUB_WORKSPACE"/release-source/vsix-dist/*.vsix)
           if [ "${#vsixes[@]}" -eq 0 ]; then
             echo "No VSIXes were built." >&2
             exit 1
@@ -599,22 +683,18 @@ jobs:
           TAG: ${{ steps.resolve-tag.outputs.tag }}
         run: |
           set -euo pipefail
-          gh release upload "$TAG" vsix-dist/*.vsix vsix-dist/*.vsix.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" \
+            "$GITHUB_WORKSPACE"/release-source/vsix-dist/*.vsix \
+            "$GITHUB_WORKSPACE"/release-source/vsix-dist/*.vsix.sha256 \
+            --clobber --repo "$GITHUB_REPOSITORY"
 
   publish-open-vsx:
     name: Publish to Open VSX
-    # Same rationale as publish-vscode-extension: depends on
-    # upload-release-assets (not build-release-assets) so a workflow_dispatch
-    # re-publish can fetch binaries from the tag's own permanent release
-    # assets rather than the 1-day-retention build artifacts. Rebuilds the
-    # VSIXes independently rather than sharing publish-vscode-extension's —
-    # the two jobs run in parallel with no ordering between them.
     needs:
-      - upload-release-assets
+      - package-vsix
     if: >-
       always() &&
-      (needs.upload-release-assets.result == 'success' ||
-      (github.event_name == 'workflow_dispatch' && needs.upload-release-assets.result == 'skipped')) &&
+      needs.package-vsix.result == 'success' &&
       (github.event_name == 'release' || inputs.target == 'vscode')
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -624,6 +704,12 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Check out workflow revision helpers
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          path: workflow-source
+
       - name: Resolve release tag
         id: resolve-tag
         env:
@@ -636,92 +722,52 @@ jobs:
             echo "No tag resolved from either the release event or a workflow_dispatch 'tag' input." >&2
             exit 1
           fi
+          bash workflow-source/scripts/release_status.sh validate-tag "$TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ steps.resolve-tag.outputs.tag }}
+          path: release-source
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
           cache: npm
-          cache-dependency-path: editors/vscode/package-lock.json
+          cache-dependency-path: release-source/editors/vscode/package-lock.json
 
       - name: Install extension dependencies
-        working-directory: editors/vscode
+        working-directory: release-source/editors/vscode
         run: npm ci
 
-      - name: Download release archives
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.resolve-tag.outputs.tag }}
+      - name: Download shared VSIX artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: vsix-packages
+          path: release-source/vsix-dist
+
+      - name: Validate shared VSIX artifact
         run: |
           set -euo pipefail
-          mkdir -p dist
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'rhizome-mcp_*' --dir dist
-
-      - name: Extract binaries for packaging
-        env:
-          TAG: ${{ steps.resolve-tag.outputs.tag }}
-        run: |
-          set -euo pipefail
-
-          VERSION="${TAG#v}"
-          mkdir -p vscode-binaries
-
-          # goos/goarch/ext triples, matching build-release-assets' matrix.
-          triples=(
-            "linux amd64 tar.gz"
-            "linux arm64 tar.gz"
-            "darwin amd64 tar.gz"
-            "darwin arm64 tar.gz"
-            "windows amd64 zip"
-            "windows arm64 zip"
-          )
-
-          for triple in "${triples[@]}"; do
-            read -r goos goarch ext <<< "$triple"
-            archive="dist/rhizome-mcp_${VERSION}_${goos}_${goarch}.${ext}"
-            if [ ! -f "$archive" ]; then
-              echo "Missing expected archive: $archive" >&2
-              exit 1
-            fi
-
-            bin_name="rhizome-mcp"
-            [ "$goos" = "windows" ] && bin_name="rhizome-mcp.exe"
-
-            extract_dir=$(mktemp -d)
-            if [ "$ext" = "zip" ]; then
-              unzip -q "$archive" -d "$extract_dir"
-            else
-              tar -xzf "$archive" -C "$extract_dir"
-            fi
-
-            dest="vscode-binaries/rhizome-mcp_${goos}_${goarch}"
-            [ "$goos" = "windows" ] && dest="${dest}.exe"
-            cp "$extract_dir/$bin_name" "$dest"
-            rm -rf "$extract_dir"
+          shopt -s nullglob
+          vsixes=("$GITHUB_WORKSPACE"/release-source/vsix-dist/*.vsix)
+          sidecars=("$GITHUB_WORKSPACE"/release-source/vsix-dist/*.vsix.sha256)
+          if [ "${#vsixes[@]}" -ne 8 ] || [ "${#sidecars[@]}" -ne 8 ]; then
+            echo "Shared VSIX artifact must contain 8 VSIXes and 8 sidecars." >&2
+            exit 1
+          fi
+          for f in "${vsixes[@]}"; do
+            bash "$GITHUB_WORKSPACE/workflow-source/scripts/release-archive.sh" verify "$f"
           done
 
-      - name: Package all platform VSIXes
-        env:
-          TAG: ${{ steps.resolve-tag.outputs.tag }}
-        run: |
-          set -euo pipefail
-          node editors/vscode/scripts/package-platforms.mjs \
-            --binaries-dir "$GITHUB_WORKSPACE/vscode-binaries" \
-            --out "$GITHUB_WORKSPACE/vsix-dist" \
-            --tag "$TAG"
-
       - name: Publish to Open VSX
-        working-directory: editors/vscode
+        working-directory: release-source/editors/vscode
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          vsixes=("$GITHUB_WORKSPACE"/vsix-dist/*.vsix)
+          vsixes=("$GITHUB_WORKSPACE"/release-source/vsix-dist/*.vsix)
           if [ "${#vsixes[@]}" -eq 0 ]; then
             echo "No VSIXes were built." >&2
             exit 1
@@ -736,6 +782,8 @@ jobs:
     # platforms before publish-npm executes, catching regressions in the
     # launcher before an irreversible npm publish.
     if: github.event_name == 'release'
+    needs:
+      - build-release-assets
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -743,72 +791,59 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
 
-      - name: Build Go binary for this platform
+      - name: Resolve runner release artifact
+        id: platform
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64) artifact=release-linux-amd64; pkg_dir=linux-x64; goos=linux; goarch=amd64; ext=tar.gz ;;
+            Linux/ARM64) artifact=release-linux-arm64; pkg_dir=linux-arm64; goos=linux; goarch=arm64; ext=tar.gz ;;
+            macOS/X64) artifact=release-darwin-amd64; pkg_dir=darwin-x64; goos=darwin; goarch=amd64; ext=tar.gz ;;
+            macOS/ARM64) artifact=release-darwin-arm64; pkg_dir=darwin-arm64; goos=darwin; goarch=arm64; ext=tar.gz ;;
+            Windows/X64) artifact=release-windows-amd64; pkg_dir=win32-x64; goos=windows; goarch=amd64; ext=zip ;;
+            Windows/ARM64) artifact=release-windows-arm64; pkg_dir=win32-arm64; goos=windows; goarch=arm64; ext=zip ;;
+            *) echo "Unsupported runner OS/arch: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          {
+            echo "artifact=$artifact"
+            echo "pkg_dir=$pkg_dir"
+            echo "goos=$goos"
+            echo "goarch=$goarch"
+            echo "ext=$ext"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download matching release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ steps.platform.outputs.artifact }}
+          path: dist
+
+      - name: Verify and stage matching release binary
         shell: bash
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
-          BIN_NAME="rhizome-mcp"
-          [ "$RUNNER_OS" = "Windows" ] && BIN_NAME="rhizome-mcp.exe"
-          BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${{ github.sha }} -X main.date=${BUILD_DATE}"
-          CGO_ENABLED=0 go build -trimpath -ldflags "${LDFLAGS}" -o "$BIN_NAME" .
-          chmod +x "$BIN_NAME" || true
-
-      - name: Stage binary for npm launcher tests
-        shell: bash
-        env:
-          TAG: ${{ github.event.release.tag_name }}
-        run: |
-          set -euo pipefail
-          # Determine platform package directory name based on runner OS and arch
-          case "$RUNNER_OS" in
-            Linux)
-              if [ "$RUNNER_ARCH" = "X64" ]; then
-                PKG_DIR="linux-x64"
-              else
-                PKG_DIR="linux-arm64"
-              fi
-              ;;
-            macOS)
-              if [ "$RUNNER_ARCH" = "X64" ]; then
-                PKG_DIR="darwin-x64"
-              else
-                PKG_DIR="darwin-arm64"
-              fi
-              ;;
-            Windows)
-              if [ "$RUNNER_ARCH" = "X64" ]; then
-                PKG_DIR="win32-x64"
-              else
-                PKG_DIR="win32-arm64"
-              fi
-              ;;
-            *)
-              echo "Unsupported OS: $RUNNER_OS" >&2
-              exit 1
-              ;;
-          esac
-          mkdir -p "packages/npm/$PKG_DIR/bin"
-          BIN_NAME="rhizome-mcp"
-          [ "$RUNNER_OS" = "Windows" ] && BIN_NAME="rhizome-mcp.exe"
-          cp "$BIN_NAME" "packages/npm/$PKG_DIR/bin/$BIN_NAME"
-          chmod +x "packages/npm/$PKG_DIR/bin/$BIN_NAME" || true
-          echo "Staged binary at packages/npm/$PKG_DIR/bin/$BIN_NAME"
+          archive="dist/rhizome-mcp_${VERSION}_${{ steps.platform.outputs.goos }}_${{ steps.platform.outputs.goarch }}.${{ steps.platform.outputs.ext }}"
+          bin_name=rhizome-mcp
+          if [ "${{ steps.platform.outputs.goos }}" = "windows" ]; then
+            bin_name=rhizome-mcp.exe
+          fi
+          destination="packages/npm/${{ steps.platform.outputs.pkg_dir }}/bin/$bin_name"
+          bash scripts/release-archive.sh extract "$archive" "$destination" "$bin_name"
+          if [ "${{ steps.platform.outputs.goos }}" != "windows" ]; then
+            chmod 0755 "$destination"
+          fi
 
       - name: Run npm launcher tests
         shell: bash
@@ -825,6 +860,7 @@ jobs:
       - verify
       - upload-release-assets
       - npm-launcher
+      - package-vsix
       - publish-npm
       - publish-mcp-registry
       - publish-vscode-extension
@@ -832,6 +868,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+
       - name: Check publish job results
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -840,79 +880,13 @@ jobs:
           VERIFY_RESULT: ${{ needs.verify.result }}
           UPLOAD_RELEASE_ASSETS_RESULT: ${{ needs.upload-release-assets.result }}
           NPM_LAUNCHER_RESULT: ${{ needs.npm-launcher.result }}
+          PACKAGE_VSIX_RESULT: ${{ needs.package-vsix.result }}
           PUBLISH_NPM_RESULT: ${{ needs.publish-npm.result }}
           PUBLISH_MCP_REGISTRY_RESULT: ${{ needs.publish-mcp-registry.result }}
           PUBLISH_VSCODE_EXTENSION_RESULT: ${{ needs.publish-vscode-extension.result }}
           PUBLISH_OPEN_VSX_RESULT: ${{ needs.publish-open-vsx.result }}
         run: |
-          set -euo pipefail
-          job_result() {
-            case "$1" in
-              build-release-assets) echo "${BUILD_RELEASE_ASSETS_RESULT:-}" ;;
-              verify) echo "${VERIFY_RESULT:-}" ;;
-              upload-release-assets) echo "${UPLOAD_RELEASE_ASSETS_RESULT:-}" ;;
-              npm-launcher) echo "${NPM_LAUNCHER_RESULT:-}" ;;
-              publish-npm) echo "${PUBLISH_NPM_RESULT:-}" ;;
-              publish-mcp-registry) echo "${PUBLISH_MCP_REGISTRY_RESULT:-}" ;;
-              publish-vscode-extension) echo "${PUBLISH_VSCODE_EXTENSION_RESULT:-}" ;;
-              publish-open-vsx) echo "${PUBLISH_OPEN_VSX_RESULT:-}" ;;
-              *) echo "" ;;
-            esac
-          }
-
-          case "${EVENT_NAME:-}" in
-            release)
-              for job in build-release-assets verify upload-release-assets npm-launcher publish-npm publish-mcp-registry publish-vscode-extension publish-open-vsx; do
-                result="$(job_result "$job")"
-                if [ "$result" != "success" ]; then
-                  echo "INVALID release result: $job=${result:-"(missing)"}" >&2
-                  exit 1
-                fi
-              done
-              ;;
-            workflow_dispatch)
-              case "${TARGET:-}" in
-                vscode)
-                  for job in build-release-assets verify upload-release-assets npm-launcher publish-npm publish-mcp-registry publish-vscode-extension publish-open-vsx; do
-                    if [ "$job" = "publish-vscode-extension" ] || [ "$job" = "publish-open-vsx" ]; then
-                      expected="success"
-                    else
-                      expected="skipped"
-                    fi
-                    result="$(job_result "$job")"
-                    if [ "$result" != "$expected" ]; then
-                      echo "INVALID vscode dispatch result: $job=${result:-"(missing)"} (expected $expected)" >&2
-                      exit 1
-                    fi
-                  done
-                  ;;
-                mcp-registry)
-                  for job in build-release-assets verify upload-release-assets npm-launcher publish-npm publish-mcp-registry publish-vscode-extension publish-open-vsx; do
-                    if [ "$job" = "publish-mcp-registry" ]; then
-                      expected="success"
-                    else
-                      expected="skipped"
-                    fi
-                    result="$(job_result "$job")"
-                    if [ "$result" != "$expected" ]; then
-                      echo "INVALID mcp-registry dispatch result: $job=${result:-"(missing)"} (expected $expected)" >&2
-                      exit 1
-                    fi
-                  done
-                  ;;
-                *)
-                  echo "INVALID workflow_dispatch target: ${TARGET:-"(missing)"}" >&2
-                  exit 1
-                  ;;
-              esac
-              ;;
-            *)
-              echo "INVALID event: ${EVENT_NAME:-"(missing)"}" >&2
-              exit 1
-              ;;
-          esac
-
-          echo "Release status checks passed."
+          bash scripts/release_status.sh
 
 
   stamp-plugin-manifest:
@@ -932,7 +906,7 @@ jobs:
       contents: write
     steps:
       - name: Commit released version into plugin.json on main
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
           TAG: ${{ github.event.release.tag_name }}
         with:

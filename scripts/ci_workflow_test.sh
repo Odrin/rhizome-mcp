@@ -57,7 +57,7 @@ required_ci_steps = [
   "bash scripts/ci_workflow_test.sh",
   "shell: powershell",
   "./scripts/install_windows_test.ps1",
-  "golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9",
+  "golangci/golangci-lint-action@",
   "version: v2.16.0",
   "--enable-only=govet,ineffassign",
 ]
@@ -71,6 +71,13 @@ shellcheck_needles = [
   "-x -P demo --severity=warning",
 ]
 shellcheck_needles.each { |needle| raise "ci.yml: missing #{needle}" unless ci.include?(needle) }
+%w[
+  bash\ scripts/release_archive_test.sh
+  bash\ scripts/release_status_test.sh
+  node\ --test\ editors/vscode/scripts/package-platforms.test.mjs
+  scripts/release-archive.sh
+  scripts/release_status.sh
+].each { |needle| raise "ci.yml: missing offline release check #{needle}" unless ci.include?(needle) }
 
 vscode_path = ".github/workflows/vscode-ci.yml"
 vscode = File.read(vscode_path)
@@ -113,6 +120,192 @@ raise "release.yml: required fixed grep missing" unless release.include?('grep -
   timeout = release_workflow.fetch("jobs").fetch(job).fetch("timeout-minutes")
   raise "release.yml: #{job} timeout is not generous" unless timeout >= 120
 end
+
+jobs = release_workflow.fetch("jobs")
+raise "release.yml: package-vsix job missing" unless jobs.key?("package-vsix")
+package = jobs.fetch("package-vsix")
+raise "release.yml: package-vsix must depend on upload-release-assets" unless Array(package.fetch("needs")) == ["upload-release-assets"]
+raise "release.yml: package-vsix must be contents read only" unless package.fetch("permissions") == {"contents"=>"read"}
+
+publish_npm = jobs.fetch("publish-npm")
+raise "release.yml: publish-npm must depend on build, launcher, and verify" unless Array(publish_npm.fetch("needs")).sort == %w[build-release-assets npm-launcher verify].sort
+upload = jobs.fetch("upload-release-assets")
+raise "release.yml: upload-release-assets must depend on verify" unless Array(upload.fetch("needs")) == ["verify"]
+registry = jobs.fetch("publish-mcp-registry")
+raise "release.yml: registry must depend on publish-npm" unless Array(registry.fetch("needs")) == ["publish-npm"]
+registry_steps = registry.fetch("steps")
+registry_workflow_checkout = registry_steps.find do |step|
+  step.fetch("uses", "").match?(/\Aactions\/checkout@[0-9a-f]{40}\z/) &&
+    step.fetch("with", {})["path"] == "workflow-source"
+end
+raise "release.yml: registry missing workflow revision helper checkout" unless registry_workflow_checkout
+raise "release.yml: registry workflow helper checkout must use github.sha" unless registry_workflow_checkout.fetch("with").fetch("ref") == "${{ github.sha }}"
+registry_tag_step = registry_steps.find { |step| step.fetch("name", "") == "Validate release tag" }
+raise "release.yml: registry missing fixed npm tag validator" unless registry_tag_step
+registry_tag_run = registry_tag_step.fetch("run")
+raise "release.yml: registry must invoke validate-npm-tag" unless registry_tag_run.include?("validate-npm-tag \"$TAG\"")
+raise "release.yml: registry retains Marketplace numeric caps" if registry_tag_run.include?("decimal_le") || registry_tag_run.include?("BASH_REMATCH")
+
+%w[publish-vscode-extension publish-open-vsx].each do |job|
+  publisher = jobs.fetch(job)
+  raise "release.yml: #{job} must depend on package-vsix" unless Array(publisher.fetch("needs")) == ["package-vsix"]
+end
+raise "release.yml: package-vsix condition does not allow successful real upload or targeted dispatch recovery" unless package.fetch("if").include?("needs.upload-release-assets.result == 'success'") && package.fetch("if").include?("inputs.target == 'vscode'") && package.fetch("if").include?("needs.upload-release-assets.result == 'skipped'")
+%w[publish-vscode-extension publish-open-vsx].each do |job|
+  publisher = jobs.fetch(job)
+  raise "release.yml: #{job} does not require package-vsix success" unless publisher.fetch("if").include?("needs.package-vsix.result == 'success'")
+end
+raise "release.yml: npm launcher missing build-release-assets dependency" unless Array(jobs.fetch("npm-launcher").fetch("needs")) == ["build-release-assets"]
+raise "release.yml: shared VSIX artifact name changed" unless release.include?("name: vsix-packages")
+raise "release.yml: binary artifact pattern may match shared VSIX artifact" unless release.include?("pattern: release-*") && !release.include?("pattern: vsix-packages")
+
+raise "release.yml: npm fixed CLI missing" unless release.include?("npm install -g npm@11.21.3")
+raise "release.yml: duplicate Go build remains in npm launcher" if release.include?("CGO_ENABLED=0 go build")
+raise "release.yml: release archive unsafe deletion remains" if release.include?("rm -rf")
+
+status_job = jobs.fetch("release-status")
+status_checkout = status_job.fetch("steps").first
+raise "release.yml: status job missing workflow revision checkout" unless status_checkout.fetch("uses").match?(/\Aactions\/checkout@[0-9a-f]{40}\z/) && status_checkout.fetch("with").fetch("ref") == "${{ github.sha }}"
+raise "release.yml: status job must invoke fixed script" unless status_job.fetch("steps").any? { |step| step.fetch("run", "").include?("bash scripts/release_status.sh") }
+raise "release.yml: status script is dynamic" if status_job.fetch("steps").any? { |step| step.fetch("run", "").include?("job_result()") }
+required_status_needs = %w[build-release-assets verify upload-release-assets npm-launcher package-vsix publish-npm publish-mcp-registry publish-vscode-extension publish-open-vsx]
+raise "release.yml: release-status needs set changed" unless status_job.fetch("needs").sort == required_status_needs.sort
+raise "release.yml: release-status is not always()" unless status_job.fetch("if").delete(" \t\r\n") == "always()"
+status_step = status_job.fetch("steps").find { |step| step.fetch("name", "") == "Check publish job results" }
+required_status_env = {
+ "EVENT_NAME" => "${{ github.event_name }}",
+ "TARGET" => "${{ inputs.target }}",
+ "BUILD_RELEASE_ASSETS_RESULT" => "${{ needs.build-release-assets.result }}",
+ "VERIFY_RESULT" => "${{ needs.verify.result }}",
+ "UPLOAD_RELEASE_ASSETS_RESULT" => "${{ needs.upload-release-assets.result }}",
+ "NPM_LAUNCHER_RESULT" => "${{ needs.npm-launcher.result }}",
+ "PACKAGE_VSIX_RESULT" => "${{ needs.package-vsix.result }}",
+ "PUBLISH_NPM_RESULT" => "${{ needs.publish-npm.result }}",
+ "PUBLISH_MCP_REGISTRY_RESULT" => "${{ needs.publish-mcp-registry.result }}",
+ "PUBLISH_VSCODE_EXTENSION_RESULT" => "${{ needs.publish-vscode-extension.result }}",
+ "PUBLISH_OPEN_VSX_RESULT" => "${{ needs.publish-open-vsx.result }}"
+}
+raise "release.yml: release-status env set changed" unless status_step.fetch("env") == required_status_env
+
+stamp = jobs.fetch("stamp-plugin-manifest")
+raise "release.yml: stamp must require release-status" unless Array(stamp.fetch("needs")) == ["release-status"]
+raise "release.yml: stamp must require real release event" unless stamp.fetch("if").delete(" \t\r\n") == "github.event_name=='release'"
+
+%w[Linux/X64 Linux/ARM64 macOS/X64 macOS/ARM64 Windows/X64 Windows/ARM64].each do |mapping|
+  raise "release.yml: missing runner mapping #{mapping}" unless release.include?(mapping)
+end
+raise "release.yml: unknown runner mapping fails explicitly" unless release.include?("Unsupported runner OS/arch:")
+raise "release.yml: npm launcher does not chmod extracted POSIX binary" unless release.include?('chmod 0755 "$destination"')
+raise "release.yml: VSIX publisher manual sidecar parsing remains" if release.include?("tr -d '[:space:]'")
+
+%w[package-vsix publish-vscode-extension publish-open-vsx].each do |job_name|
+  job = jobs.fetch(job_name)
+  steps = job.fetch("steps")
+  workflow_checkouts = steps.select do |step|
+    step.fetch("uses", "").match?(/\Aactions\/checkout@[0-9a-f]{40}\z/) &&
+      step.fetch("with", {})["path"] == "workflow-source"
+  end
+  release_checkouts = steps.select do |step|
+    step.fetch("uses", "").match?(/\Aactions\/checkout@[0-9a-f]{40}\z/) &&
+      step.fetch("with", {})["path"] == "release-source"
+  end
+  raise "release.yml: #{job_name} missing dedicated workflow-source checkout" unless workflow_checkouts.length == 1
+  raise "release.yml: #{job_name} workflow checkout must use github.sha" unless workflow_checkouts.first.fetch("with").fetch("ref") == "${{ github.sha }}"
+  raise "release.yml: #{job_name} missing dedicated release-source checkout" unless release_checkouts.length == 1
+  raise "release.yml: #{job_name} release checkout must use selected tag" unless release_checkouts.first.fetch("with").fetch("ref") == "${{ steps.resolve-tag.outputs.tag }}"
+
+  resolve = steps.find { |step| step.fetch("name", "") == "Resolve release tag" }
+  raise "release.yml: #{job_name} missing Resolve release tag step" unless resolve
+  resolve_run = resolve.fetch("run")
+  validate_pos = resolve_run.index("bash workflow-source/scripts/release_status.sh validate-tag \"$TAG\"")
+  output_pos = resolve_run.index('echo "tag=$TAG" >> "$GITHUB_OUTPUT"')
+  raise "release.yml: #{job_name} must validate tag with workflow revision helper" unless validate_pos
+  raise "release.yml: #{job_name} writes GITHUB_OUTPUT before validation" unless output_pos && validate_pos < output_pos
+  raise "release.yml: #{job_name} retains inline tag syntax validation" if resolve_run.include?("BASH_REMATCH") || resolve_run.include?("newline characters")
+
+  setup_node = steps.find { |step| step.fetch("uses", "").start_with?("actions/setup-node@") }
+  raise "release.yml: #{job_name} missing setup-node" unless setup_node
+  raise "release.yml: #{job_name} setup-node cache is not release-source lockfile" unless setup_node.fetch("with").fetch("cache-dependency-path") == "release-source/editors/vscode/package-lock.json"
+  raise "release.yml: #{job_name} editor dependencies not from release-source" unless steps.any? { |step| step.fetch("working-directory", "") == "release-source/editors/vscode" && step.fetch("run", "").include?("npm ci") }
+end
+
+package_job = jobs.fetch("package-vsix")
+raise "release.yml: package-vsix packaging script is not release-source" unless package_job.fetch("steps").any? { |step| step.fetch("run", "").to_s.include?("$GITHUB_WORKSPACE/release-source/editors/vscode/scripts/package-platforms.mjs") }
+raise "release.yml: package-vsix archives are not from release-source" unless package_job.fetch("steps").any? { |step| step.fetch("run", "").to_s.include?("$GITHUB_WORKSPACE/release-source/dist") }
+raise "release.yml: package-vsix helper is not workflow-source" unless package_job.fetch("steps").any? { |step| step.fetch("run", "").to_s.include?("$GITHUB_WORKSPACE/workflow-source/scripts/release-archive.sh") }
+
+%w[publish-vscode-extension publish-open-vsx].each do |job_name|
+  publisher = jobs.fetch(job_name)
+  raise "release.yml: #{job_name} VSIX verification is not workflow-source helper" unless publisher.fetch("steps").any? { |step| step.fetch("run", "").to_s.include?("$GITHUB_WORKSPACE/workflow-source/scripts/release-archive.sh") && step.fetch("run", "").to_s.include?('verify "$f"') }
+end
+
+workflow_files = %w[ci.yml docs.yml race.yml release.yml release_test.yml vscode-ci.yml]
+expected_actions = %w[
+  actions/checkout
+  actions/setup-go
+  actions/setup-node
+  actions/upload-artifact
+  actions/download-artifact
+  actions/github-script
+  actions/configure-pages
+  actions/upload-pages-artifact
+  actions/deploy-pages
+  vladopajic/go-test-coverage
+  golangci/golangci-lint-action
+]
+seen_actions = []
+workflow_files.each do |name|
+  text = File.read(".github/workflows/#{name}")
+  text.scan(/uses:\s*([A-Za-z0-9_.\/-]+)@([^\s#]+)/).each do |action, ref|
+    raise "#{name}: unrecognized external action #{action}" unless expected_actions.include?(action)
+    raise "#{name}: #{action} is not pinned to 40 lowercase hex" unless ref =~ /\A[0-9a-f]{40}\z/
+    seen_actions << action
+  end
+  text.each_line do |line|
+    next unless line.include?("uses:")
+    next unless line =~ /uses:\s*[A-Za-z0-9_.\/-]+@/
+    raise "#{name}: external action lacks same-line version comment" unless line =~ /@[0-9a-f]{40}\s+#\s*v/
+  end
+end
+missing_actions = expected_actions - seen_actions.uniq
+raise "workflow action set missing expected refs: #{missing_actions.join(', ')}" unless missing_actions.empty?
+
+dependabot_path = ".github/dependabot.yml"
+raise "missing Dependabot configuration" unless File.exist?(dependabot_path)
+dependabot = YAML.load_file(dependabot_path)
+updates = dependabot.fetch("updates")
+pairs = updates.map { |entry| [entry.fetch("package-ecosystem"), entry.fetch("directory")] }
+raise "Dependabot directory entries overlap" unless pairs.uniq.length == pairs.length
+expected_pairs = [
+  ["github-actions", "/"],
+  ["gomod", "/"],
+  ["npm", "/site"],
+  ["npm", "/editors/vscode"],
+  ["npm", "/packages/npm/rhizome-mcp"],
+  ["npm", "/packages/npm/darwin-x64"],
+  ["npm", "/packages/npm/darwin-arm64"],
+  ["npm", "/packages/npm/linux-x64"],
+  ["npm", "/packages/npm/linux-arm64"],
+  ["npm", "/packages/npm/win32-x64"],
+  ["npm", "/packages/npm/win32-arm64"],
+]
+raise "Dependabot ecosystem/directory set changed" unless pairs.sort == expected_pairs.sort
+expected_manifests = [
+  "go.mod",
+  "site/package.json",
+  "editors/vscode/package.json",
+  "packages/npm/rhizome-mcp/package.json",
+  "packages/npm/darwin-x64/package.json",
+  "packages/npm/darwin-arm64/package.json",
+  "packages/npm/linux-x64/package.json",
+  "packages/npm/linux-arm64/package.json",
+  "packages/npm/win32-x64/package.json",
+  "packages/npm/win32-arm64/package.json",
+]
+expected_manifests.each { |path| raise "Dependabot expected manifest missing: #{path}" unless File.exist?(path) }
+raise "Dependabot must weekly" unless updates.all? { |entry| entry.dig("schedule", "interval") == "weekly" }
+main_npm = updates.find { |entry| entry["directory"] == "/packages/npm/rhizome-mcp" }
+raise "Dependabot main npm launcher missing platform ignore" unless main_npm.to_s.include?("@rhizome-mcp/*")
 
 ci_workflow = YAML.load_file(ci_path)
 ci_workflow.fetch("concurrency")

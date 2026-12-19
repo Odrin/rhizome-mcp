@@ -43,6 +43,25 @@ One Go binary is built per `GOOS`/`GOARCH` pair and packaged into a VSIX per Mar
 
 8 VSIX targets, built from 6 Go binaries, published in one `vsce publish` call per release.
 
+## Release artifact verification
+
+Every tagged release builds six platform archives and permanent SHA-256 sidecars:
+four `.tar.gz` archives for Linux and macOS plus two `.zip` archives for
+Windows. Release automation rejects a missing, malformed, or mismatched
+sidecar and verifies the archive digest before extraction or execution. The
+Linux/amd64 archive is verified before its binary is run for the verify job;
+npm and VSIX packaging verify all six archives before extracting their
+single expected executable.
+
+The VSIX pipeline builds all 8 VSIX targets once in the `package-vsix` job,
+checksums them, and uploads the 8 `.vsix` files plus 8 `.sha256` sidecars as
+one workflow artifact named `vsix-packages`. The Marketplace and Open VSX
+publisher jobs both download and validate that same artifact; they do not
+rebuild or republish from separate archives. On real releases, the
+Marketplace publisher may attach the shared artifact back to the GitHub
+release. Targeted VS Code workflow dispatches package and republish only
+through `package-vsix` plus those two publisher jobs.
+
 ## Version and channel policy
 
 The Marketplace requires a plain `major.minor.patch` version with no semver prerelease suffix, but this project's tags look like `v1.0.1-beta.3`. The packaging pipeline (`editors/vscode/scripts/package-platforms.mjs`) maps a tag to a Marketplace version:
