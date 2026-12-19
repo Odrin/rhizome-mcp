@@ -270,8 +270,14 @@ func (repository *AttemptRepository) ClaimIssue(ctx context.Context, command por
 			switch {
 			case err == nil:
 				if !bytes.Equal(savedHash, command.RequestHash) {
-					return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-						domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
+					if len(command.LegacyHash) != 32 || !bytes.Equal(savedHash, command.LegacyHash) {
+						return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
+							domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
+					}
+					if _, err := tx.ExecContext(ctx, `UPDATE idempotency_records SET request_hash = ? WHERE operation = ? AND idempotency_key = ?`,
+						command.RequestHash, claimIssueOperation, command.IdempotencyKey); err != nil {
+						return err
+					}
 				}
 				if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
 					return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)

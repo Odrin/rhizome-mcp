@@ -293,14 +293,11 @@ func runCLI(ctx context.Context, cfg *config.Config, stdout, stderr io.Writer, a
 	if err != nil {
 		return err
 	}
-	if len(args) > 0 && args[0] == "serve" {
+	serveHandler := func(ctx context.Context, opts cliadapter.ServeOptions) (err error) {
 		serveProjectRoot, serveShared, err = resolveServeProjectRoot(serveProjectRootOverride, cfg.ProjectRoot, startingPath)
 		if err != nil {
 			return err
 		}
-	}
-
-	serveHandler := func(ctx context.Context, opts cliadapter.ServeOptions) (err error) {
 		if opts.HTTPAddress != "" {
 			cfg.HTTPAddress = opts.HTTPAddress
 		} else if cfg.HTTPAddressFromEnv {
@@ -1161,10 +1158,6 @@ func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, 
 			}
 			return fmt.Errorf("read config file: %w", errors.Join(statErr, closeErr))
 		}
-		restoreSecurity, err = captureConfigSecurity(file)
-		if err != nil {
-			return fmt.Errorf("read config security: %w", errors.Join(err, file.Close()))
-		}
 		data, readErr := io.ReadAll(file)
 		if err := errors.Join(readErr, file.Close()); err != nil {
 			return fmt.Errorf("read config file: %w", err)
@@ -1211,22 +1204,41 @@ func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, 
 		return fmt.Errorf("marshal config: %w", err)
 	}
 
+	if originalInfo != nil {
+		file, err := os.OpenFile(filePath, os.O_RDWR, 0)
+		if err != nil {
+			return fmt.Errorf("read config security: %w", err)
+		}
+		openedInfo, statErr := file.Stat()
+		if statErr != nil || !os.SameFile(originalInfo, openedInfo) {
+			if statErr == nil {
+				statErr = errors.New("config file changed before security inspection")
+			}
+			return fmt.Errorf("read config security: %w", errors.Join(statErr, file.Close()))
+		}
+		restoreSecurity, err = captureConfigSecurity(file)
+		if err := errors.Join(err, file.Close()); err != nil {
+			return fmt.Errorf("read config security: %w", err)
+		}
+	}
+
 	if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
 	}
 
-	temp, err := createPrivateConfigTemp(filepath.Dir(filePath))
+	temp, err := createPrivateConfigTemp(filepath.Dir(filePath), originalInfo != nil)
 	if err != nil {
 		return fmt.Errorf("write config file: %w", err)
 	}
 	tempPath := temp.Name()
 	closed := false
+	renamed := false
 	defer func() {
 		if !closed {
+			if !renamed {
+				resultErr = errors.Join(resultErr, removeOpenConfigTemp(temp))
+			}
 			resultErr = errors.Join(resultErr, temp.Close())
-		}
-		if err := os.Remove(tempPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			resultErr = errors.Join(resultErr, fmt.Errorf("remove temporary config file: %w", err))
 		}
 	}()
 	if _, err := temp.Write(data); err != nil {
@@ -1236,13 +1248,10 @@ func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, 
 		if err := restoreSecurity(temp); err != nil {
 			return fmt.Errorf("preserve config security: %w", err)
 		}
+	} else if err := setNewConfigSecurity(temp); err != nil {
+		return fmt.Errorf("set config security: %w", err)
 	}
 	if err := temp.Sync(); err != nil {
-		return fmt.Errorf("write config file: %w", err)
-	}
-	err = temp.Close()
-	closed = true
-	if err != nil {
 		return fmt.Errorf("write config file: %w", err)
 	}
 	currentInfo, err := os.Lstat(filePath)
@@ -1259,12 +1268,26 @@ func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, 
 	if err := os.Rename(tempPath, filePath); err != nil {
 		return fmt.Errorf("write config file: %w", err)
 	}
+	renamed = true
+	err = temp.Close()
+	closed = true
+	if err != nil {
+		return fmt.Errorf("close config file: %w", err)
+	}
 
 	return nil
 }
 
 func cleanupPrivateConfigTemp(temp *os.File, cause error) error {
 	return errors.Join(cause, temp.Close(), os.Remove(temp.Name()))
+}
+
+func newConfigTempPath(dir string) (string, error) {
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, fmt.Sprintf(".rhizome-config-%x", random)), nil
 }
 
 // normalizeJSONC strips UTF-8 BOM, // and /* */ comments, and trailing commas

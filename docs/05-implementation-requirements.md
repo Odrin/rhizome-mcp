@@ -386,8 +386,10 @@ Existing permissions are preserved; newly created files use private
 permissions. On Linux, macOS, and Windows, staging files are private and
 existing access-control lists and ownership are preserved; the operation
 fails if it cannot preserve the relevant security metadata. Config writes
-on other platforms are unsupported. Failed parsing or staging leaves the
-original unchanged.
+on other platforms are unsupported. On Windows, updates to existing files
+require an enabled security privilege to inspect audit ACLs; encrypted files
+and files with audit entries are rejected. Failed parsing or staging leaves
+the original unchanged.
 Project import reads at most the logical-document limit plus one detection
 byte from files or stdin.
 

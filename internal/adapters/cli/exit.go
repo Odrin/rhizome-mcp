@@ -25,6 +25,7 @@ const (
 // main maps it to ExitUsage.
 type UsageError struct {
 	message string
+	cause   error
 }
 
 func (err *UsageError) Error() string {
@@ -37,6 +38,17 @@ func (err *UsageError) Error() string {
 // NewUsageError builds a usage failure with the given message.
 func NewUsageError(message string) error {
 	return &UsageError{message: message}
+}
+
+func wrapUsageError(cause error) error {
+	return &UsageError{message: cause.Error(), cause: cause}
+}
+
+func (err *UsageError) Unwrap() error {
+	if err == nil {
+		return nil
+	}
+	return err.cause
 }
 
 // DoctorUnhealthyError marks a doctor run that completed but reported failed

@@ -23,6 +23,7 @@ type ClaimIssueCommand struct {
 	Resources      []ReservationResourceInput
 	IdempotencyKey string
 	RequestHash    []byte
+	LegacyHash     []byte
 }
 
 type ClaimIssueResult struct {

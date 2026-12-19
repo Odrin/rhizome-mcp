@@ -4,26 +4,16 @@ package main
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func createPrivateConfigTemp(dir string) (*os.File, error) {
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return nil, err
-	}
-	if user.User.Sid == nil {
-		return nil, errors.New("current user security identifier is unavailable")
-	}
-	descriptor, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + user.User.Sid.String() + ")")
+func createPrivateConfigTemp(dir string, existing bool) (*os.File, error) {
+	descriptor, err := windows.SecurityDescriptorFromString("D:P")
 	if err != nil {
 		return nil, err
 	}
@@ -32,17 +22,19 @@ func createPrivateConfigTemp(dir string) (*os.File, error) {
 		SecurityDescriptor: descriptor,
 	}
 	for range 10 {
-		var random [16]byte
-		if _, err := rand.Read(random[:]); err != nil {
+		path, err := newConfigTempPath(dir)
+		if err != nil {
 			return nil, err
 		}
-		path := filepath.Join(dir, ".rhizome-config-"+hex.EncodeToString(random[:]))
 		name, err := windows.UTF16PtrFromString(path)
 		if err != nil {
 			return nil, err
 		}
-		handle, err := windows.CreateFile(name,
-			windows.GENERIC_READ|windows.GENERIC_WRITE|windows.DELETE|windows.WRITE_DAC|windows.READ_CONTROL,
+		access := uint32(windows.GENERIC_READ | windows.GENERIC_WRITE | windows.DELETE | windows.WRITE_DAC | windows.READ_CONTROL)
+		if existing {
+			access |= windows.ACCESS_SYSTEM_SECURITY
+		}
+		handle, err := windows.CreateFile(name, access,
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 			&attributes, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
 		if errors.Is(err, windows.ERROR_FILE_EXISTS) || errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
@@ -56,8 +48,60 @@ func createPrivateConfigTemp(dir string) (*os.File, error) {
 	return nil, errors.New("could not create a unique config staging file")
 }
 
+func removeOpenConfigTemp(temp *os.File) error {
+	disposition := byte(1)
+	if err := windows.SetFileInformationByHandle(windows.Handle(temp.Fd()), windows.FileDispositionInfo, &disposition, 1); err != nil {
+		return fmt.Errorf("remove temporary config file: %w", err)
+	}
+	return nil
+}
+
+func privateWindowsDescriptor() (*windows.SECURITY_DESCRIPTOR, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, err
+	}
+	if user.User.Sid == nil {
+		return nil, errors.New("current user security identifier is unavailable")
+	}
+	return windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + user.User.Sid.String() + ")")
+}
+
+func setNewConfigSecurity(temp *os.File) error {
+	expected, err := privateWindowsDescriptor()
+	if err != nil {
+		return err
+	}
+	dacl, _, err := expected.DACL()
+	if err != nil {
+		return err
+	}
+	if err := windows.SetSecurityInfo(windows.Handle(temp.Fd()), windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		return err
+	}
+	actual, err := windows.GetSecurityInfo(windows.Handle(temp.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	if actual == nil || expected.String() == "" || actual.String() != expected.String() {
+		return errors.New("new config does not have a private access-control list")
+	}
+	return nil
+}
+
 func captureConfigSecurity(file *os.File) (func(*os.File) error, error) {
 	handle := windows.Handle(file.Fd())
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		return nil, err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_ENCRYPTED != 0 {
+		return nil, errors.New("cannot safely replace an encrypted config file")
+	}
+	if err := checkWindowsSourceAudit(file); err != nil {
+		return nil, err
+	}
 	const identity = windows.OWNER_SECURITY_INFORMATION | windows.GROUP_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION
 	descriptor, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, identity)
 	if err != nil {
@@ -84,6 +128,9 @@ func captureConfigSecurity(file *os.File) (func(*os.File) error, error) {
 	}
 	return func(temp *os.File) error {
 		tempHandle := windows.Handle(temp.Fd())
+		if err := checkWindowsAudit(tempHandle); err != nil {
+			return err
+		}
 		current, err := windows.GetSecurityInfo(tempHandle, windows.SE_FILE_OBJECT, identity)
 		if err != nil {
 			return err
@@ -139,6 +186,54 @@ func captureConfigSecurity(file *os.File) (func(*os.File) error, error) {
 		}
 		return nil
 	}, nil
+}
+
+func checkWindowsSourceAudit(file *os.File) (resultErr error) {
+	name, err := windows.UTF16PtrFromString(file.Name())
+	if err != nil {
+		return err
+	}
+	handle, err := windows.CreateFile(name, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES|windows.ACCESS_SYSTEM_SECURITY,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return fmt.Errorf("cannot inspect config audit ACL; security privilege is required: %w", err)
+	}
+	auditFile := os.NewFile(uintptr(handle), file.Name())
+	defer func() { resultErr = errors.Join(resultErr, auditFile.Close()) }()
+	original, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	auditInfo, err := auditFile.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(original, auditInfo) {
+		return errors.New("config file changed before audit inspection")
+	}
+	return checkWindowsAudit(handle)
+}
+
+func checkWindowsAudit(handle windows.Handle) error {
+	descriptor, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.SACL_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("cannot inspect config audit ACL: %w", err)
+	}
+	if descriptor == nil {
+		return errors.New("config audit security descriptor is unavailable")
+	}
+	sacl, _, err := descriptor.SACL()
+	if errors.Is(err, windows.ERROR_OBJECT_NOT_FOUND) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if sacl != nil && sacl.AceCount != 0 {
+		return errors.New("cannot safely preserve config audit ACL")
+	}
+	return nil
 }
 
 func windowsConfigPolicy(handle windows.Handle) ([]byte, error) {

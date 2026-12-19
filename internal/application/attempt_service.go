@@ -64,6 +64,7 @@ func (service *AttemptService) ClaimIssue(ctx context.Context, input domain.Clai
 	}
 	var idempotencyKey string
 	var requestHash []byte
+	var legacyHash []byte
 	if normalized.IdempotencyKey != nil {
 		canonical, err := domain.CanonicalClaimIssueRequest(normalized)
 		if err != nil {
@@ -71,6 +72,16 @@ func (service *AttemptService) ClaimIssue(ctx context.Context, input domain.Clai
 		}
 		hash := sha256.Sum256(canonical)
 		requestHash = append([]byte(nil), hash[:]...)
+		if input.IssueID != normalized.IssueID {
+			legacy := normalized
+			legacy.IssueID = input.IssueID
+			canonical, err := domain.CanonicalClaimIssueRequest(legacy)
+			if err != nil {
+				return ClaimIssueResult{}, domain.WrapError(err, domain.CodeStorageFailure, "cannot encode legacy claim request", false)
+			}
+			hash := sha256.Sum256(canonical)
+			legacyHash = append([]byte(nil), hash[:]...)
+		}
 		idempotencyKey = *normalized.IdempotencyKey
 	}
 	// No read-only fast path here: the persisted idempotency response never
@@ -98,7 +109,7 @@ func (service *AttemptService) ClaimIssue(ctx context.Context, input domain.Clai
 	result, err := service.repository.ClaimIssue(ctx, ports.ClaimIssueCommand{
 		Identifier: identifier, AttemptID: id, SessionID: normalized.SessionID, TokenHash: hash[:], LeaseToken: token,
 		LeaseDuration: time.Duration(*normalized.LeaseSeconds) * time.Second, OccurredAt: now, Resources: resources,
-		IdempotencyKey: idempotencyKey, RequestHash: requestHash,
+		IdempotencyKey: idempotencyKey, RequestHash: requestHash, LegacyHash: legacyHash,
 	})
 	if err != nil {
 		return ClaimIssueResult{}, err

@@ -1445,8 +1445,8 @@ func TestCLIIssueListSortModesAndPagination(t *testing.T) {
 		if !errors.As(err, &domainErr) || domainErr.Code != domain.CodeInvalidArgument {
 			t.Fatalf("invalid sort error = %v, want %s", err, domain.CodeInvalidArgument)
 		}
-		if gotExit := ExitCodeFor(err); gotExit != ExitError {
-			t.Fatalf("ExitCodeFor(invalid sort) = %d, want %d", gotExit, ExitError)
+		if gotExit := ExitCodeFor(err); gotExit != ExitUsage {
+			t.Fatalf("ExitCodeFor(invalid sort) = %d, want %d", gotExit, ExitUsage)
 		}
 	})
 }

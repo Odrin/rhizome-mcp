@@ -67,6 +67,7 @@ func TestConnectNewLinuxConfigClearsInheritedACL(t *testing.T) {
 	if err := unix.Setxattr(dir, "system.posix_acl_default", linuxTestACL(), 0); err != nil {
 		t.Fatal(err)
 	}
+
 	path := filepath.Join(dir, "config.json")
 	config := map[string]interface{}{"mcpServers": map[string]interface{}{"rhizome-mcp": map[string]interface{}{"command": "rhizome-mcp"}}}
 	if err := mergeAndWriteJSONConfig(path, config, "mcpServers", "rhizome-mcp"); err != nil {
@@ -87,5 +88,37 @@ func TestConnectNewLinuxConfigClearsInheritedACL(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("new config mode=%v", info.Mode().Perm())
+	}
+}
+
+func TestLinuxStagingCannotBeOpenedBeforeSecurityIsApplied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file access checks")
+	}
+	dir := t.TempDir()
+	if err := unix.Setxattr(dir, "system.posix_acl_default", linuxTestACL(), 0); err != nil {
+		t.Fatal(err)
+	}
+	temp, err := createPrivateConfigTemp(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := temp.Close(); err != nil {
+			t.Error(err)
+		}
+		if err := os.Remove(temp.Name()); err != nil {
+			t.Error(err)
+		}
+	}()
+	probe, err := os.Open(temp.Name())
+	if err == nil {
+		if err := probe.Close(); err != nil {
+			t.Error(err)
+		}
+		t.Fatal("staging file can be opened before its target ACL is applied")
+	}
+	if !os.IsPermission(err) {
+		t.Fatalf("open staging file: %v", err)
 	}
 }

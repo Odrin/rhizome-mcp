@@ -16,6 +16,7 @@ import (
 	"rhizome-mcp/internal/application"
 	"rhizome-mcp/internal/domain"
 	"rhizome-mcp/internal/inventory"
+	projectruntime "rhizome-mcp/internal/runtime"
 )
 
 const (
@@ -310,13 +311,18 @@ func (c *CLI) runServe(ctx context.Context, args []string) error {
 		return NewUsageError("--profile and --toolsets are mutually exclusive; pass at most one")
 	}
 	if _, err := domain.ParseToolProfile(*profile); err != nil {
-		return NewUsageError(err.Error())
+		return wrapUsageError(err)
 	}
 	if _, err := domain.ParseToolsets(*toolsets); err != nil {
-		return NewUsageError(err.Error())
+		return wrapUsageError(err)
 	}
 	if _, err := domain.ParseContentMode(*contentMode); err != nil {
-		return NewUsageError(err.Error())
+		return wrapUsageError(err)
+	}
+	if *httpAddress != "" {
+		if _, err := projectruntime.ValidateLoopbackAddress(*httpAddress); err != nil {
+			return NewUsageError(err.Error())
+		}
 	}
 	return c.serveHandler(ctx, ServeOptions{
 		HTTPAddress: *httpAddress,
@@ -453,10 +459,10 @@ func (c *CLI) runConnect(ctx context.Context, args []string) error {
 		return NewUsageError("--profile and --toolsets are mutually exclusive; pass at most one")
 	}
 	if _, err := domain.ParseToolProfile(*profileFlag); err != nil {
-		return NewUsageError(err.Error())
+		return wrapUsageError(err)
 	}
 	if _, err := domain.ParseToolsets(*toolsetsFlag); err != nil {
-		return NewUsageError(err.Error())
+		return wrapUsageError(err)
 	}
 
 	return c.connectHandler(ctx, ConnectOptions{
@@ -857,6 +863,9 @@ func (c *CLI) runIssueList(ctx context.Context, args []string) error {
 		Cursor:            *cursor,
 		Sort:              domain.IssueSortOrder(strings.TrimSpace(*sortOrder)),
 	}
+	if _, err := input.Validate(); err != nil {
+		return wrapUsageError(err)
+	}
 	if err := c.loadProject(ctx); err != nil {
 		return err
 	}
@@ -885,6 +894,9 @@ func (c *CLI) runIssueShow(ctx context.Context, args []string) error {
 	}
 	if *format != "table" && *format != "json" {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
+	}
+	if _, err := domain.ParseIssueIdentifier(positionals[0]); err != nil {
+		return wrapUsageError(err)
 	}
 	if err := c.loadProject(ctx); err != nil {
 		return err
@@ -941,6 +953,9 @@ func (c *CLI) runSearch(ctx context.Context, args []string) error {
 		Limit:           *limit,
 		Cursor:          *cursor,
 		SnippetLength:   *snippetLength,
+	}
+	if _, err := input.Validate(); err != nil {
+		return wrapUsageError(err)
 	}
 	if err := c.loadProject(ctx); err != nil {
 		return err
@@ -1001,6 +1016,9 @@ func (c *CLI) runGraph(ctx context.Context, args []string) error {
 		input.IncludeTerminal = &value
 	}
 	input.RelationTypes = toDomainRelationTypes(relationTypes.values())
+	if _, err := input.Validate(); err != nil {
+		return wrapUsageError(err)
+	}
 	if err := c.loadProject(ctx); err != nil {
 		return err
 	}
@@ -1039,6 +1057,11 @@ func (c *CLI) runBoard(ctx context.Context, args []string) error {
 	}
 	if *serve && *output != "" {
 		return NewUsageError("--serve and --output are mutually exclusive")
+	}
+	if *serve {
+		if _, err := projectruntime.ValidateLoopbackAddress(*httpAddress); err != nil {
+			return NewUsageError(err.Error())
+		}
 	}
 	if err := c.loadProject(ctx); err != nil {
 		return err

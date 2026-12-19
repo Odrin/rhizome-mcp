@@ -61,8 +61,41 @@ func TestConnectNewDarwinConfigClearsInheritedACL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if binary.LittleEndian.Uint32(security[4:8]) != 0 {
+	aclLength := binary.LittleEndian.Uint32(security[4:8])
+	if aclLength != 0 && (aclLength != 44 || len(security) < 52 || binary.LittleEndian.Uint32(security[44:48]) != 0) {
 		t.Fatalf("new config inherited ACL: %x", security)
+	}
+}
+
+func TestDarwinStagingCannotBeOpenedBeforeSecurityIsApplied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file access checks")
+	}
+	dir := t.TempDir()
+	if output, err := exec.Command("/bin/chmod", "+a", "everyone allow read,file_inherit", dir).CombinedOutput(); err != nil {
+		t.Fatalf("set inherited ACL: %v: %s", err, output)
+	}
+	temp, err := createPrivateConfigTemp(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := temp.Close(); err != nil {
+			t.Error(err)
+		}
+		if err := os.Remove(temp.Name()); err != nil {
+			t.Error(err)
+		}
+	}()
+	probe, err := os.Open(temp.Name())
+	if err == nil {
+		if err := probe.Close(); err != nil {
+			t.Error(err)
+		}
+		t.Fatal("staging file can be opened before its target ACL is applied")
+	}
+	if !os.IsPermission(err) {
+		t.Fatalf("open staging file: %v", err)
 	}
 }
 

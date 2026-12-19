@@ -16,18 +16,37 @@ import (
 
 const linuxAccessACL = "system.posix_acl_access"
 
-func createPrivateConfigTemp(dir string) (*os.File, error) {
-	temp, err := os.CreateTemp(dir, ".rhizome-config-*")
-	if err != nil {
-		return nil, err
+func createPrivateConfigTemp(dir string, _ bool) (*os.File, error) {
+	for range 10 {
+		path, err := newConfigTempPath(dir)
+		if err != nil {
+			return nil, err
+		}
+		fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0)
+		if errors.Is(err, unix.EEXIST) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		temp := os.NewFile(uintptr(fd), path)
+		if err := clearLinuxACL(temp); err != nil {
+			return nil, cleanupPrivateConfigTemp(temp, err)
+		}
+		return temp, nil
 	}
-	if err := clearLinuxACL(temp); err != nil {
-		return nil, cleanupPrivateConfigTemp(temp, err)
+	return nil, errors.New("could not create a unique config staging file")
+}
+
+func removeOpenConfigTemp(temp *os.File) error {
+	if err := os.Remove(temp.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove temporary config file: %w", err)
 	}
-	if err := temp.Chmod(0o600); err != nil {
-		return nil, cleanupPrivateConfigTemp(temp, err)
-	}
-	return temp, nil
+	return nil
+}
+
+func setNewConfigSecurity(temp *os.File) error {
+	return temp.Chmod(0o600)
 }
 
 func captureConfigSecurity(file *os.File) (func(*os.File) error, error) {
@@ -62,11 +81,15 @@ func captureConfigSecurity(file *os.File) (func(*os.File) error, error) {
 				return err
 			}
 		}
-		if err := temp.Chmod(info.Mode().Perm()); err != nil {
+		currentPolicy, err := readLinuxSecurityAttributes(temp)
+		if err != nil {
 			return err
 		}
+		if !maps.EqualFunc(policy, currentPolicy, bytes.Equal) {
+			return fmt.Errorf("cannot preserve config security attributes")
+		}
 		if acl == nil {
-			err = clearLinuxACL(temp)
+			err = temp.Chmod(info.Mode().Perm())
 		} else {
 			err = unix.Fsetxattr(int(temp.Fd()), linuxAccessACL, acl, 0)
 		}
@@ -80,12 +103,12 @@ func captureConfigSecurity(file *os.File) (func(*os.File) error, error) {
 		if !bytes.Equal(acl, currentACL) {
 			return fmt.Errorf("cannot preserve config access-control list")
 		}
-		currentPolicy, err := readLinuxSecurityAttributes(temp)
+		currentInfo, err := temp.Stat()
 		if err != nil {
 			return err
 		}
-		if !maps.EqualFunc(policy, currentPolicy, bytes.Equal) {
-			return fmt.Errorf("cannot preserve config security attributes")
+		if currentInfo.Mode().Perm() != info.Mode().Perm() {
+			return fmt.Errorf("cannot preserve config permissions")
 		}
 		return nil
 	}, nil

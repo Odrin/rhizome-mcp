@@ -40,6 +40,46 @@ func TestClaimIssueIdempotencyNormalizesDisplayIdentifier(t *testing.T) {
 	}
 }
 
+func TestClaimIssueReplaysLegacyNoncanonicalFingerprint(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "claim-legacy-idempotency")
+	defer fixture.close()
+	issue := createAttemptIssue(t, fixture, "legacy claim", domain.StatusReady)
+	key := "legacy-claim"
+	input := domain.ClaimIssueInput{IssueID: strings.ToLower(issue.DisplayID), IdempotencyKey: &key}
+	first, err := fixture.attempts.ClaimIssue(fixture.ctx, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := input.Validate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy.IssueID = input.IssueID
+	canonical, err := domain.CanonicalClaimIssueRequest(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256(canonical)
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE idempotency_records SET request_hash = ? WHERE operation = 'claim_issue' AND idempotency_key = ?`, hash[:], key)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := fixture.attempts.ClaimIssue(fixture.ctx, input)
+	if err != nil || replayed.Attempt.ID != first.Attempt.ID || replayed.LeaseToken == first.LeaseToken {
+		t.Fatalf("legacy replay = %#v, %v", replayed.Attempt, err)
+	}
+	input.IssueID = issue.DisplayID
+	if _, err := fixture.attempts.ClaimIssue(fixture.ctx, input); err != nil {
+		t.Fatalf("normalized replay after legacy upgrade: %v", err)
+	}
+	input.LeaseSeconds = intPointer(60)
+	if _, err := fixture.attempts.ClaimIssue(fixture.ctx, input); !errors.Is(err, &domain.Error{Code: domain.CodeIdempotencyConflict}) {
+		t.Fatalf("changed request = %v", err)
+	}
+}
+
 func TestClaimIssueIdempotentReplayAndConflict(t *testing.T) {
 	fixture := newAttemptTestFixture(t, "claim-idempotency")
 	defer fixture.close()

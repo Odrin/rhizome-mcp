@@ -34,6 +34,15 @@ import (
 
 type testBoardServeService struct{}
 
+func skipUnavailableWindowsAudit(t *testing.T, err error) {
+	t.Helper()
+	if goruntime.GOOS == "windows" &&
+		(strings.Contains(err.Error(), "cannot inspect config audit ACL; security privilege is required") ||
+			strings.Contains(err.Error(), "cannot safely preserve config audit ACL")) {
+		t.Skipf("Windows audit security is unavailable: %v", err)
+	}
+}
+
 func TestConnectConfigRejectsSymlinksAndPreservesMode(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target.json")
@@ -59,6 +68,7 @@ func TestConnectConfigRejectsSymlinksAndPreservesMode(t *testing.T) {
 		}
 	}
 	if err := mergeAndWriteJSONConfig(target, config, "mcpServers", "rhizome-mcp"); err != nil {
+		skipUnavailableWindowsAudit(t, err)
 		t.Fatal(err)
 	}
 	info, err := os.Stat(target)
@@ -164,7 +174,11 @@ func TestProjectCommandUsageErrorsBeforeOpeningProject(t *testing.T) {
 		{"project", "export", "--unknown"},
 		{"backup"},
 		{"issue", "list", "--format", "invalid"},
+		{"--data-root", "/dev/null", "issue", "list", "--sort", "invalid"},
+		{"issue", "list", "--limit", "-1"},
 		{"board", "--serve", "--output", "board.html"},
+		{"serve", "--http-address", "not-an-address"},
+		{"serve", "--project-root", "/dev/null", "--profile", "invalid"},
 	} {
 		var stdout, stderr bytes.Buffer
 		err := runCLI(context.Background(), &config.Config{}, &stdout, &stderr, args, dir, projectconfig.PathInputs{})
@@ -660,38 +674,41 @@ func TestRunConnectRejectsUnsupportedTargetAndConfigWritersWork(t *testing.T) {
 		t.Fatal("canExecuteCodex() = true, want false when codex is absent")
 	}
 
-	tempDir := t.TempDir()
-	configPath := filepath.Join(tempDir, "config.json")
-	if err := os.WriteFile(configPath, []byte(`{"servers":{"existing":{"command":"/old"}}}`), 0o644); err != nil {
-		t.Fatalf("write existing config: %v", err)
-	}
-	newConfig := map[string]interface{}{
-		"mcpServers": map[string]interface{}{
-			"rhizome-mcp": map[string]interface{}{"command": "/tmp/rhizome", "args": []string{"serve"}},
-		},
-	}
-	if err := mergeAndWriteJSONConfig(configPath, newConfig, "mcpServers", "rhizome-mcp"); err != nil {
-		t.Fatalf("mergeAndWriteJSONConfig() error = %v", err)
-	}
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatalf("read merged config: %v", err)
-	}
-	var merged map[string]interface{}
-	if err := json.Unmarshal(data, &merged); err != nil {
-		t.Fatalf("unmarshal merged config: %v", err)
-	}
-	servers, ok := merged["mcpServers"].(map[string]interface{})
-	if !ok {
-		t.Fatalf("merged config mcpServers = %#v, want object", merged["mcpServers"])
-	}
-	entry, ok := servers["rhizome-mcp"].(map[string]interface{})
-	if !ok {
-		t.Fatalf("merged config entry = %#v, want object", servers["rhizome-mcp"])
-	}
-	if entry["command"] != "/tmp/rhizome" {
-		t.Fatalf("merged config command = %v, want /tmp/rhizome", entry["command"])
-	}
+	t.Run("merge", func(t *testing.T) {
+		tempDir := t.TempDir()
+		configPath := filepath.Join(tempDir, "config.json")
+		if err := os.WriteFile(configPath, []byte(`{"servers":{"existing":{"command":"/old"}}}`), 0o644); err != nil {
+			t.Fatalf("write existing config: %v", err)
+		}
+		newConfig := map[string]interface{}{
+			"mcpServers": map[string]interface{}{
+				"rhizome-mcp": map[string]interface{}{"command": "/tmp/rhizome", "args": []string{"serve"}},
+			},
+		}
+		if err := mergeAndWriteJSONConfig(configPath, newConfig, "mcpServers", "rhizome-mcp"); err != nil {
+			skipUnavailableWindowsAudit(t, err)
+			t.Fatalf("mergeAndWriteJSONConfig() error = %v", err)
+		}
+		data, err := os.ReadFile(configPath)
+		if err != nil {
+			t.Fatalf("read merged config: %v", err)
+		}
+		var merged map[string]interface{}
+		if err := json.Unmarshal(data, &merged); err != nil {
+			t.Fatalf("unmarshal merged config: %v", err)
+		}
+		servers, ok := merged["mcpServers"].(map[string]interface{})
+		if !ok {
+			t.Fatalf("merged config mcpServers = %#v, want object", merged["mcpServers"])
+		}
+		entry, ok := servers["rhizome-mcp"].(map[string]interface{})
+		if !ok {
+			t.Fatalf("merged config entry = %#v, want object", servers["rhizome-mcp"])
+		}
+		if entry["command"] != "/tmp/rhizome" {
+			t.Fatalf("merged config command = %v, want /tmp/rhizome", entry["command"])
+		}
+	})
 
 	var buffer bytes.Buffer
 	if err := writeJSONToWriter(&buffer, map[string]interface{}{"ok": true}); err != nil {
@@ -834,6 +851,7 @@ func TestConnectClaudeAndVSCodeMergeExistingConfig(t *testing.T) {
 
 		invocation := resolveConnectServeInvocation("/tmp/rhizome", startingPath, false, false)
 		if err := connectClaude(startingPath, invocation, false, io.Discard); err != nil {
+			skipUnavailableWindowsAudit(t, err)
 			t.Fatalf("connectClaude() error = %v", err)
 		}
 
@@ -891,6 +909,7 @@ func TestConnectClaudeAndVSCodeMergeExistingConfig(t *testing.T) {
 		var stdout bytes.Buffer
 		invocation := resolveConnectServeInvocation("/tmp/rhizome", startingPath, false, false)
 		if err := connectVSCode(startingPath, invocation, false, &stdout); err != nil {
+			skipUnavailableWindowsAudit(t, err)
 			t.Fatalf("connectVSCode() error = %v", err)
 		}
 
@@ -1160,6 +1179,7 @@ func TestRunConnectNewTargetsProjectScopedAndNonDestructiveMerge(t *testing.T) {
 			if err := runConnectWithOptions(context.Background(), projectRoot, "/tmp/rhizome", "", false, cliadapter.ConnectOptions{
 				Target: tc.target,
 			}, os.UserHomeDir, io.Discard, io.Discard); err != nil {
+				skipUnavailableWindowsAudit(t, err)
 				t.Fatalf("runConnect(%s) merge error = %v", tc.target, err)
 			}
 
@@ -1468,6 +1488,7 @@ func TestConnectSupportsJSONCAndPlatformZedPaths(t *testing.T) {
 		if err := runConnectWithOptions(context.Background(), projectRoot, "/tmp/rhizome", "", false, cliadapter.ConnectOptions{
 			Target: "zed",
 		}, os.UserHomeDir, &stdout, io.Discard); err != nil {
+			skipUnavailableWindowsAudit(t, err)
 			t.Fatalf("runConnect(zed on JSONC) error = %v", err)
 		}
 		if !strings.Contains(stdout.String(), "Wrote "+zedPath+".") {
@@ -1498,6 +1519,7 @@ func TestConnectSupportsJSONCAndPlatformZedPaths(t *testing.T) {
 		if err := runConnectWithOptions(context.Background(), projectRoot, "/tmp/rhizome", "", false, cliadapter.ConnectOptions{
 			Target: "gemini",
 		}, os.UserHomeDir, &stdout, io.Discard); err != nil {
+			skipUnavailableWindowsAudit(t, err)
 			t.Fatalf("runConnect(gemini comment-only) error = %v", err)
 		}
 		geminiCfg := readJSONMap(t, geminiPath)

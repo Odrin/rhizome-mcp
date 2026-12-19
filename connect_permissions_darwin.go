@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"syscall"
@@ -13,18 +14,43 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func createPrivateConfigTemp(dir string) (*os.File, error) {
-	temp, err := os.CreateTemp(dir, ".rhizome-config-*")
-	if err != nil {
-		return nil, err
+func createPrivateConfigTemp(dir string, _ bool) (*os.File, error) {
+	var security [44]byte
+	binary.LittleEndian.PutUint32(security[0:4], 0x012cc16d)
+	binary.LittleEndian.PutUint32(security[40:44], 1<<17)
+	for range 10 {
+		path, err := newConfigTempPath(dir)
+		if err != nil {
+			return nil, err
+		}
+		name, err := unix.BytePtrFromString(path)
+		if err != nil {
+			return nil, err
+		}
+		none := uintptr(^uint32(0) - 100)
+		fd, _, errno := syscall.Syscall6(unix.SYS_OPEN_EXTENDED, uintptr(unsafe.Pointer(name)),
+			uintptr(unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC),
+			none, none, 0, uintptr(unsafe.Pointer(&security[0])))
+		if errors.Is(errno, unix.EEXIST) {
+			continue
+		}
+		if errno != 0 {
+			return nil, fmt.Errorf("create config staging file: %w", errno)
+		}
+		return os.NewFile(fd, path), nil
 	}
-	if err := writeDarwinSecurity(temp, []byte{8, 0, 0, 0, 0, 0, 0, 0}); err != nil {
-		return nil, cleanupPrivateConfigTemp(temp, err)
+	return nil, errors.New("could not create a unique config staging file")
+}
+
+func removeOpenConfigTemp(temp *os.File) error {
+	if err := os.Remove(temp.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove temporary config file: %w", err)
 	}
-	if err := temp.Chmod(0o600); err != nil {
-		return nil, cleanupPrivateConfigTemp(temp, err)
-	}
-	return temp, nil
+	return nil
+}
+
+func setNewConfigSecurity(temp *os.File) error {
+	return temp.Chmod(0o600)
 }
 
 func captureConfigSecurity(file *os.File) (func(*os.File) error, error) {
@@ -59,8 +85,12 @@ func captureConfigSecurity(file *os.File) (func(*os.File) error, error) {
 				return err
 			}
 		}
-		if err := temp.Chmod(info.Mode().Perm()); err != nil {
+		currentOwnership, err := readDarwinOwnership(temp)
+		if err != nil {
 			return err
+		}
+		if !bytes.Equal(ownership, currentOwnership) {
+			return fmt.Errorf("cannot preserve config owner and group identities")
 		}
 		if err := writeDarwinSecurity(temp, security); err != nil {
 			return err
@@ -72,12 +102,15 @@ func captureConfigSecurity(file *os.File) (func(*os.File) error, error) {
 		if !bytes.Equal(security, currentSecurity) {
 			return fmt.Errorf("cannot preserve config access-control list")
 		}
-		currentOwnership, err := readDarwinOwnership(temp)
+		if err := temp.Chmod(info.Mode().Perm()); err != nil {
+			return err
+		}
+		currentSecurity, err = readDarwinSecurity(temp)
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(ownership, currentOwnership) {
-			return fmt.Errorf("cannot preserve config owner and group identities")
+		if !bytes.Equal(security, currentSecurity) {
+			return fmt.Errorf("config access-control list changed during permission update")
 		}
 		return nil
 	}, nil
