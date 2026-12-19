@@ -402,11 +402,11 @@ can have approval and request cursors that differ. A future approval cursor
 is carried with a positive `future_cursor_offset`, measured from the full
 source event head; import adds that offset to the destination event head
 after replay. Its implied source head must be nonnegative, at least every
-retained event ID, and the same for all future offsets. Dry-run rejects
-approvals beyond that head without an offset, requests beyond that head
-unless both request stale markers are present,
-and offsets that cannot fit even in an empty destination after replay;
-import fails atomically if the actual destination head would cause overflow.
+retained `events` and `review_events` ID, and the same for all future
+offsets. Dry-run rejects approvals beyond that head without an offset,
+requests beyond that head unless both request stale markers are present,
+and offsets that cannot fit even in an empty destination after replay.
+Import fails atomically if the actual destination head would cause overflow.
 Versions 1 through 3 reject these approval fields.
 
 Export uses version 4 when any included review request or its approval is

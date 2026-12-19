@@ -2265,6 +2265,11 @@ func validateLogicalGates(
 			maxSourceEventID = event.SourceID
 		}
 	}
+	for _, event := range document.ReviewEvents {
+		if event.SourceID > maxSourceEventID {
+			maxSourceEventID = event.SourceID
+		}
+	}
 	var futureSourceHead int64
 	hasFutureSourceHead := false
 	approvalPurposes := make(map[string]struct{}, len(gates.ReviewApprovals))

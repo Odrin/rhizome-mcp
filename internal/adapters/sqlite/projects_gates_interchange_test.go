@@ -270,6 +270,42 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 						}
 					})
 				}
+				for _, tc := range []struct {
+					name     string
+					sourceID int64
+					valid    bool
+				}{
+					{name: "typed event beyond inferred head", sourceID: 2},
+					{name: "typed event at inferred head", sourceID: 1, valid: true},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						mutated := plan.Document
+						mutated.ReviewEvents = []domain.LogicalReviewEvent{{
+							SourceID:  tc.sourceID,
+							RequestID: requestID,
+							TargetID:  targetID,
+							EventType: string(domain.ReviewEventTypeRequested),
+							Payload:   json.RawMessage(`{}`),
+							CreatedAt: now.UTC().Format(time.RFC3339Nano),
+						}}
+						payload, err := json.Marshal(mutated)
+						if err != nil {
+							t.Fatal(err)
+						}
+						_, err = domain.ParseLogicalProjectImportPlan(payload)
+						if tc.valid {
+							if err != nil {
+								t.Fatalf("valid typed event position rejected: %v", err)
+							}
+							return
+						}
+						var domainErr *domain.Error
+						if !errors.As(err, &domainErr) || domainErr.Code != domain.CodeInvalidArgument || len(domainErr.Details) != 1 ||
+							domainErr.Details[0].Code != "INVALID" || domainErr.Details[0].Field != "$.extensions.gates.review_approvals[0].future_cursor_offset" {
+							t.Fatalf("typed event position validation error = %#v", err)
+						}
+					})
+				}
 				gates.ReviewApprovals[0].FutureCursorOffset = math.MaxInt64
 				overflowPayload, err := json.Marshal(gates)
 				if err != nil {
