@@ -198,6 +198,11 @@ func TestReviewReadsRejectCorruptStoredFields(t *testing.T) {
 		{"request artifacts", "review_requests", "artifact_ids_json", "{}"},
 		{"target artifacts", "review_targets", "artifact_ids_json", "{}"},
 		{"target purposes", "review_targets", "purposes_json", "[1]"},
+		{"request null purpose", "review_requests", "purposes_json", "[null]"},
+		{"target null purpose", "review_targets", "purposes_json", "[null]"},
+		{"request blank purpose", "review_requests", "purposes_json", `[""]`},
+		{"request duplicate purposes", "review_requests", "purposes_json", `["security","security"]`},
+		{"target unnormalized purpose", "review_targets", "purposes_json", `[" security "]`},
 		{"request timestamp", "review_requests", "created_at", "invalid"},
 		{"target timestamp", "review_targets", "created_at", "invalid"},
 	} {
@@ -232,6 +237,14 @@ func TestReviewReadsRejectCorruptStoredFields(t *testing.T) {
 				if !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
 					t.Errorf("ListReviewRequests() error = %v, want STORAGE_CORRUPT", err)
 				}
+			}
+			attemptID := fixture.newID(t)
+			_, err = fixture.repository.ClaimReviewRequest(fixture.ctx, ports.ReviewMutationCommand{
+				RequestID: created.Request.ID, ExpectedVersion: created.Request.Version,
+				ActiveAttemptID: &attemptID, OccurredAt: time.Date(2026, 7, 17, 12, 1, 0, 0, time.UTC),
+			})
+			if !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+				t.Errorf("ClaimReviewRequest() error = %v, want STORAGE_CORRUPT", err)
 			}
 		})
 	}

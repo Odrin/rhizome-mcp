@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	cryptorand "crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -114,6 +115,111 @@ func TestLogicalProjectExportRejectsNullReviewArtifactElements(t *testing.T) {
 			}
 			if _, err := domain.ParseLogicalProjectImportPlan(encoded); err != nil {
 				t.Fatalf("reimport legacy null artifact list: %v", err)
+			}
+		})
+	}
+}
+
+func TestLogicalProjectExportRejectsInconsistentReviewTargets(t *testing.T) {
+	for _, field := range []string{"issue_id", "issue_version", "latest_event_id", "artifact_ids_json", "missing"} {
+		t.Run(field, func(t *testing.T) {
+			fixture := newAttemptTestFixture(t, "export-inconsistent-review")
+			defer fixture.close()
+			issue := createAttemptIssue(t, fixture, "review issue", domain.StatusReview)
+			other := createAttemptIssue(t, fixture, "other issue", domain.StatusReady)
+			reviews, err := sqlite.NewReviewRepository(fixture.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := reviews.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+				RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issue.ID,
+				TargetIssueVersion: issue.Issue.Version, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
+				Purposes: []string{"implementation"}, OccurredAt: fixture.clock.Now(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if field == "missing" {
+				raw, err := sql.Open("sqlite", fixture.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer raw.Close()
+				conn, err := raw.Conn(fixture.ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				if _, err := conn.ExecContext(fixture.ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := conn.ExecContext(fixture.ctx, `DELETE FROM review_targets WHERE id = ?`, created.Target.ID); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				var value any
+				switch field {
+				case "issue_id":
+					value = other.ID
+				case "issue_version":
+					value = created.Target.IssueVersion + 1
+				case "latest_event_id":
+					value = created.Target.LatestEventID + 1
+				case "artifact_ids_json":
+					value = `["artifact"]`
+				}
+				if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+					_, err := tx.ExecContext(ctx, `UPDATE review_targets SET `+field+` = ? WHERE id = ?`, value, created.Target.ID)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			repository, err := sqlite.NewProjectRepository(fixture.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := repository.ExportLogicalProject(fixture.ctx); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+				t.Fatalf("ExportLogicalProject() error = %v, want STORAGE_CORRUPT", err)
+			}
+		})
+	}
+}
+
+func TestLogicalProjectExportRejectsInvalidReviewPurposes(t *testing.T) {
+	for _, table := range []string{"review_targets", "review_requests"} {
+		t.Run(table, func(t *testing.T) {
+			fixture := newAttemptTestFixture(t, "export-invalid-review-purpose")
+			defer fixture.close()
+			issue := createAttemptIssue(t, fixture, "review issue", domain.StatusReview)
+			reviews, err := sqlite.NewReviewRepository(fixture.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := reviews.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+				RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issue.ID,
+				TargetIssueVersion: issue.Issue.Version, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
+				Purposes: []string{"implementation"}, OccurredAt: fixture.clock.Now(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := created.Request.ID
+			if table == "review_targets" {
+				id = created.Target.ID
+			}
+			if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+				_, err := tx.ExecContext(ctx, `UPDATE `+table+` SET purposes_json = '[""]' WHERE id = ?`, id)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			repository, err := sqlite.NewProjectRepository(fixture.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := repository.ExportLogicalProject(fixture.ctx); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+				t.Fatalf("ExportLogicalProject() error = %v, want STORAGE_CORRUPT", err)
 			}
 		})
 	}

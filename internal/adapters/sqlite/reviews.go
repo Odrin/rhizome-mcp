@@ -1485,11 +1485,25 @@ func unmarshalReviewPurposes(data []byte) ([]string, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
-	var purposes []string
-	if err := json.Unmarshal(data, &purposes); err != nil {
+	purposes, err := unmarshalArtifactIDs(data)
+	if err != nil {
 		return nil, domain.WrapError(err, domain.CodeStorageCorrupt, "stored review purposes are invalid", false)
 	}
+	if err := validateStoredReviewPurposes(purposes); err != nil {
+		return nil, err
+	}
 	return purposes, nil
+}
+
+func validateStoredReviewPurposes(purposes []string) error {
+	normalized, err := domain.ValidateReviewPurposes(purposes)
+	if err != nil {
+		return domain.WrapError(err, domain.CodeStorageCorrupt, "stored review purposes are invalid", false)
+	}
+	if !slices.Equal(purposes, normalized) {
+		return domain.NewError(domain.CodeStorageCorrupt, "stored review purposes are not normalized", false)
+	}
+	return nil
 }
 
 func marshalReviewPurposes(purposes []string) ([]byte, error) {

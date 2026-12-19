@@ -202,6 +202,25 @@ func (repository *ProjectRepository) ExportLogicalProject(ctx context.Context) (
 			return err
 		}
 		document.ReviewRequests = reviewRequests
+		targets := make(map[string]domain.LogicalReviewTarget, len(reviewTargets))
+		for _, target := range reviewTargets {
+			targets[target.ID] = target
+		}
+		for _, request := range reviewRequests {
+			target, ok := targets[request.TargetID]
+			if !ok {
+				return domain.NewError(domain.CodeStorageCorrupt, "review request target is missing", false)
+			}
+			if err := validateReviewTarget(domain.ReviewRequest{
+				TargetID: request.TargetID, IssueID: request.IssueID, TargetIssueVersion: request.TargetIssueVersion,
+				TargetEventID: request.TargetEventID, ArtifactIDs: request.ArtifactIDs,
+			}, domain.ReviewTarget{
+				ID: target.ID, IssueID: target.IssueID, IssueVersion: target.IssueVersion,
+				LatestEventID: target.LatestEventID, ArtifactIDs: target.ArtifactIDs,
+			}); err != nil {
+				return err
+			}
+		}
 		if latest.After(exportedAt) {
 			exportedAt = latest
 		}
@@ -1782,6 +1801,9 @@ func readLogicalReviewTargets(ctx context.Context, query Queryer) ([]domain.Logi
 		if err != nil {
 			return nil, time.Time{}, err
 		}
+		if err := validateStoredReviewPurposes(purposes); err != nil {
+			return nil, time.Time{}, corruptLogicalProjectField(err, "purposes", "INVALID_VALUE")
+		}
 		targets = append(targets, domain.LogicalReviewTarget{
 			ID:            id,
 			IssueID:       issueID,
@@ -1844,6 +1866,9 @@ func readLogicalReviewRequests(ctx context.Context, query Queryer) ([]domain.Log
 		purposes, err := parseLogicalStringArray("purposes", purposesJSON)
 		if err != nil {
 			return nil, time.Time{}, err
+		}
+		if err := validateStoredReviewPurposes(purposes); err != nil {
+			return nil, time.Time{}, corruptLogicalProjectField(err, "purposes", "INVALID_VALUE")
 		}
 		request := domain.LogicalReviewRequest{
 			ID:                 id,
