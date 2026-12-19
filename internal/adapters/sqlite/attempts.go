@@ -1337,8 +1337,8 @@ func (repository *AttemptRepository) FinishAttempt(ctx context.Context, command 
 				if err != nil {
 					return err
 				}
-				if parsedTarget.IssueID != reviewRequest.IssueID || parsedTarget.IssueVersion != reviewRequest.TargetIssueVersion || parsedTarget.LatestEventID != reviewRequest.TargetEventID {
-					return domain.NewError(domain.CodeStorageCorrupt, "review request does not match its frozen target", false)
+				if err := validateReviewTarget(*reviewRequest, parsedTarget); err != nil {
+					return err
 				}
 				// The same predicate get/list, claim, and release apply, in
 				// this transaction: completion asked the question with its
@@ -1673,14 +1673,17 @@ func (repository *AttemptRepository) ForceReleaseAttempt(ctx context.Context, co
 // automatically whenever it starts a review attempt. No-op (returns nil,
 // nil) when no open request exists for the issue.
 func bindOpenReviewRequestForAttempt(ctx context.Context, tx Executor, issueID, attemptID string, sessionID *string, now time.Time) error {
-	var requestID, targetID string
-	var version, targetIssueVersion, targetEventID int64
-	err := tx.QueryRowContext(ctx, `SELECT id, target_id, version, target_issue_version, target_event_id FROM review_requests
+	var requestID string
+	err := tx.QueryRowContext(ctx, `SELECT id FROM review_requests
 		WHERE issue_id = ? AND status = 'open' ORDER BY created_at DESC, id DESC LIMIT 1`, issueID).
-		Scan(&requestID, &targetID, &version, &targetIssueVersion, &targetEventID)
+		Scan(&requestID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	request, _, err := loadReviewRequestAndTarget(ctx, tx, requestID)
 	if err != nil {
 		return err
 	}
@@ -1689,7 +1692,7 @@ func bindOpenReviewRequestForAttempt(ctx context.Context, tx Executor, issueID, 
 	// it anyway would spend a reviewer on work that can only fail at finish,
 	// and superseding it here would let the unbound attempt approve the issue
 	// with no request at all (ISSUE-188).
-	stale, err := reviewTargetStale(ctx, tx, issueID, targetIssueVersion, targetEventID)
+	stale, err := reviewTargetStale(ctx, tx, issueID, request.TargetIssueVersion, request.TargetEventID)
 	if err != nil {
 		return err
 	}
@@ -1698,7 +1701,7 @@ func bindOpenReviewRequestForAttempt(ctx context.Context, tx Executor, issueID, 
 	}
 	claimedAt := formatStorageTime(now)
 	res, err := tx.ExecContext(ctx, `UPDATE review_requests SET status = 'claimed', active_attempt_id = ?, resolved_at = NULL, version = version + 1
-		WHERE id = ? AND version = ? AND status = 'open'`, attemptID, requestID, version)
+		WHERE id = ? AND version = ? AND status = 'open'`, attemptID, requestID, request.Version)
 	if err != nil {
 		return err
 	}
@@ -1710,7 +1713,7 @@ func bindOpenReviewRequestForAttempt(ctx context.Context, tx Executor, issueID, 
 		return domain.NewError(domain.CodeStorageCorrupt, "review request claim-time binding lost a race inside its own write transaction", false)
 	}
 	return appendReviewEvent(ctx, tx, issueID, "review_claimed", sessionID, &attemptID,
-		payloadForReviewEvent(requestID, targetID, &attemptID, nil, nil), claimedAt)
+		payloadForReviewEvent(requestID, request.TargetID, &attemptID, nil, nil), claimedAt)
 }
 
 // reviewedWorkChangedSince reports whether issueID's own work changed after

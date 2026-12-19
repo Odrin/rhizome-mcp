@@ -638,7 +638,7 @@ func TestReviewAttemptRejectsCorruptTargetWithoutCompleting(t *testing.T) {
 }
 
 func TestReviewAttemptRejectsMismatchedTarget(t *testing.T) {
-	for _, field := range []string{"issue_id", "issue_version", "latest_event_id"} {
+	for _, field := range []string{"issue_id", "issue_version", "latest_event_id", "artifact_ids_json"} {
 		t.Run(field, func(t *testing.T) {
 			fixture := newAttemptTestFixture(t, "review-target-mismatch")
 			defer fixture.close()
@@ -655,7 +655,7 @@ func TestReviewAttemptRejectsMismatchedTarget(t *testing.T) {
 			created, err := repository.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
 				RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issue.ID,
 				TargetIssueVersion: issue.Issue.Version, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
-				Purposes: []string{"implementation"}, OccurredAt: fixture.clock.Now(),
+				ArtifactIDs: []string{"artifact"}, Purposes: []string{"implementation"}, OccurredAt: fixture.clock.Now(),
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -674,6 +674,8 @@ func TestReviewAttemptRejectsMismatchedTarget(t *testing.T) {
 				value = created.Target.IssueVersion + 1
 			case "latest_event_id":
 				value = created.Target.LatestEventID + 1
+			case "artifact_ids_json":
+				value = "null"
 			}
 			if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
 				_, err := tx.ExecContext(ctx, `UPDATE review_targets SET `+field+` = ? WHERE id = ?`, value, created.Target.ID)

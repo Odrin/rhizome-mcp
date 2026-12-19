@@ -161,7 +161,7 @@ func (repository *ReviewRepository) CreateReviewRequest(ctx context.Context, com
 		}
 		if activeRequest != nil {
 			if sameArtifactIDs(activeRequest.ArtifactIDs, command.ArtifactIDs) && sameSupersedesID(activeRequest.SupersedesID, command.SupersedesID) && activeRequest.TargetIssueVersion == command.TargetIssueVersion && activeRequest.TargetEventID == command.TargetEventID && activeRequest.IssueID == command.IssueID && samePurposes(activeRequest.Purposes, command.Purposes) {
-				_, target, err := repository.loadRequestForMutation(ctx, tx, activeRequest.ID)
+				_, target, err := loadReviewRequestAndTarget(ctx, tx, activeRequest.ID)
 				if err != nil {
 					return err
 				}
@@ -257,7 +257,7 @@ func (repository *ReviewRepository) GetReviewRequest(ctx context.Context, reques
 	var stale bool
 	err := repository.db.readSnapshot(ctx, func(ctx context.Context, queryer Queryer) error {
 		var err error
-		request, target, err = repository.loadRequestForMutation(ctx, queryer, requestID)
+		request, target, err = loadReviewRequestAndTarget(ctx, queryer, requestID)
 		if err != nil {
 			return err
 		}
@@ -364,31 +364,53 @@ func batchReviewTargetStaleness(ctx context.Context, queryer Queryer, items []do
 	}
 	values := make([]string, len(items))
 	args := make([]any, 0, len(items)*4)
+	requests := make(map[string]domain.ReviewRequest, len(items))
 	for index, request := range items {
 		values[index] = "(?, ?, ?, ?)"
 		args = append(args, request.ID, request.IssueID, request.TargetIssueVersion, request.TargetEventID)
+		requests[request.ID] = request
 	}
 	rows, err := queryer.QueryContext(ctx, `WITH page(id, issue_id, target_version, event_id) AS (VALUES `+strings.Join(values, ",")+`)
-		SELECT page.id, issues.id IS NULL, `+reviewTargetStalenessSQL("page.issue_id", "page.target_version", "page.event_id")+`
-		FROM page LEFT JOIN issues ON issues.id = page.issue_id`, args...)
+		SELECT page.id, issues.id IS NULL, `+reviewTargetStalenessSQL("page.issue_id", "page.target_version", "page.event_id")+`,
+			`+reviewTargetColumnsQualified+`
+		FROM page LEFT JOIN issues ON issues.id = page.issue_id
+		JOIN review_requests ON review_requests.id = page.id
+		JOIN review_targets ON review_targets.id = review_requests.target_id`, args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	seen := 0
 	for rows.Next() {
 		var id string
 		var missing, stale bool
-		if err := rows.Scan(&id, &missing, &stale); err != nil {
+		var row reviewTargetRow
+		if err := rows.Scan(&id, &missing, &stale, &row.ID, &row.IssueID, &row.IssueVersion,
+			&row.LatestEventID, &row.ArtifactIDsJSON, &row.PurposesJSON, &row.Version, &row.CreatedAtText); err != nil {
 			return err
 		}
 		if missing {
 			return domain.NewError(domain.CodeIssueNotFound, "issue not found", false)
 		}
+		target, err := reviewTargetFromRow(row)
+		if err != nil {
+			return err
+		}
+		if err := validateReviewTarget(requests[id], target); err != nil {
+			return err
+		}
+		seen++
 		if stale {
 			staleTargets[id] = true
 		}
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if seen != len(items) {
+		return domain.NewError(domain.CodeStorageCorrupt, "review request target is missing", false)
+	}
+	return nil
 }
 
 func reviewTargetStalenessSQL(issueID, version, eventID string) string {
@@ -412,7 +434,7 @@ func (repository *ReviewRepository) CancelReviewRequest(ctx context.Context, com
 	var result ports.ReviewMutationResult
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.ReviewMutationResult{}
-		request, target, err := repository.loadRequestForMutation(ctx, tx, command.RequestID)
+		request, target, err := loadReviewRequestAndTarget(ctx, tx, command.RequestID)
 		if err != nil {
 			return err
 		}
@@ -549,7 +571,7 @@ func (repository *ReviewRepository) ReplaceReviewRequest(ctx context.Context, co
 			}
 		}
 
-		predecessor, _, err := repository.loadRequestForMutation(ctx, tx, command.PredecessorRequestID)
+		predecessor, _, err := loadReviewRequestAndTarget(ctx, tx, command.PredecessorRequestID)
 		if err != nil {
 			return err
 		}
@@ -721,7 +743,7 @@ func (repository *ReviewRepository) ClaimReviewRequest(ctx context.Context, comm
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.ReviewMutationResult{}
 		staleReviewTargetErr = nil
-		request, target, err := repository.loadRequestForMutation(ctx, tx, command.RequestID)
+		request, target, err := loadReviewRequestAndTarget(ctx, tx, command.RequestID)
 		if err != nil {
 			return err
 		}
@@ -1045,7 +1067,7 @@ func (repository *ReviewRepository) loadActiveRequestForIssueVersion(ctx context
 	return &request, nil
 }
 
-func (repository *ReviewRepository) loadRequestForMutation(ctx context.Context, queryer Queryer, requestID string) (domain.ReviewRequest, domain.ReviewTarget, error) {
+func loadReviewRequestAndTarget(ctx context.Context, queryer Queryer, requestID string) (domain.ReviewRequest, domain.ReviewTarget, error) {
 	row := queryer.QueryRowContext(ctx, `SELECT `+reviewRequestColumnsQualified+`,
         `+reviewTargetColumnsQualified+`
         FROM review_requests
@@ -1058,12 +1080,24 @@ func (repository *ReviewRepository) loadRequestForMutation(ctx context.Context, 
 		}
 		return domain.ReviewRequest{}, domain.ReviewTarget{}, err
 	}
+	if err := validateReviewTarget(request, target); err != nil {
+		return domain.ReviewRequest{}, domain.ReviewTarget{}, err
+	}
 	return request, target, nil
+}
+
+func validateReviewTarget(request domain.ReviewRequest, target domain.ReviewTarget) error {
+	if target.ID != request.TargetID || target.IssueID != request.IssueID ||
+		target.IssueVersion != request.TargetIssueVersion || target.LatestEventID != request.TargetEventID ||
+		!sameArtifactIDs(target.ArtifactIDs, request.ArtifactIDs) {
+		return domain.NewError(domain.CodeStorageCorrupt, "review request does not match its frozen target", false)
+	}
+	return nil
 }
 
 // scanReviewRequestAndTargetRow scans one row shaped like
 // reviewRequestColumnsQualified followed by reviewTargetColumnsQualified --
-// the LEFT JOIN loadRequestForMutation runs to load a request with its
+// the LEFT JOIN loadReviewRequestAndTarget runs to load a request with its
 // target in one round trip.
 func scanReviewRequestAndTargetRow(row scanner) (domain.ReviewRequest, domain.ReviewTarget, error) {
 	var request domain.ReviewRequest

@@ -236,6 +236,113 @@ func TestReviewReadsRejectCorruptStoredFields(t *testing.T) {
 	}
 }
 
+func TestReviewRejectsMismatchedTargetBeforeClaim(t *testing.T) {
+	for _, field := range []string{"issue_id", "issue_version", "latest_event_id", "artifact_ids_json"} {
+		t.Run(field, func(t *testing.T) {
+			fixture := newAttemptTestFixture(t, "review-target-before-claim")
+			defer fixture.close()
+			issue := createAttemptIssue(t, fixture, "reviewed issue", domain.StatusReview)
+			otherIssue := createAttemptIssue(t, fixture, "other issue", domain.StatusReady)
+			repository, err := sqlite.NewReviewRepository(fixture.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			command := ports.CreateReviewRequestCommand{
+				RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issue.ID,
+				TargetIssueVersion: issue.Issue.Version, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
+				ArtifactIDs: []string{"artifact"}, Purposes: []string{"implementation"}, OccurredAt: fixture.clock.Now(),
+			}
+			created, err := repository.CreateReviewRequest(fixture.ctx, command)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var value any
+			switch field {
+			case "issue_id":
+				value = otherIssue.ID
+			case "issue_version":
+				value = created.Target.IssueVersion + 1
+			case "latest_event_id":
+				value = created.Target.LatestEventID + 1
+			case "artifact_ids_json":
+				value = "null"
+			}
+			if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+				_, err := tx.ExecContext(ctx, `UPDATE review_targets SET `+field+` = ? WHERE id = ?`, value, created.Target.ID)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			checkCorrupt := func(operation string, err error) {
+				t.Helper()
+				if !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+					t.Errorf("%s error = %v, want STORAGE_CORRUPT", operation, err)
+				}
+			}
+			_, err = repository.GetReviewRequest(fixture.ctx, created.Request.ID)
+			checkCorrupt("GetReviewRequest", err)
+			_, err = repository.CreateReviewRequest(fixture.ctx, command)
+			checkCorrupt("duplicate CreateReviewRequest", err)
+			_, err = repository.ListReviewRequests(fixture.ctx, ports.ListReviewRequestsQuery{Limit: 10})
+			checkCorrupt("ListReviewRequests", err)
+			claimable := true
+			page, err := repository.ListReviewRequests(fixture.ctx, ports.ListReviewRequestsQuery{Limit: 10, Claimable: &claimable})
+			if err == nil && len(page.Items) != 0 {
+				t.Errorf("claimable list advertised mismatched target: %+v", page.Items)
+			} else if err != nil {
+				checkCorrupt("claimable ListReviewRequests", err)
+			}
+			attemptID := fixture.newID(t)
+			_, err = repository.ClaimReviewRequest(fixture.ctx, ports.ReviewMutationCommand{
+				RequestID: created.Request.ID, ExpectedVersion: created.Request.Version,
+				ActiveAttemptID: &attemptID, OccurredAt: fixture.clock.Now(),
+			})
+			checkCorrupt("ClaimReviewRequest", err)
+			_, err = fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+			checkCorrupt("ClaimIssue", err)
+		})
+	}
+}
+
+func TestReviewAcceptsLegacyNullEmptyArtifacts(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "review-legacy-null-artifacts")
+	defer fixture.close()
+	issue := createAttemptIssue(t, fixture, "legacy review", domain.StatusReview)
+	repository, err := sqlite.NewReviewRepository(fixture.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := repository.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+		RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issue.ID,
+		TargetIssueVersion: issue.Issue.Version, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
+		Purposes: []string{"implementation"}, OccurredAt: fixture.clock.Now(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE review_targets SET artifact_ids_json = 'null' WHERE id = ?`, created.Target.ID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE review_requests SET artifact_ids_json = 'null' WHERE id = ?`, created.Request.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.GetReviewRequest(fixture.ctx, created.Request.ID); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := finishInput(claim, domain.AttemptOutcomeCompleted)
+	input.ReviewOutcome = reviewPointer(domain.ReviewOutcomeApproved)
+	if _, err := fixture.attempts.FinishAttempt(fixture.ctx, input); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReviewRepositoryLifecycleCreatesEventsAndOutcome(t *testing.T) {
 	fixture := newReviewFixture(t, "review-lifecycle")
 	defer fixture.close()
