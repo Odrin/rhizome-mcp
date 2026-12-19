@@ -396,7 +396,9 @@ compare-and-swap: concurrent writers must coordinate. If the parent is
 renamed during the transaction, publication remains in the pinned
 directory.
 
-On Windows, updates to existing files require an enabled security privilege
+On Windows, new configs must be owned by the current user and have a
+protected DACL granting full access only to that user. Updates to existing
+files require an enabled security privilege
 to inspect audit ACLs; encrypted files, files with audit entries, and
 encrypted staging for an unencrypted source are rejected. Files with named
 data streams are rejected. Existing files must be owned by the current user

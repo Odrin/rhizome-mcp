@@ -34,14 +34,6 @@ func currentWindowsUserSID() (*windows.SID, error) {
 	return user.User.Sid, nil
 }
 
-func privateWindowsDescriptor() (*windows.SECURITY_DESCRIPTOR, error) {
-	user, err := currentWindowsUserSID()
-	if err != nil {
-		return nil, err
-	}
-	return windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + user.String() + ")")
-}
-
 func validateWindowsPrivateConfigDACL(descriptor *windows.SECURITY_DESCRIPTOR, user *windows.SID) error {
 	if descriptor == nil || user == nil || !user.IsValid() {
 		return errors.New("config security descriptor or current user is unavailable")
@@ -75,8 +67,40 @@ func validateWindowsPrivateConfigDACL(descriptor *windows.SECURITY_DESCRIPTOR, u
 	return nil
 }
 
+func validateNewWindowsConfigDACL(descriptor *windows.SECURITY_DESCRIPTOR, user *windows.SID) error {
+	if err := validateWindowsPrivateConfigDACL(descriptor, user); err != nil {
+		return err
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		return err
+	}
+	// Windows can add auto-inheritance metadata to the descriptor. Verify
+	// the single explicit full-access ACE, not its SDDL serialization.
+	if dacl.AceCount != 1 {
+		return errors.New("new config must have exactly one access-control entry")
+	}
+	var ace *windows.ACCESS_ALLOWED_ACE
+	if err := windows.GetAce(dacl, 0, &ace); err != nil {
+		return err
+	}
+	const fileAllAccess = windows.STANDARD_RIGHTS_REQUIRED | windows.SYNCHRONIZE | 0x1ff // FILE_ALL_ACCESS
+	matches := ace != nil && ace.Header.AceType == windows.ACCESS_ALLOWED_ACE_TYPE &&
+		ace.Header.AceFlags == 0 && ace.Mask == fileAllAccess &&
+		(*windows.SID)(unsafe.Add(unsafe.Pointer(ace), unsafe.Offsetof(ace.SidStart))).Equals(user)
+	runtime.KeepAlive(descriptor)
+	if !matches {
+		return errors.New("new config must grant full access only to the current user")
+	}
+	return nil
+}
+
 func setNewConfigSecurity(temp *os.File) error {
-	expected, err := privateWindowsDescriptor()
+	user, err := currentWindowsUserSID()
+	if err != nil {
+		return err
+	}
+	expected, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + user.String() + ")")
 	if err != nil {
 		return err
 	}
@@ -88,14 +112,12 @@ func setNewConfigSecurity(temp *os.File) error {
 		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
 		return err
 	}
-	actual, err := windows.GetSecurityInfo(windows.Handle(temp.Fd()), windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	actual, err := windows.GetSecurityInfo(windows.Handle(temp.Fd()), windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return err
 	}
-	if actual == nil || expected.String() == "" || actual.String() != expected.String() {
-		return errors.New("new config does not have a private access-control list")
-	}
-	return nil
+	return validateNewWindowsConfigDACL(actual, user)
 }
 
 func captureConfigSecurity(file *os.File) (configSecurity, error) {

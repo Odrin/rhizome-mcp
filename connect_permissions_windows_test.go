@@ -154,6 +154,37 @@ func TestWindowsPrivateConfigDACL(t *testing.T) {
 	}
 }
 
+func TestNewWindowsConfigDACLChecksAccessNotSDDL(t *testing.T) {
+	user, err := currentWindowsUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := "O:" + user.String()
+	full := "(A;;FA;;;" + user.String() + ")"
+	for _, tc := range []struct {
+		name    string
+		sddl    string
+		wantErr bool
+	}{
+		{"protected with auto-inheritance metadata", owner + "D:PAI" + full, false},
+		{"unprotected", owner + "D:AI" + full, true},
+		{"inherited grant", owner + "D:P(A;ID;FA;;;" + user.String() + ")", true},
+		{"read only", owner + "D:P(A;;FR;;;" + user.String() + ")", true},
+		{"owner rights alias", owner + "D:P(A;;FA;;;OW)", true},
+		{"shared", owner + "D:P" + full + "(A;;FR;;;WD)", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			descriptor, err := windows.SecurityDescriptorFromString(tc.sddl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := validateNewWindowsConfigDACL(descriptor, user); (err != nil) != tc.wantErr {
+				t.Fatalf("new config DACL validation = %v, want error %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func setWindowsTestConfigDACL(t *testing.T, path, sddl string, protected bool) {
 	t.Helper()
 	user, err := currentWindowsUserSID()
@@ -332,6 +363,14 @@ func TestWindowsPrivateStagingCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	closed := false
+	defer func() {
+		if !closed {
+			if err := stage.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
 	path := filepath.Join(dir.path, stage.fileName)
 	if _, err := stage.file.WriteString("private"); err != nil {
 		t.Fatal(err)
@@ -349,9 +388,9 @@ func TestWindowsPrivateStagingCleanup(t *testing.T) {
 	if !errors.Is(err, os.ErrPermission) && !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
 		t.Fatalf("open staging file after ACL restoration: %v", err)
 	}
-	closeErr := stage.Close()
-	if closeErr != nil {
-		t.Fatalf("remove staging: %v", closeErr)
+	closed = true
+	if err := stage.Close(); err != nil {
+		t.Fatalf("remove staging: %v", err)
 	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("staging file remains after cleanup: %v", err)
@@ -784,19 +823,16 @@ func TestConnectNewWindowsConfigHasPrivateACL(t *testing.T) {
 	if err := mergeAndWriteJSONConfig(path, config, "mcpServers", "rhizome-mcp"); err != nil {
 		t.Fatal(err)
 	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	user, err := currentWindowsUserSID()
 	if err != nil {
 		t.Fatal(err)
 	}
-	expected, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + user.User.Sid.String() + ")")
+	actual, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		t.Fatal(err)
 	}
-	actual, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if expected.String() == "" || actual.String() != expected.String() {
-		t.Fatalf("new config ACL is not private: %q; want %q", actual, expected)
+	if err := validateNewWindowsConfigDACL(actual, user); err != nil {
+		t.Fatalf("published config ACL is not private: %v", err)
 	}
 }
