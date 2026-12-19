@@ -744,11 +744,19 @@ func TestReviewAttemptRejectsRequestBoundToAnotherIssue(t *testing.T) {
 	if _, err := fixture.attempts.FinishAttempt(fixture.ctx, interrupted); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
 		t.Fatalf("interrupted FinishAttempt() error = %v, want STORAGE_CORRUPT", err)
 	}
+	if _, err := repository.CancelReviewRequest(fixture.ctx, ports.ReviewMutationCommand{
+		RequestID: created.Request.ID, ExpectedVersion: created.Request.Version, OccurredAt: fixture.clock.Now(),
+	}); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+		t.Fatalf("CancelReviewRequest() error = %v, want STORAGE_CORRUPT", err)
+	}
 	var approvals int
+	var attemptStatus, requestStatus string
 	if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
-		return query.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_approvals WHERE request_id = ?`, created.Request.ID).Scan(&approvals)
-	}); err != nil || approvals != 0 {
-		t.Fatalf("approvals = %d, error = %v", approvals, err)
+		return query.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM review_approvals WHERE request_id = ?),
+			(SELECT status FROM work_attempts WHERE id = ?), (SELECT status FROM review_requests WHERE id = ?)`,
+			created.Request.ID, claim.Attempt.ID, created.Request.ID).Scan(&approvals, &attemptStatus, &requestStatus)
+	}); err != nil || approvals != 0 || attemptStatus != "active" || requestStatus != "claimed" {
+		t.Fatalf("approvals=%d attempt=%q request=%q error=%v", approvals, attemptStatus, requestStatus, err)
 	}
 }
 
@@ -1165,6 +1173,52 @@ func TestReviewAttemptForceReleasedReturnsClaimedRequestToOpen(t *testing.T) {
 		t.Fatalf("force-release review attempt: %v", err)
 	}
 	assertReviewRequestReleasedToOpen(t, fixture, issue, reviewRepository, requestID, claim.Attempt.ID)
+}
+
+func TestReviewAttemptReleaseRejectsCorruptTarget(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "review-release-corrupt-target")
+	defer fixture.close()
+	_, claim, _, requestID := claimedReviewFixture(t, fixture, "review force released")
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE review_targets SET artifact_ids_json = '[null]' WHERE id = (SELECT target_id FROM review_requests WHERE id = ?)`, requestID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repository, err := sqlite.NewAttemptRepository(fixture.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ForceReleaseAttempt(fixture.ctx, ports.ForceReleaseAttemptCommand{AttemptID: claim.Attempt.ID, OccurredAt: fixture.clock.Now()}); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+		t.Fatalf("ForceReleaseAttempt() error = %v, want STORAGE_CORRUPT", err)
+	}
+	var status, requestStatus string
+	if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		return query.QueryRowContext(ctx, `SELECT (SELECT status FROM work_attempts WHERE id = ?), (SELECT status FROM review_requests WHERE id = ?)`, claim.Attempt.ID, requestID).Scan(&status, &requestStatus)
+	}); err != nil || status != "active" || requestStatus != "claimed" {
+		t.Fatalf("attempt=%q request=%q error=%v, want active/claimed", status, requestStatus, err)
+	}
+}
+
+func TestCancelReviewRejectsBoundWorkAttempt(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "review-bound-work-attempt")
+	defer fixture.close()
+	_, claim, reviews, requestID := claimedReviewFixture(t, fixture, "review attempt")
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE work_attempts SET kind = 'work' WHERE id = ?`, claim.Attempt.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	request, err := reviews.GetReviewRequest(fixture.ctx, requestID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reviews.CancelReviewRequest(fixture.ctx, ports.ReviewMutationCommand{
+		RequestID: requestID, ExpectedVersion: request.Request.Version, OccurredAt: fixture.clock.Now(),
+	}); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+		t.Fatalf("CancelReviewRequest() error = %v, want STORAGE_CORRUPT", err)
+	}
 }
 
 // ISSUE-189 AC4: auto-binding at claim time binds an open review request

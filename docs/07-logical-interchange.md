@@ -285,7 +285,10 @@ review request freezes at claim time.
 `target_issue_version`, `target_event_id`, `artifact_ids`, `status`,
 `supersedes_id`, `created_at`, and `resolved_at`. `target_id` must reference
 an included `review_targets` record; `supersedes_id`, when present, must
-reference another included `review_requests` record. A request whose status
+reference another included `review_requests` record. A request's issue,
+target issue version, target event position, and ordered artifact IDs must
+match its target. A null artifact list is equivalent to an empty list for
+compatibility with older imports. A request whose status
 is `claimed` -- bound to a currently active review attempt -- is excluded
 the same way an active work attempt is excluded from `attempts`: a claim
 cannot be transferred safely.

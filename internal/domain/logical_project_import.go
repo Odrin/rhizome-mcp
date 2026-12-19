@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1679,6 +1680,7 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 	// Version 2 review entities: only validate when present (always empty for v1).
 	if document.Version >= 2 {
 		reviewTargetIDs := make(map[string]struct{})
+		reviewTargets := make(map[string]LogicalReviewTarget)
 		for index, target := range document.ReviewTargets {
 			path := fmt.Sprintf("$.review_targets[%d]", index)
 			if err := requireNonEmptyString(path+".id", target.ID); err != nil {
@@ -1692,6 +1694,7 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 			}
 			seenIDs[target.ID] = "review_target"
 			reviewTargetIDs[target.ID] = struct{}{}
+			reviewTargets[target.ID] = target
 			if err := validateReference(path+".issue_id", target.IssueID, issueIDs, "issue"); err != nil {
 				return err
 			}
@@ -1772,6 +1775,23 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 				if err := validateNullableUTCTimestamp(path+".resolved_at", *request.ResolvedAt); err != nil {
 					return err
 				}
+			}
+		}
+
+		for index, request := range document.ReviewRequests {
+			target := reviewTargets[request.TargetID]
+			path := fmt.Sprintf("$.review_requests[%d]", index)
+			if request.IssueID != target.IssueID {
+				return invalidArgumentPath(path+".issue_id", "INCONSISTENT_REFERENCE", "must match the review target's issue")
+			}
+			if request.TargetIssueVersion != target.IssueVersion {
+				return invalidArgumentPath(path+".target_issue_version", "INCONSISTENT_REFERENCE", "must match the review target's issue version")
+			}
+			if request.TargetEventID != target.LatestEventID {
+				return invalidArgumentPath(path+".target_event_id", "INCONSISTENT_REFERENCE", "must match the review target's event position")
+			}
+			if !slices.Equal(request.ArtifactIDs, target.ArtifactIDs) {
+				return invalidArgumentPath(path+".artifact_ids", "INCONSISTENT_REFERENCE", "must match the review target's artifacts")
 			}
 		}
 

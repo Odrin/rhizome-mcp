@@ -515,6 +515,63 @@ func TestParseLogicalProjectImportPlanReviewRequestSupersedesGraph(t *testing.T)
 	})
 }
 
+func TestParseLogicalProjectImportPlanRejectsMismatchedReviewTargets(t *testing.T) {
+	for _, field := range []string{"issue_id", "target_issue_version", "target_event_id", "artifact_ids", "artifact_order"} {
+		t.Run(field, func(t *testing.T) {
+			plan, err := domain.ParseLogicalProjectImportPlan(buildGatesDocument(nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			document := plan.Document
+			request := &document.ReviewRequests[0]
+			switch field {
+			case "issue_id":
+				request.IssueID = document.Issues[1].ID
+			case "target_issue_version":
+				request.TargetIssueVersion++
+			case "target_event_id":
+				request.TargetEventID++
+			case "artifact_ids":
+				id := ulid.Make().String()
+				document.Artifacts = append(document.Artifacts, domain.LogicalArtifact{
+					ID: id, IssueID: request.IssueID, Type: "file", URI: "evidence.txt", CreatedAt: document.ExportedAt,
+				})
+				request.ArtifactIDs = []string{id}
+			case "artifact_order":
+				first, second := ulid.Make().String(), ulid.Make().String()
+				document.Artifacts = append(document.Artifacts,
+					domain.LogicalArtifact{ID: first, IssueID: request.IssueID, Type: "file", URI: "first.txt", CreatedAt: document.ExportedAt},
+					domain.LogicalArtifact{ID: second, IssueID: request.IssueID, Type: "file", URI: "second.txt", CreatedAt: document.ExportedAt},
+				)
+				document.ReviewTargets[0].ArtifactIDs = []string{first, second}
+				request.ArtifactIDs = []string{second, first}
+				field = "artifact_ids"
+			}
+			encoded, err := domain.MarshalLogicalProjectDocument(document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = domain.ParseLogicalProjectImportPlan(encoded)
+			assertDetail(t, err, "INCONSISTENT_REFERENCE", "$.review_requests[0]."+field)
+		})
+	}
+}
+
+func TestParseLogicalProjectImportPlanAcceptsLegacyNullReviewArtifacts(t *testing.T) {
+	plan, err := domain.ParseLogicalProjectImportPlan(buildGatesDocument(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.Document.ReviewTargets[0].ArtifactIDs = nil
+	encoded, err := domain.MarshalLogicalProjectDocument(plan.Document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := domain.ParseLogicalProjectImportPlan(encoded); err != nil {
+		t.Fatalf("legacy null review artifacts rejected: %v", err)
+	}
+}
+
 func TestParseLogicalProjectImportPlanSupersedesInvalidReferences(t *testing.T) {
 	for _, tt := range []struct {
 		name, entity, reference, code string
@@ -967,8 +1024,14 @@ func TestParseLogicalProjectImportPlanStructuredArtifactReferences(t *testing.T)
 				switch holder {
 				case "review_targets":
 					document.ReviewTargets[0].ArtifactIDs = references
+					if scenario == "same issue" {
+						document.ReviewRequests[0].ArtifactIDs = references
+					}
 				case "review_requests":
 					document.ReviewRequests[0].ArtifactIDs = references
+					if scenario == "same issue" {
+						document.ReviewTargets[0].ArtifactIDs = references
+					}
 				case "gate_evidence":
 					gates, err := document.DecodeGatesExtension()
 					if err != nil {

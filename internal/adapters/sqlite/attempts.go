@@ -191,6 +191,9 @@ func releaseClaimedReviewRequest(ctx context.Context, tx Executor, attemptID str
 	if request == nil {
 		return nil
 	}
+	if _, _, err := loadReviewRequestAndTarget(ctx, tx, request.ID); err != nil {
+		return err
+	}
 	timestamp := formatStorageTime(now)
 	// docs/09: releasing a claimed request returns it to open *unless it has
 	// become stale*. A stale one is resolved as superseded instead, so the
@@ -1814,8 +1817,8 @@ func loadActiveReviewRequestForAttempt(ctx context.Context, tx Queryer, attemptI
 	if err != nil {
 		return nil, err
 	}
-	var issueID string
-	if err := tx.QueryRowContext(ctx, `SELECT issue_id FROM work_attempts WHERE id = ?`, attemptID).Scan(&issueID); err != nil {
+	var issueID, kind string
+	if err := tx.QueryRowContext(ctx, `SELECT issue_id, kind FROM work_attempts WHERE id = ?`, attemptID).Scan(&issueID, &kind); err != nil {
 		if isNoRowsError(err) {
 			return nil, domain.NewError(domain.CodeStorageCorrupt, "review request attempt is missing", false)
 		}
@@ -1823,6 +1826,9 @@ func loadActiveReviewRequestForAttempt(ctx context.Context, tx Queryer, attemptI
 	}
 	if request.IssueID != issueID {
 		return nil, domain.NewError(domain.CodeStorageCorrupt, "review request is bound to an attempt for another issue", false)
+	}
+	if kind != string(domain.AttemptKindReview) {
+		return nil, domain.NewError(domain.CodeStorageCorrupt, "review request is bound to a non-review attempt", false)
 	}
 	return &request, nil
 }

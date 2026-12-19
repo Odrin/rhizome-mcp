@@ -455,6 +455,15 @@ func (repository *ReviewRepository) CancelReviewRequest(ctx context.Context, com
 		// every attempt operation authenticates against status = 'active'
 		// first (authenticateActiveAttempt in attempts.go).
 		terminatedAttemptID := copyOptionalString(request.ActiveAttemptID)
+		if terminatedAttemptID != nil {
+			bound, err := loadActiveReviewRequestForAttempt(ctx, tx, *terminatedAttemptID)
+			if err != nil {
+				return err
+			}
+			if bound == nil || bound.ID != request.ID {
+				return domain.NewError(domain.CodeStorageCorrupt, "review request attempt binding is inconsistent", false)
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE review_requests SET status = ?, active_attempt_id = NULL, resolved_at = ?, version = version + 1 WHERE id = ? AND version = ?`, domain.ReviewRequestStatusCancelled, resolvedAt, request.ID, request.Version); err != nil {
 			return err
 		}
