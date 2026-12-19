@@ -2017,6 +2017,87 @@ func TestExpireAttemptsIsolatesCorruptReviewFromHealthyLease(t *testing.T) {
 	}
 }
 
+func setFutureReviewCursorWithoutCreationEvent(t *testing.T, fixture *attemptTestFixture, requestID string) {
+	t.Helper()
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		if _, err := tx.ExecContext(ctx, `DROP TRIGGER issue_events_append_only_delete`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM issue_events WHERE event_type = 'review_requested' AND json_extract(payload, '$.request_id') = ?`, requestID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `CREATE TRIGGER issue_events_append_only_delete BEFORE DELETE ON issue_events
+			BEGIN SELECT RAISE(ABORT, 'issue events are append-only'); END`); err != nil {
+			return err
+		}
+		var future int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) + 1 FROM issue_events`).Scan(&future); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE review_targets SET latest_event_id = ? WHERE id = (SELECT target_id FROM review_requests WHERE id = ?)`, future, requestID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE review_requests SET target_event_id = ? WHERE id = ?`, future, requestID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClaimDoesNotBindFutureCursorAsItAppendsEvent(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "claim-future-review-cursor")
+	defer fixture.close()
+	issue := createAttemptIssue(t, fixture, "future review", domain.StatusReview)
+	reviews, err := sqlite.NewReviewRepository(fixture.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := reviews.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+		RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issue.ID,
+		TargetIssueVersion: issue.Issue.Version, TargetEventID: captureClientVisibleEventPosition(t, fixture),
+		Purposes: []string{"implementation"}, OccurredAt: fixture.clock.Now(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setFutureReviewCursorWithoutCreationEvent(t, fixture, created.Request.ID)
+	if _, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID}); !errors.Is(err, &domain.Error{Code: domain.CodeReviewTargetStale}) {
+		t.Fatalf("claim future review error = %v, want STALE_REVIEW_TARGET", err)
+	}
+	var status string
+	if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		return query.QueryRowContext(ctx, `SELECT status FROM review_requests WHERE id = ?`, created.Request.ID).Scan(&status)
+	}); err != nil || status != "open" {
+		t.Fatalf("request status = %q, error = %v; want unbound open request", status, err)
+	}
+	detail, err := reviews.GetReviewRequest(fixture.ctx, created.Request.ID)
+	if err != nil || !detail.TargetStale {
+		t.Fatalf("request stale=%t error=%v; want stale after rolled-back claim", detail.TargetStale, err)
+	}
+}
+
+func TestExpirySweepUsesEntryHeadForFutureReviewCursor(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "sweep-future-review-cursor")
+	defer fixture.close()
+	issue := createAttemptIssue(t, fixture, "earlier work", domain.StatusReady)
+	if _, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, requestID := claimedReviewFixture(t, fixture, "later review")
+	setFutureReviewCursorWithoutCreationEvent(t, fixture, requestID)
+	fixture.clock.Advance(time.Duration(domain.DefaultLeaseSeconds) * time.Second)
+	result, err := fixture.attempts.ExpireAttempts(fixture.ctx)
+	if err != nil || result.ExpiredAttemptCount != 2 {
+		t.Fatalf("ExpireAttempts() = %+v, %v; want two expiries", result, err)
+	}
+	var status string
+	if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		return query.QueryRowContext(ctx, `SELECT status FROM review_requests WHERE id = ?`, requestID).Scan(&status)
+	}); err != nil || status != "superseded" {
+		t.Fatalf("request status = %q, error = %v; want superseded", status, err)
+	}
+}
+
 func TestExpireAttemptsRollsBackSweepOnOtherStorageErrors(t *testing.T) {
 	fixture := newAttemptTestFixture(t, "expiry-rolls-back-storage-error")
 	defer fixture.close()

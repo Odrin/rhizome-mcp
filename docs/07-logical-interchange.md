@@ -383,6 +383,12 @@ only `context_event_id_at_start` is remapped, by the same rule. A document
 with no events at all maps every cursor to `0`, which is correct — nothing
 has been accounted for, so any later destination activity counts.
 
+Export rejects a review request whose cursor is beyond the full source log
+when its matching `review_requested` event is not retained: remapping would
+otherwise make the known-stale request appear fresh. The invalid cursor must
+be resolved before exporting. A cursor beyond the exported event subset
+alone is valid and does not trigger this error.
+
 ## 5. Explicit exclusions
 
 The following are intentionally excluded:

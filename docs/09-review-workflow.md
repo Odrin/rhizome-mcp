@@ -186,7 +186,10 @@ position: a valid snapshot must predate the request. This catches legacy
 future positions even after the log catches up. Historical imports can omit
 that event or retain its original request ID; without that evidence, a future
 position that the log has already passed cannot be distinguished reliably
-from a valid historical position.
+from a valid historical position. A claim encountering a future position
+fails with `STALE_REVIEW_TARGET` without appending its own event, so the claim
+cannot itself erase the evidence. Expiry compares positions against the log
+head at the start of the sweep.
 
 `latest_event_id` itself is unchanged and remains the true unfiltered maximum
 across the log, so it stays usable as a `get_changes` cursor. It is also what

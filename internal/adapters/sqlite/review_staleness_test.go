@@ -144,8 +144,11 @@ func TestLegacyFutureReviewCursorRemainsStaleAfterLogCatchesUp(t *testing.T) {
 }
 
 func TestImportedReviewCreationEventPreservesCursorFreshness(t *testing.T) {
-	for _, future := range []bool{false, true} {
-		t.Run(fmt.Sprintf("future=%t", future), func(t *testing.T) {
+	for _, tt := range []struct {
+		future bool
+		source string
+	}{{false, "review"}, {true, "review"}, {true, "issue"}} {
+		t.Run(fmt.Sprintf("future=%t/source=%s", tt.future, tt.source), func(t *testing.T) {
 			db, now := openProjectDatabase(t, "cursor source", "instructions")
 			ctx := context.Background()
 			issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA0"
@@ -164,8 +167,19 @@ func TestImportedReviewCreationEventPreservesCursorFreshness(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if future {
+			if tt.future {
 				if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+					if tt.source == "issue" {
+						if _, err := tx.ExecContext(ctx, `DROP TRIGGER issue_events_append_only_update`); err != nil {
+							return err
+						}
+						if _, err := tx.ExecContext(ctx, `UPDATE issue_events SET source = 'issue' WHERE event_type = 'review_requested'`); err != nil {
+							return err
+						}
+						if _, err := tx.ExecContext(ctx, `CREATE TRIGGER issue_events_append_only_update BEFORE UPDATE ON issue_events BEGIN SELECT RAISE(ABORT, 'issue events are append-only'); END`); err != nil {
+							return err
+						}
+					}
 					if _, err := tx.ExecContext(ctx, `UPDATE review_targets SET latest_event_id = 100 WHERE id = ?`, created.Target.ID); err != nil {
 						return err
 					}
@@ -210,10 +224,108 @@ func TestImportedReviewCreationEventPreservesCursorFreshness(t *testing.T) {
 				t.Fatal(err)
 			}
 			imported, err := importedReviews.GetReviewRequest(ctx, requestID)
-			if err != nil || imported.TargetStale != future {
-				t.Fatalf("imported target stale=%t, want %t; error=%v", imported.TargetStale, future, err)
+			if err != nil || imported.TargetStale != tt.future {
+				t.Fatalf("imported target stale=%t, want %t; error=%v", imported.TargetStale, tt.future, err)
 			}
 		})
+	}
+}
+
+func TestExportRejectsUnrepresentableFutureCursorButAcceptsSparseHistory(t *testing.T) {
+	db, now := openProjectDatabase(t, "sparse export", "instructions")
+	ctx := context.Background()
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA0"
+	archivedID := "01ARZ3NDEKTSV4RRFFQ69G5FA3"
+	for index, id := range []string{issueID, archivedID} {
+		if err := seedIssue(t, db, id, int64(index+1), domain.StatusReady, "review", nil, nil, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reviews, err := sqlite.NewReviewRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := reviews.CreateReviewRequest(ctx, ports.CreateReviewRequestCommand{
+		RequestID: "01ARZ3NDEKTSV4RRFFQ69G5FA1", TargetID: "01ARZ3NDEKTSV4RRFFQ69G5FA2",
+		IssueID: issueID, TargetIssueVersion: 1, TargetEventID: currentEventPosition(t, ctx, db),
+		Purposes: []string{"implementation"}, OccurredAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var head int64
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		if _, err := tx.ExecContext(ctx, `DROP TRIGGER issue_events_append_only_delete`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM issue_events WHERE event_type = 'review_requested'`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `CREATE TRIGGER issue_events_append_only_delete BEFORE DELETE ON issue_events BEGIN SELECT RAISE(ABORT, 'issue events are append-only'); END`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE issues SET archived_at = ? WHERE id = ?`, sqlite.FormatStorageTime(now), archivedID); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO issue_events(issue_id, event_type, payload, created_at, source) VALUES (?, 'issue_created', '{}', ?, 'issue') RETURNING id`, archivedID, sqlite.FormatStorageTime(now)).Scan(&head); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE review_targets SET latest_event_id = ? WHERE id = ?`, head, created.Target.ID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE review_requests SET target_event_id = ? WHERE id = ?`, head, created.Request.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	project, err := sqlite.NewProjectRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	document, err := project.ExportLogicalProject(ctx)
+	if err != nil || len(document.Events) != 0 {
+		t.Fatalf("sparse export events=%v error=%v; want success with no exported events", document.Events, err)
+	}
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE review_targets SET latest_event_id = ? WHERE id = ?`, head+1, created.Target.ID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE review_requests SET target_event_id = ? WHERE id = ?`, head+1, created.Request.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := project.ExportLogicalProject(ctx); !errors.Is(err, &domain.Error{Code: domain.CodeReviewTargetStale}) {
+		t.Fatalf("export unrepresentable future cursor error=%v; want STALE_REVIEW_TARGET", err)
+	}
+}
+
+func TestBlankHistoricalRequestIDDoesNotInvalidateNewTargets(t *testing.T) {
+	fixture := newReviewFixture(t, "blank-historical-request-id")
+	defer fixture.close()
+	issueID := fixture.insertIssue(t, "blank historical review")
+	now := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO issue_events(issue_id, event_type, payload, created_at, source) VALUES (?, 'review_requested', '{"request_id":""}', ?, 'issue')`, issueID, sqlite.FormatStorageTime(now))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	created, err := fixture.repository.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+		RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issueID,
+		TargetIssueVersion: 1, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
+		Purposes: []string{"implementation"}, OccurredAt: now,
+	})
+	if err != nil {
+		t.Fatalf("create with blank historical request ID: %v", err)
+	}
+	_, err = fixture.repository.ReplaceReviewRequest(fixture.ctx, ports.ReplaceReviewRequestCommand{
+		PredecessorRequestID: created.Request.ID, PredecessorExpectedVersion: created.Request.Version,
+		SuccessorID: fixture.newID(t), SuccessorTargetID: fixture.newID(t), TargetIssueVersion: 1,
+		TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db), OccurredAt: now,
+	})
+	if err != nil {
+		t.Fatalf("replace with blank historical request ID: %v", err)
 	}
 }
 

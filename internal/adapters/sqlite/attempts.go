@@ -122,6 +122,10 @@ type terminateAttemptReason struct {
 // attempt returns the request to open, previously true only for lease
 // expiry). Returns whether the attempt was found active and terminated.
 func terminateAttempt(ctx context.Context, tx Executor, attemptID string, finalStatus domain.AttemptStatus, reason terminateAttemptReason, now time.Time) (bool, error) {
+	ctx, err := withReviewFreshnessHead(ctx, tx)
+	if err != nil {
+		return false, err
+	}
 	timestamp := formatStorageTime(now)
 	var failure, interruption any
 	if reason.FailureReasonCode != nil {
@@ -254,6 +258,10 @@ func (repository *AttemptRepository) ClaimIssue(ctx context.Context, command por
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.ClaimIssueResult{}
 		replayAttemptNotActive = false
+		ctx, err := withReviewFreshnessHead(ctx, tx)
+		if err != nil {
+			return err
+		}
 		if command.IdempotencyKey != "" {
 			var savedHash []byte
 			var savedResponse string
@@ -508,6 +516,10 @@ func (repository *AttemptRepository) ExpireAttempts(ctx context.Context, command
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.ExpireAttemptsResult{}
 		corruptions = nil
+		ctx, err := withReviewFreshnessHead(ctx, tx)
+		if err != nil {
+			return err
+		}
 		rows, err := tx.QueryContext(ctx, `SELECT id FROM work_attempts
 			WHERE status = 'active' AND lease_expires_at <= ? ORDER BY id ASC`, formatStorageTime(now))
 		if err != nil {
@@ -1707,6 +1719,9 @@ func bindOpenReviewRequestForAttempt(ctx context.Context, tx Executor, issueID, 
 	if err != nil {
 		return err
 	}
+	if head, ok := ctx.Value(reviewFreshnessHeadKey{}).(int64); ok && request.TargetEventID > head {
+		return staleReviewTargetError()
+	}
 	// A stale request is not claimable (docs/09), so the attempt starts
 	// unbound and the request is left open for an explicit replace. Binding
 	// it anyway would spend a reviewer on work that can only fail at finish,
@@ -2006,6 +2021,10 @@ func nullableInterruption(v sql.NullString) *domain.InterruptionReasonCode {
 // expireAttemptsForIssue releases only expired active attempts. Its conditional
 // update makes repeated lazy cleanup safe and ensures exactly one expiry event.
 func expireAttemptsForIssue(ctx context.Context, tx Executor, issueID string, now time.Time) error {
+	ctx, err := withReviewFreshnessHead(ctx, tx)
+	if err != nil {
+		return err
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT id FROM work_attempts
 		WHERE issue_id = ? AND status = 'active' AND lease_expires_at <= ?`, issueID, formatStorageTime(now))
 	if err != nil {
@@ -2041,6 +2060,10 @@ func expireAttemptsForIssue(ctx context.Context, tx Executor, issueID string, no
 }
 
 func expireAttempt(ctx context.Context, tx Executor, attemptID string, now time.Time) (bool, error) {
+	ctx, err := withReviewFreshnessHead(ctx, tx)
+	if err != nil {
+		return false, err
+	}
 	timestamp := formatStorageTime(now)
 	res, err := tx.ExecContext(ctx, `UPDATE work_attempts SET status = 'expired', finished_at = ?
 		WHERE id = ? AND status = 'active' AND lease_expires_at <= ?`, timestamp, attemptID, timestamp)

@@ -38,7 +38,21 @@ func NewReviewRepository(db *DB) (*ReviewRepository, error) {
 	return &ReviewRepository{db: db}, nil
 }
 
-// CreateReviewRequest inserts a new review request and its target snapshot.
+type reviewFreshnessHeadKey struct{}
+
+// Capture the head before a transaction can append events and conceal a
+// legacy future position.
+func withReviewFreshnessHead(ctx context.Context, queryer Queryer) (context.Context, error) {
+	if _, ok := ctx.Value(reviewFreshnessHeadKey{}).(int64); ok {
+		return ctx, nil
+	}
+	var head int64
+	if err := queryer.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM issue_events`).Scan(&head); err != nil {
+		return nil, err
+	}
+	return context.WithValue(ctx, reviewFreshnessHeadKey{}, head), nil
+}
+
 // reviewTargetStale reports whether a frozen review target still describes
 // the issue as it is right now. Two independent questions, both of which
 // docs/09 "Staleness and concurrency" treats as staleness:
@@ -74,6 +88,9 @@ func reviewTargetStale(ctx context.Context, queryer Queryer, issueID string, tar
 		return false, err
 	}
 	if archivedAt.Valid {
+		return true, nil
+	}
+	if head, ok := ctx.Value(reviewFreshnessHeadKey{}).(int64); ok && targetEventID > head {
 		return true, nil
 	}
 	var invalidPosition bool
@@ -425,7 +442,7 @@ func invalidReviewTargetPositionSQL(issueID, eventID, requestID string) string {
 	return `(` + eventID + ` > (SELECT COALESCE(MAX(id), 0) FROM issue_events)
 		OR EXISTS (SELECT 1 FROM issue_events AS requested WHERE requested.issue_id = ` + issueID + `
 			AND requested.event_type = 'review_requested' AND requested.id <= ` + eventID + `
-			AND json_extract(requested.payload, '$.request_id') = ` + requestID + `))`
+			AND json_extract(requested.payload, '$.request_id') = NULLIF(` + requestID + `, '')))`
 }
 
 func reviewTargetStalenessSQL(issueID, version, eventID, requestID string) string {

@@ -239,6 +239,31 @@ func (repository *ProjectRepository) ExportLogicalProject(ctx context.Context) (
 			return err
 		}
 		document.ReviewEvents = reviewEvents
+		var eventHead int64
+		if err := query.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM issue_events`).Scan(&eventHead); err != nil {
+			return err
+		}
+		type reviewEventOwner struct{ requestID, issueID string }
+		retainedRequests := make(map[reviewEventOwner]bool)
+		for _, event := range events {
+			if event.EventType != "review_requested" || event.IssueID == nil {
+				continue
+			}
+			var payload struct {
+				RequestID string `json:"request_id"`
+			}
+			// Event payloads may be any JSON value; only a string ID proves
+			// that this retained event identifies the request.
+			if json.Unmarshal(event.Payload, &payload) == nil && payload.RequestID != "" {
+				retainedRequests[reviewEventOwner{payload.RequestID, *event.IssueID}] = true
+			}
+		}
+		for _, request := range reviewRequests {
+			if request.TargetEventID > eventHead && !retainedRequests[reviewEventOwner{request.ID, request.IssueID}] {
+				return domain.NewError(domain.CodeReviewTargetStale,
+					fmt.Sprintf("cannot export review request %s: future target position cannot be preserved", request.ID), false)
+			}
+		}
 		if latest.After(exportedAt) {
 			exportedAt = latest
 		}

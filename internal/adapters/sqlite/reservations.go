@@ -211,6 +211,10 @@ func acquireReservationsForAttempt(
 	prepared []domain.PreparedResource, resources []ports.ReservationResourceInput,
 	issueID, attemptID string, sessionID *string, now time.Time,
 ) ([]domain.Reservation, error) {
+	ctx, err := withReviewFreshnessHead(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
 	candidates := make([]domain.PreparedOverlap, len(prepared))
 	for index, candidate := range prepared {
 		candidates[index] = domain.PrepareOverlap(candidate.Resource)
