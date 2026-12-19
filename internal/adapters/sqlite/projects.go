@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -305,6 +306,12 @@ func (repository *ProjectRepository) ExportLogicalProject(ctx context.Context) (
 		gatesExtension, latest, err := readLogicalGates(ctx, query)
 		if err != nil {
 			return err
+		}
+		for _, approval := range gatesExtension.ReviewApprovals {
+			if approval.KnownStale || approval.FutureCursorOffset > 0 {
+				document.Version = 4
+				break
+			}
 		}
 		if !gatesExtension.IsEmpty() {
 			payload, err := json.Marshal(gatesExtension)
@@ -999,11 +1006,27 @@ func (repository *ProjectRepository) ApplyLogicalProjectImport(ctx context.Conte
 			if err != nil {
 				return err
 			}
+			targetEventID := eventCursors.Remap(approval.TargetEventID)
+			if approval.FutureCursorOffset > 0 {
+				var eventHead int64
+				if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM issue_events`).Scan(&eventHead); err != nil {
+					return err
+				}
+				if approval.FutureCursorOffset > math.MaxInt64-eventHead {
+					return domain.NewError(domain.CodeLimitExceeded, "approval future cursor exceeds the destination event range", false)
+				}
+				targetEventID = eventHead + approval.FutureCursorOffset
+			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO review_approvals(id, issue_id, target_id, request_id, attempt_id, purpose, target_issue_version, target_event_id, version, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				reviewApprovalDestIDs[approval.ID], issueDestIDs[approval.IssueID], reviewTargetDestIDs[approval.TargetID],
 				reviewRequestDestIDs[approval.RequestID], attemptDestIDs[approval.AttemptID], approval.Purpose,
-				approval.TargetIssueVersion, eventCursors.Remap(approval.TargetEventID), approval.Version, formatStorageTime(createdAt)); err != nil {
+				approval.TargetIssueVersion, targetEventID, approval.Version, formatStorageTime(createdAt)); err != nil {
 				return err
+			}
+			if approval.KnownStale {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO review_approval_staleness(approval_id) VALUES (?)`, reviewApprovalDestIDs[approval.ID]); err != nil {
+					return err
+				}
 			}
 		}
 
@@ -1101,6 +1124,7 @@ var logicalProjectImportDestinationContentTables = []string{
 	"review_outcomes",
 	"review_follow_ups",
 	"review_approvals",
+	"review_approval_staleness",
 	"resource_reservations",
 	"workflow_policies",
 	"workflow_policy_events",
@@ -2347,7 +2371,12 @@ func readLogicalGates(ctx context.Context, query Queryer) (domain.LogicalGatesEx
 	}
 
 	approvalRows, err := query.QueryContext(ctx, `
-		SELECT ap.id, ap.issue_id, ap.target_id, ap.request_id, ap.attempt_id, ap.purpose, ap.target_issue_version, ap.target_event_id, ap.version, ap.created_at
+		SELECT ap.id, ap.issue_id, ap.target_id, ap.request_id, ap.attempt_id, ap.purpose, ap.target_issue_version, ap.target_event_id, ap.version, ap.created_at,
+			EXISTS (SELECT 1 FROM review_approval_staleness WHERE approval_id = ap.id)
+			OR EXISTS (SELECT 1 FROM issue_events AS event WHERE event.issue_id = ap.issue_id
+				AND event.id > ap.target_event_id AND `+reviewedWorkEventScopeSQL+`
+				AND NOT (`+priorityOnlyIssueUpdateSQL+`)),
+			MAX(0, ap.target_event_id - (SELECT COALESCE(MAX(id), 0) FROM issue_events))
 		FROM review_approvals ap
 		JOIN work_attempts a ON ap.attempt_id = a.id
 		JOIN issues i ON ap.issue_id = i.id
@@ -2359,11 +2388,12 @@ func readLogicalGates(ctx context.Context, query Queryer) (domain.LogicalGatesEx
 	defer approvalRows.Close()
 	for approvalRows.Next() {
 		var (
-			id, issueID, targetID, requestID, attemptID, purpose string
-			targetIssueVersion, targetEventID, version           int64
-			createdAtText                                        string
+			id, issueID, targetID, requestID, attemptID, purpose     string
+			targetIssueVersion, targetEventID, version, futureOffset int64
+			createdAtText                                            string
+			knownStale                                               bool
 		)
-		if err := approvalRows.Scan(&id, &issueID, &targetID, &requestID, &attemptID, &purpose, &targetIssueVersion, &targetEventID, &version, &createdAtText); err != nil {
+		if err := approvalRows.Scan(&id, &issueID, &targetID, &requestID, &attemptID, &purpose, &targetIssueVersion, &targetEventID, &version, &createdAtText, &knownStale, &futureOffset); err != nil {
 			return extension, time.Time{}, corruptLogicalProjectValue(err, "review_approvals")
 		}
 		createdAt, err := parseLogicalProjectTimestamp("created_at", createdAtText)
@@ -2374,7 +2404,7 @@ func readLogicalGates(ctx context.Context, query Queryer) (domain.LogicalGatesEx
 		extension.ReviewApprovals = append(extension.ReviewApprovals, domain.LogicalReviewApproval{
 			ID: id, IssueID: issueID, TargetID: targetID, RequestID: requestID, AttemptID: attemptID,
 			Purpose: purpose, TargetIssueVersion: targetIssueVersion, TargetEventID: targetEventID,
-			Version: version, CreatedAt: formatLogicalProjectTimestamp(createdAt),
+			Version: version, CreatedAt: formatLogicalProjectTimestamp(createdAt), KnownStale: knownStale, FutureCursorOffset: futureOffset,
 		})
 	}
 	if err := approvalRows.Err(); err != nil {

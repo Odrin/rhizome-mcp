@@ -60,7 +60,7 @@ func TestMigrateEmptyDatabaseCreatesCompleteSchema(t *testing.T) {
 		"agent_sessions", "artifacts", "attempt_notes", "comments", "decisions", "idempotency_records",
 		"issue_events", "issue_labels", "issue_relations", "issues", "labels", "projects",
 		"resource_reservations",
-		"review_approvals", "review_follow_ups", "review_outcomes", "review_requests", "review_targets",
+		"review_approval_staleness", "review_approvals", "review_follow_ups", "review_outcomes", "review_requests", "review_targets",
 		"schema_migrations", "search_index_identity", "work_attempts",
 	}
 	for _, table := range ordinaryTables {
@@ -126,10 +126,10 @@ func TestMigrateEmptyDatabaseCreatesCompleteSchema(t *testing.T) {
 		FROM schema_migrations ORDER BY version DESC LIMIT 1`).Scan(&version, &name, &checksum, &appliedAt); err != nil {
 		t.Fatal(err)
 	}
-	if version != CurrentVersion() || name != "review_staleness" || checksum != reviewStalenessChecksum {
+	if version != CurrentVersion() || name != "approval_staleness" || checksum != approvalStalenessChecksum {
 		t.Fatalf("history = (%d, %q, %q), want current embedded migration", version, name, checksum)
 	}
-	actualChecksum := sha256.Sum256([]byte(reviewStalenessSQL))
+	actualChecksum := sha256.Sum256([]byte(approvalStalenessSQL))
 	if checksum != hex.EncodeToString(actualChecksum[:]) {
 		t.Fatalf("stored checksum = %s, want SHA-256 of embedded bytes", checksum)
 	}
@@ -165,6 +165,77 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestMigrateApprovalStalenessPreservesImmutableApprovals(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	path, db := openMigrationDB(t)
+	fakeClock := clock.NewFakeClock(migrationTime)
+	if _, err := run(ctx, db, fakeClock, embeddedCatalog[:20]); err != nil {
+		t.Fatal(err)
+	}
+	inspect := openInspectionDB(t, path)
+	issueID, targetID, requestID, attemptID, approvalID := testID(210), testID(211), testID(212), testID(213), testID(214)
+	for _, statement := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO issues(id, sequence_no, type, title, status, priority, version, created_at, updated_at)
+			VALUES (?, 1, 'task', 'review', 'done', 'medium', 1, ?, ?)`, []any{issueID, nowText(), nowText()}},
+		{`INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at, finished_at)
+			VALUES (?, ?, 'review', 'completed', 1, 0, X'01', ?, ?, ?, ?)`, []any{attemptID, issueID, nowText(), nowText(), nowText(), nowText()}},
+		{`INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at)
+			VALUES (?, ?, 1, 0, '[]', '["security"]', 1, ?)`, []any{targetID, issueID, nowText()}},
+		{`INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, version, created_at, resolved_at)
+			VALUES (?, ?, ?, 1, 0, '[]', '["security"]', 'approved', 1, ?, ?)`, []any{requestID, targetID, issueID, nowText(), nowText()}},
+		{`INSERT INTO review_approvals(id, issue_id, target_id, request_id, attempt_id, purpose, target_issue_version, target_event_id, version, created_at)
+			VALUES (?, ?, ?, ?, ?, 'security', 1, 0, 1, ?)`, []any{approvalID, issueID, targetID, requestID, attemptID, nowText()}},
+	} {
+		if _, err := inspect.Exec(statement.query, statement.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	openIssueID, openTargetID, openRequestID := testID(215), testID(216), testID(217)
+	if _, err := inspect.Exec(`INSERT INTO issues(id, sequence_no, type, title, status, priority, version, created_at, updated_at)
+		VALUES (?, 2, 'task', 'open review', 'review', 'medium', 1, ?, ?)`, openIssueID, nowText(), nowText()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inspect.Exec(`INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at)
+		VALUES (?, ?, 1, 0, '[]', '["security"]', 1, ?)`, openTargetID, openIssueID, nowText()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inspect.Exec(`INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, version, created_at, approval_stale)
+		VALUES (?, ?, ?, 1, 0, '[]', '["security"]', 'open', 1, ?, 1)`, openRequestID, openTargetID, openIssueID, nowText()); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := Migrate(ctx, db, fakeClock); err != nil || result != (Result{Version: CurrentVersion(), Applied: 1}) {
+		t.Fatalf("upgrade = %+v, %v", result, err)
+	}
+	var openStale int
+	if err := inspect.QueryRow(`SELECT known_stale FROM review_requests WHERE id = ?`, openRequestID).Scan(&openStale); err != nil || openStale != 1 {
+		t.Fatalf("open stale approval marker backfill = %d, %v", openStale, err)
+	}
+	if _, err := inspect.Exec(`INSERT INTO review_approval_staleness(approval_id) VALUES (?)`, approvalID); err != nil {
+		t.Fatal(err)
+	}
+	assertSQLFails(t, inspect, `UPDATE review_approval_staleness SET approval_id = ? WHERE approval_id = ?`, testID(215), approvalID)
+	assertSQLFails(t, inspect, `DELETE FROM review_approval_staleness WHERE approval_id = ?`, approvalID)
+	assertSQLFails(t, inspect, `UPDATE review_approvals SET purpose = 'design' WHERE id = ?`, approvalID)
+	var count, violations int
+	var integrity string
+	if err := inspect.QueryRow(`SELECT COUNT(*) FROM review_approvals WHERE id = ? AND purpose = 'security'`, approvalID).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if err := inspect.QueryRow(`SELECT COUNT(*) FROM pragma_foreign_key_check`).Scan(&violations); err != nil {
+		t.Fatal(err)
+	}
+	if err := inspect.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 || violations != 0 || integrity != "ok" {
+		t.Fatalf("approval count = %d, foreign key violations = %d, integrity = %q", count, violations, integrity)
+	}
+}
+
 func TestMigrateReviewStalenessBackfillsAndPreservesEvidence(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -194,7 +265,7 @@ func TestMigrateReviewStalenessBackfillsAndPreservesEvidence(t *testing.T) {
 		VALUES (?, 'review_requested', ?, ?, 'review')`, testID(203), fmt.Sprintf(`{"request_id":%q}`, testID(205)), nowText()); err != nil {
 		t.Fatal(err)
 	}
-	if result, err := Migrate(ctx, db, fakeClock); err != nil || result != (Result{Version: CurrentVersion(), Applied: 1}) {
+	if result, err := Migrate(ctx, db, fakeClock); err != nil || result != (Result{Version: CurrentVersion(), Applied: CurrentVersion() - 19}) {
 		t.Fatalf("upgrade = %+v, %v", result, err)
 	}
 	for index, want := range []int{1, 1, 0} {
@@ -562,8 +633,8 @@ func TestMigrateReviewContextUpgradePreservesHistory(t *testing.T) {
 			t.Fatalf("history row %d changed: before %+v after %+v", index, row, after[index])
 		}
 	}
-	if after[len(after)-1].version != CurrentVersion() || after[len(after)-1].name != "review_staleness" || after[len(after)-1].checksum != reviewStalenessChecksum {
-		t.Fatalf("new history row = %+v, want review_staleness migration", after[len(after)-1])
+	if after[len(after)-1].version != CurrentVersion() || after[len(after)-1].name != "approval_staleness" || after[len(after)-1].checksum != approvalStalenessChecksum {
+		t.Fatalf("new history row = %+v, want approval_staleness migration", after[len(after)-1])
 	}
 	var count int
 	if err := db.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {

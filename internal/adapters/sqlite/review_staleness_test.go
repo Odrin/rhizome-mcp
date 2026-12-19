@@ -464,8 +464,9 @@ func TestExportPreservesObservedStalenessAcrossExcludedAndTerminalHistory(t *tes
 			if err != nil {
 				t.Fatal(err)
 			}
-			if document.ReviewRequests[0].KnownStale != tt.wantStale || document.ReviewRequests[0].ApprovalStale != tt.wantStale {
-				t.Fatalf("export markers = %t/%t, want %t", document.ReviewRequests[0].KnownStale, document.ReviewRequests[0].ApprovalStale, tt.wantStale)
+			wantRequestApprovalStale := tt.wantStale && !tt.changed
+			if document.ReviewRequests[0].KnownStale != tt.wantStale || document.ReviewRequests[0].ApprovalStale != wantRequestApprovalStale {
+				t.Fatalf("export markers = %t/%t, want %t/%t", document.ReviewRequests[0].KnownStale, document.ReviewRequests[0].ApprovalStale, tt.wantStale, wantRequestApprovalStale)
 			}
 			data, err := domain.MarshalLogicalProjectDocument(document)
 			if err != nil {

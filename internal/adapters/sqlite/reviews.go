@@ -458,9 +458,6 @@ func batchReviewApprovalStaleness(ctx context.Context, queryer Queryer, items []
 	rows, err := queryer.QueryContext(ctx, `SELECT request.id,
 		request.approval_stale = 1 OR `+
 		invalidReviewTargetPositionSQL("request.issue_id", "request.target_event_id", "request.id")+`
-		OR EXISTS (SELECT 1 FROM issue_events AS event WHERE event.issue_id = request.issue_id
-			AND event.id > request.target_event_id AND `+reviewedWorkEventScopeSQL+`
-			AND NOT (`+priorityOnlyIssueUpdateSQL+`))
 		FROM review_requests AS request WHERE request.id IN (`+strings.Join(placeholders, ",")+`)`, args...)
 	if err != nil {
 		return err
@@ -1290,7 +1287,9 @@ func loadIssueReviewApprovalPurposes(ctx context.Context, tx Executor, issueID s
 	rows, err := tx.QueryContext(ctx, `SELECT approval.target_event_id, approval.purpose
 		FROM review_approvals AS approval
 		JOIN review_requests AS request ON request.id = approval.request_id
-		WHERE approval.issue_id = ? AND request.approval_stale = 0 AND NOT `+
+		WHERE approval.issue_id = ? AND request.approval_stale = 0
+		AND NOT EXISTS (SELECT 1 FROM review_approval_staleness WHERE approval_id = approval.id)
+		AND NOT `+
 		invalidReviewTargetPositionSQL("request.issue_id", "request.target_event_id", "request.id")+
 		` ORDER BY approval.target_event_id ASC`, issueID)
 	if err != nil {

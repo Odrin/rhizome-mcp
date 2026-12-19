@@ -191,9 +191,9 @@ positions before any event can overtake them, and preserves observed
 staleness across logical export and import. A claim encountering a stale
 request starts an unbound review attempt rather than binding that request.
 Expiry compares positions against the log head at the start of the sweep.
-Approval freshness is preserved separately: an invalid cursor or changed
-reviewed work invalidates an approval, while request-only version mismatch
-does not.
+Approval freshness is preserved separately: an invalid request cursor or
+changed work after the approval's own cursor invalidates it, while
+request-only version mismatch does not.
 
 `latest_event_id` itself is unchanged and remains the true unfiltered maximum
 across the log, so it stays usable as a `get_changes` cursor. It is also what

@@ -1795,6 +1795,9 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 			if request.Status == "claimed" {
 				return invalidArgumentPath(path+".status", "UNSUPPORTED_CLAIMED_REQUEST", "claimed requests are not supported in exports")
 			}
+			if request.Status == "open" && request.ApprovalStale && !request.KnownStale {
+				return invalidArgumentPath(path+".approval_stale", "INCONSISTENT_VALUE", "an open request with stale approvals must itself be stale")
+			}
 			if request.SupersedesID != nil {
 				if err := validateNullableCanonicalULID(path+".supersedes_id", *request.SupersedesID); err != nil {
 					return err

@@ -5,13 +5,188 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
 
 	"rhizome-mcp/internal/adapters/sqlite"
 	"rhizome-mcp/internal/domain"
+	"rhizome-mcp/internal/ports"
 )
+
+func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		requestCursor       int
+		approvalCursor      int
+		excludeChangedEvent bool
+		wantApproval        bool
+		futureApproval      bool
+	}{
+		{name: "fresh approval after stale request", requestCursor: 0, approvalCursor: 1, wantApproval: true},
+		{name: "stale approval before excluded change", requestCursor: 1, approvalCursor: 0, excludeChangedEvent: true},
+		{name: "future approval cursor", requestCursor: 1, approvalCursor: 2, wantApproval: true, futureApproval: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db, now := openProjectDatabase(t, "approval cursor", "instructions")
+			ctx := context.Background()
+			issueID, attemptID := "01ARZ3NDEKTSV4RRFFQ69G5FA0", "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+			targetID, requestID, approvalID := "01ARZ3NDEKTSV4RRFFQ69G5FA2", "01ARZ3NDEKTSV4RRFFQ69G5FA3", "01ARZ3NDEKTSV4RRFFQ69G5FA4"
+			if err := seedIssue(t, db, issueID, 1, domain.StatusReady, "review", nil, nil, now); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+				timestamp := sqlite.FormatStorageTime(now)
+				if _, err := tx.ExecContext(ctx, `INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at, finished_at)
+					VALUES (?, ?, 'work', 'completed', 1, 0, X'01', ?, ?, ?, ?)`, attemptID, issueID, timestamp, timestamp, timestamp, timestamp); err != nil {
+					return err
+				}
+				var eventAttempt any
+				if tt.excludeChangedEvent {
+					activeID := "01ARZ3NDEKTSV4RRFFQ69G5FA5"
+					if _, err := tx.ExecContext(ctx, `INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at)
+						VALUES (?, ?, 'work', 'active', 1, 0, X'02', ?, ?, ?)`, activeID, issueID, timestamp, timestamp, timestamp); err != nil {
+						return err
+					}
+					eventAttempt = activeID
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO issue_events(id, issue_id, attempt_id, event_type, payload, created_at, source)
+					VALUES (1, ?, ?, 'issue_updated', '{"changed_fields":["title"]}', ?, 'issue')`, issueID, eventAttempt, timestamp); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at)
+					VALUES (?, ?, 1, ?, '[]', '["security"]', 1, ?)`, targetID, issueID, tt.requestCursor, timestamp); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, version, created_at, resolved_at)
+					VALUES (?, ?, ?, 1, ?, '[]', '["security"]', 'approved', 1, ?, ?)`, requestID, targetID, issueID, tt.requestCursor, timestamp, timestamp); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, `INSERT INTO review_approvals(id, issue_id, target_id, request_id, attempt_id, purpose, target_issue_version, target_event_id, version, created_at)
+					VALUES (?, ?, ?, ?, ?, 'security', 1, ?, 1, ?)`, approvalID, issueID, targetID, requestID, attemptID, tt.approvalCursor, timestamp)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			checkApproval := func(database *sqlite.DB, id string) bool {
+				t.Helper()
+				policies, err := sqlite.NewWorkflowPolicyRepository(database)
+				if err != nil {
+					t.Fatal(err)
+				}
+				identifier, err := domain.ParseIssueIdentifier(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				diagnostic, err := policies.LoadGateDiagnostic(ctx, ports.GateDiagnosticCommand{Identifier: identifier, Point: domain.EnforcementPointCompleteWorkToDone})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return diagnostic.Evidence.ReviewApprovalPurposes["security"]
+			}
+			if got := checkApproval(db, issueID); got != tt.wantApproval {
+				t.Fatalf("source approval = %t, want %t", got, tt.wantApproval)
+			}
+			project, _ := sqlite.NewProjectRepository(db)
+			document, err := project.ExportLogicalProject(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := domain.MarshalLogicalProjectDocument(document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := domain.ParseLogicalProjectImportPlan(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.futureApproval {
+				gates, err := plan.Document.DecodeGatesExtension()
+				if err != nil {
+					t.Fatal(err)
+				}
+				gates.ReviewApprovals[0].FutureCursorOffset = math.MaxInt64
+				overflowPayload, err := json.Marshal(gates)
+				if err != nil {
+					t.Fatal(err)
+				}
+				overflowPlan := plan
+				overflowPlan.Document.Extensions = map[string]json.RawMessage{domain.LogicalGatesExtensionKey: overflowPayload}
+				overflowDB, _ := openProjectDatabase(t, "approval overflow", "instructions")
+				overflowImporter, _ := sqlite.NewProjectRepository(overflowDB)
+				if _, err := overflowImporter.ApplyLogicalProjectImport(ctx, assignImportDestinationIDs(t, overflowPlan)); !errors.Is(err, &domain.Error{Code: domain.CodeLimitExceeded}) {
+					t.Fatalf("overflow import error = %v, want LIMIT_EXCEEDED", err)
+				}
+				var issueCount int
+				if err := overflowDB.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+					return query.QueryRowContext(ctx, `SELECT COUNT(*) FROM issues`).Scan(&issueCount)
+				}); err != nil || issueCount != 0 {
+					t.Fatalf("overflow import left %d issues: %v", issueCount, err)
+				}
+			}
+			dest, _ := openProjectDatabase(t, "approval cursor restore", "instructions")
+			importer, _ := sqlite.NewProjectRepository(dest)
+			if _, err := importer.ApplyLogicalProjectImport(ctx, assignImportDestinationIDs(t, plan)); err != nil {
+				t.Fatal(err)
+			}
+			var destIssueID string
+			if err := dest.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+				return query.QueryRowContext(ctx, `SELECT id FROM issues`).Scan(&destIssueID)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got := checkApproval(dest, destIssueID); got != tt.wantApproval {
+				t.Fatalf("restored approval = %t, want %t", got, tt.wantApproval)
+			}
+			secondDocument, err := importer.ExportLogicalProject(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondData, err := domain.MarshalLogicalProjectDocument(secondDocument)
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondPlan, err := domain.ParseLogicalProjectImportPlan(secondData)
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondDest, _ := openProjectDatabase(t, "approval second restore", "instructions")
+			secondImporter, _ := sqlite.NewProjectRepository(secondDest)
+			if _, err := secondImporter.ApplyLogicalProjectImport(ctx, assignImportDestinationIDs(t, secondPlan)); err != nil {
+				t.Fatal(err)
+			}
+			var secondIssueID string
+			if err := secondDest.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+				return query.QueryRowContext(ctx, `SELECT id FROM issues`).Scan(&secondIssueID)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got := checkApproval(secondDest, secondIssueID); got != tt.wantApproval {
+				t.Fatalf("twice-restored approval = %t, want %t", got, tt.wantApproval)
+			}
+			if tt.futureApproval {
+				for eventIndex, want := range []bool{true, false} {
+					for _, target := range []struct {
+						db *sqlite.DB
+						id string
+					}{{db, issueID}, {dest, destIssueID}, {secondDest, secondIssueID}} {
+						if err := target.db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+							_, err := tx.ExecContext(ctx, `INSERT INTO issue_events(issue_id, event_type, payload, created_at, source)
+								VALUES (?, 'issue_updated', '{"changed_fields":["title"]}', ?, 'issue')`, target.id, sqlite.FormatStorageTime(now))
+							return err
+						}); err != nil {
+							t.Fatal(err)
+						}
+						if got := checkApproval(target.db, target.id); got != want {
+							t.Fatalf("after event %d approval = %t, want %t", eventIndex+1, got, want)
+						}
+					}
+				}
+			}
+		})
+	}
+}
 
 // TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace pins
 // ISSUE-175 AC3: every durable gate entity -- policy, policy event, both

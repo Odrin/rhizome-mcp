@@ -296,8 +296,11 @@ cannot be transferred safely.
 Version 4 may additionally contain the optional Boolean fields `known_stale`
 and `approval_stale`. When true, `known_stale` preserves an observed stale
 request, while `approval_stale` preserves evidence that the request's
-approvals no longer satisfy gates. These are separate because a request's
-version mismatch need not invalidate an otherwise fresh approval. False and
+approvals no longer satisfy gates because the request's cursor was invalid
+or earlier interchange carried that evidence. These are separate because a
+request's version mismatch need not invalidate an otherwise fresh approval.
+An open request with `approval_stale: true` must also have
+`known_stale: true`, so it cannot grant an already-stale approval. False and
 absence are equivalent. Versions 1 through 3 reject these fields rather than
 silently dropping them.
 
@@ -377,8 +380,9 @@ review request stays claimable no matter what happens to the reviewed issue
 afterwards (ISSUE-231).
 
 The importer therefore builds a source-to-destination event ID mapping while
-it replays `events`, and translates all four cursors through it. The rule is
-a floor: a cursor becomes the highest destination ID among the events whose
+it replays `events`, and translates all four cursors through it. Except for
+the version 4 future-approval case below, the rule is a floor: a cursor
+becomes the highest destination ID among the events whose
 `source_id` is at or below it, and `0` when no exported event is. A cursor of
 `0` — "nothing has happened yet" — stays `0`.
 
@@ -388,16 +392,25 @@ their events (§5), so a cursor naming an event the document does not carry is
 ordinary rather than exceptional. It also covers a version 1 document
 unchanged: version 1 has `events` and `attempts` but no review entities, so
 only `context_event_id_at_start` is remapped, by the same rule. A document
-with no events at all maps every cursor to `0`, which is correct — nothing
-has been accounted for, so any later destination activity counts.
+with no events at all maps every ordinary cursor to `0`, which is correct —
+nothing has been accounted for, so later destination activity counts.
+
+Each version 4 `gates.review_approvals` record may carry `known_stale: true`
+when its own position shows that reviewed work changed, even if the event
+is excluded. This marker is specific to the approval: historical imports
+can have approval and request cursors that differ. A future approval cursor
+is carried with a positive `future_cursor_offset`, measured from the full
+source event head; import adds that offset to the destination event head
+after replay. The import fails atomically if that addition would overflow.
+Versions 1 through 3 reject these approval fields.
 
 Export uses version 4 when any included review request or its approval is
-observed stale, including resolved history. It carries the relevant markers
-even when the event proving staleness is excluded. Import persists them so
-that cursor remapping and later event appends cannot revive the request or
-an invalid approval. Sparse legacy history remains valid; when its
-original evidence was already lost, a previously future cursor that the log
-has passed cannot be distinguished from an ordinary historical cursor.
+observed stale or an approval has a future cursor, including resolved history.
+Import persists stale markers so that cursor remapping and later event
+appends cannot revive the request or an invalid approval. Sparse legacy
+history remains valid; when its original evidence was already lost, a
+previously future cursor that the log has passed cannot be distinguished
+from an ordinary historical cursor.
 
 ## 5. Explicit exclusions
 
@@ -524,8 +537,9 @@ uses a string or `null` as specified in §5. It retains every version 2 field
 and invariant, including review/gate state. It is not
 down-convertible for older readers, which must reject version 3 explicitly.
 Version 4 retains version 3's metadata representation and adds the optional
-review-request `known_stale` and `approval_stale` markers. Readers that do
-not support version 4 must reject it rather than discard stale evidence.
+review-request `known_stale` and `approval_stale` markers, plus per-approval
+staleness and future-position fields. Readers that do not support version 4
+must reject it rather than discard stale evidence.
 
 Export remains deterministic for a fixed logical project state. Volatile
 values such as export time do not alter record ordering or record content.

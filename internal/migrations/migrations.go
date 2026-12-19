@@ -78,6 +78,9 @@ var activityOrderSQL string
 //go:embed sql/020_review_staleness.sql
 var reviewStalenessSQL string
 
+//go:embed sql/021_approval_staleness.sql
+var approvalStalenessSQL string
+
 // Tests verify this checksum against the exact embedded SQL bytes. After an
 // intentional edit, regenerate it with: shasum -a 256 internal/migrations/sql/001_initial_schema.sql
 const initialSchemaChecksum = "2a072c9af462f54b08026d68108b5c0f2c17e7a0eec1ff9366b9824a63ef80ef"
@@ -100,6 +103,7 @@ const ftsIdentityChecksum = "be12e3016458dc12785707556491bdf8f82dcbb7e84acd4cd56
 const reviewListIndexChecksum = "5312406d1de72fcda7286d7fd7090470a37f177f4e0602c04dab3fadd8fb3ec5"
 const activityOrderChecksum = "9deaaa37296ab7dcb060e66ab8517725853bf879eff171c3ed208d0e8018e987"
 const reviewStalenessChecksum = "c9cff07d27daa02b4d6a6dc68dbcaf6405bec3770470ce5c7d39bd61d66ee736"
+const approvalStalenessChecksum = "b10f54b37b537e16df4b2085a8f1590cc488ede371b65a1c1197c778ad26aadf"
 
 var (
 	migrationNamePattern = regexp.MustCompile(`^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$`)
@@ -223,6 +227,12 @@ var (
 			name:     "review_staleness",
 			checksum: reviewStalenessChecksum,
 			sql:      reviewStalenessSQL,
+		},
+		{
+			version:  21,
+			name:     "approval_staleness",
+			checksum: approvalStalenessChecksum,
+			sql:      approvalStalenessSQL,
 		},
 	}
 )

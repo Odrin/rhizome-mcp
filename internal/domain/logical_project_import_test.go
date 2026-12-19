@@ -130,8 +130,43 @@ func TestLogicalProjectVersion4ReviewStalenessCompatibility(t *testing.T) {
 			t.Errorf("version 4 accepted invalid approval marker %#v", invalid)
 		}
 	}
+	if _, err := domain.ParseLogicalProjectImportPlan(makeDocument(4, false, true)); err == nil {
+		t.Fatal("version 4 accepted an actionable request with a stale-approval marker")
+	}
 	if _, err := domain.ParseLogicalProjectImportPlan(makeDocument(3, true, true)); err == nil {
 		t.Fatal("version 3 accepted the version 4 stale marker")
+	}
+}
+
+func TestGatesApprovalStalenessFieldsAreVersionedAndStrict(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		version int
+		record  string
+		wantErr bool
+	}{
+		{name: "v4 markers", version: 4, record: `{"known_stale":true,"future_cursor_offset":2}`},
+		{name: "v3 rejects marker", version: 3, record: `{"known_stale":false}`, wantErr: true},
+		{name: "v3 rejects offset", version: 3, record: `{"future_cursor_offset":1}`, wantErr: true},
+		{name: "null marker", version: 4, record: `{"known_stale":null}`, wantErr: true},
+		{name: "case variant", version: 4, record: `{"Known_Stale":true}`, wantErr: true},
+		{name: "zero offset", version: 4, record: `{"future_cursor_offset":0}`, wantErr: true},
+		{name: "negative offset", version: 4, record: `{"future_cursor_offset":-1}`, wantErr: true},
+		{name: "fractional offset", version: 4, record: `{"future_cursor_offset":1.5}`, wantErr: true},
+		{name: "null offset", version: 4, record: `{"future_cursor_offset":null}`, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			document := domain.LogicalProjectDocument{
+				Version: tt.version,
+				Extensions: map[string]json.RawMessage{
+					"gates": json.RawMessage(`{"version":1,"review_approvals":[` + tt.record + `]}`),
+				},
+			}
+			_, err := document.DecodeGatesExtension()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("DecodeGatesExtension() error = %v, want error %t", err, tt.wantErr)
+			}
+		})
 	}
 }
 

@@ -3,6 +3,8 @@ package domain
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"strings"
 )
 
 // LogicalProjectDocument is the logical project interchange document, versions
@@ -625,6 +627,8 @@ type LogicalReviewApproval struct {
 	TargetEventID      int64  `json:"target_event_id"`
 	Version            int64  `json:"version"`
 	CreatedAt          string `json:"created_at"`
+	KnownStale         bool   `json:"known_stale,omitempty"`
+	FutureCursorOffset int64  `json:"future_cursor_offset,omitempty"`
 }
 
 // DecodeGatesExtension returns the workflow-gate state carried in
@@ -646,6 +650,41 @@ func (document LogicalProjectDocument) DecodeGatesExtension() (LogicalGatesExten
 	}
 	if extension.Version != LogicalGatesExtensionVersion {
 		return LogicalGatesExtension{}, unsupportedFormatVersionError(path + ".version")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return LogicalGatesExtension{}, decodeError(err, path)
+	}
+	for key, value := range fields {
+		if !strings.EqualFold(key, "review_approvals") {
+			continue
+		}
+		var approvals []map[string]json.RawMessage
+		if err := json.Unmarshal(value, &approvals); err != nil {
+			return LogicalGatesExtension{}, decodeError(err, path+".review_approvals")
+		}
+		for index, approval := range approvals {
+			for field, marker := range approval {
+				if !strings.EqualFold(field, "known_stale") && !strings.EqualFold(field, "future_cursor_offset") {
+					continue
+				}
+				markerPath := fmt.Sprintf("%s.review_approvals[%d].%s", path, index, field)
+				if document.Version < 4 || (field != "known_stale" && field != "future_cursor_offset") {
+					return LogicalGatesExtension{}, invalidArgumentPath(markerPath, "UNKNOWN_KEY", "unsupported field")
+				}
+				if field == "known_stale" {
+					marker = bytes.TrimSpace(marker)
+					if !bytes.Equal(marker, []byte("true")) && !bytes.Equal(marker, []byte("false")) {
+						return LogicalGatesExtension{}, invalidArgumentPath(markerPath, "INVALID_JSON_TYPE", "expected a boolean")
+					}
+				} else {
+					var offset int64
+					if err := json.Unmarshal(marker, &offset); err != nil || offset <= 0 {
+						return LogicalGatesExtension{}, invalidArgumentPath(markerPath, "INVALID", "expected a positive integer")
+					}
+				}
+			}
+		}
 	}
 	return extension, nil
 }

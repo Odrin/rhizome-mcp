@@ -510,6 +510,7 @@ func TestMigrateExistingProjectMigratesStaleProject(t *testing.T) {
 			return err
 		}
 		for _, statement := range []string{
+			"DROP TABLE review_approval_staleness",
 			"DROP TRIGGER issue_events_preserve_future_review_staleness",
 			"DROP TRIGGER review_requests_known_stale_immutable",
 			"DROP TRIGGER review_requests_approval_stale_immutable",

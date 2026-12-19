@@ -307,17 +307,8 @@ func TestProjectsMigrateCommandMigratesStaleProject(t *testing.T) {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM schema_migrations WHERE version = ?", migrations.CurrentVersion()); err != nil {
 			return err
 		}
-		for _, statement := range []string{
-			"DROP TRIGGER issue_events_preserve_future_review_staleness",
-			"DROP TRIGGER review_requests_known_stale_immutable",
-			"DROP TRIGGER review_requests_approval_stale_immutable",
-			"DROP INDEX idx_review_requests_unmarked_event",
-			"ALTER TABLE review_requests DROP COLUMN known_stale",
-			"ALTER TABLE review_requests DROP COLUMN approval_stale",
-		} {
-			if _, err := tx.ExecContext(ctx, statement); err != nil {
-				return err
-			}
+		if _, err := tx.ExecContext(ctx, "DROP TABLE review_approval_staleness"); err != nil {
+			return err
 		}
 		return nil
 	}); err != nil {
