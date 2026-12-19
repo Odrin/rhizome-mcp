@@ -568,6 +568,19 @@ func TestReviewRepositoryCreateIsIdempotentForConcurrentDuplicates(t *testing.T)
 	if !errors.Is(err, &domain.Error{Code: domain.CodeReviewAlreadyExists}) {
 		t.Fatalf("conflicting create error = %v, want REVIEW_ALREADY_EXISTS", err)
 	}
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE issues SET version = 2 WHERE id = ?`, issueID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := currentEventPosition(t, fixture.ctx, fixture.db)
+	if _, err := fixture.repository.CreateReviewRequest(fixture.ctx, command); !errors.Is(err, &domain.Error{Code: domain.CodeReviewTargetStale}) {
+		t.Fatalf("stale duplicate create error = %v, want STALE_REVIEW_TARGET", err)
+	}
+	if after := currentEventPosition(t, fixture.ctx, fixture.db); after != before {
+		t.Fatalf("stale duplicate wrote events: before=%d after=%d", before, after)
+	}
 }
 
 func TestReviewRepositoryRecreateSnapshotsCurrentPolicy(t *testing.T) {

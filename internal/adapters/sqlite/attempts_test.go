@@ -637,6 +637,68 @@ func TestReviewAttemptRejectsCorruptTargetWithoutCompleting(t *testing.T) {
 	}
 }
 
+func TestReviewAttemptRejectsMismatchedTarget(t *testing.T) {
+	for _, field := range []string{"issue_id", "issue_version", "latest_event_id"} {
+		t.Run(field, func(t *testing.T) {
+			fixture := newAttemptTestFixture(t, "review-target-mismatch")
+			defer fixture.close()
+			issue := createAttemptIssue(t, fixture, "review target", domain.StatusReview)
+			otherIssue := createAttemptIssue(t, fixture, "other issue", domain.StatusReady)
+			claim, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			repository, err := sqlite.NewReviewRepository(fixture.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := repository.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+				RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issue.ID,
+				TargetIssueVersion: issue.Issue.Version, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
+				Purposes: []string{"implementation"}, OccurredAt: fixture.clock.Now(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := repository.ClaimReviewRequest(fixture.ctx, ports.ReviewMutationCommand{
+				RequestID: created.Request.ID, ExpectedVersion: created.Request.Version,
+				ActiveAttemptID: &claim.Attempt.ID, OccurredAt: fixture.clock.Now(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var value any
+			switch field {
+			case "issue_id":
+				value = otherIssue.ID
+			case "issue_version":
+				value = created.Target.IssueVersion + 1
+			case "latest_event_id":
+				value = created.Target.LatestEventID + 1
+			}
+			if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+				_, err := tx.ExecContext(ctx, `UPDATE review_targets SET `+field+` = ? WHERE id = ?`, value, created.Target.ID)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			input := finishInput(claim, domain.AttemptOutcomeCompleted)
+			input.ReviewOutcome = reviewPointer(domain.ReviewOutcomeApproved)
+			if _, err := fixture.attempts.FinishAttempt(fixture.ctx, input); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+				t.Fatalf("FinishAttempt() error = %v, want STORAGE_CORRUPT", err)
+			}
+			var outcomes, approvals int
+			if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+				return query.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM review_outcomes WHERE request_id = ?), (SELECT COUNT(*) FROM review_approvals WHERE request_id = ?)`, created.Request.ID, created.Request.ID).Scan(&outcomes, &approvals)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if outcomes != 0 || approvals != 0 {
+				t.Fatalf("mismatched target wrote outcomes=%d approvals=%d", outcomes, approvals)
+			}
+		})
+	}
+}
+
 func TestReviewAttemptChangesRequestedCompletesIssueToReady(t *testing.T) {
 	fixture := newAttemptTestFixture(t, "review-changes-requested")
 	defer fixture.close()

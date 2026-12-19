@@ -165,6 +165,13 @@ func (repository *ReviewRepository) CreateReviewRequest(ctx context.Context, com
 				if err != nil {
 					return err
 				}
+				stale, err := reviewTargetStale(ctx, tx, activeRequest.IssueID, activeRequest.TargetIssueVersion, activeRequest.TargetEventID)
+				if err != nil {
+					return err
+				}
+				if stale {
+					return staleReviewTargetError()
+				}
 				result.Request = *activeRequest
 				result.Target = target
 				return nil

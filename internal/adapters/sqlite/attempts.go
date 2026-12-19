@@ -1333,8 +1333,12 @@ func (repository *AttemptRepository) FinishAttempt(ctx context.Context, command 
 				if err != nil {
 					return err
 				}
-				if _, err := reviewTargetFromRow(target); err != nil {
+				parsedTarget, err := reviewTargetFromRow(target)
+				if err != nil {
 					return err
+				}
+				if parsedTarget.IssueID != reviewRequest.IssueID || parsedTarget.IssueVersion != reviewRequest.TargetIssueVersion || parsedTarget.LatestEventID != reviewRequest.TargetEventID {
+					return domain.NewError(domain.CodeStorageCorrupt, "review request does not match its frozen target", false)
 				}
 				// The same predicate get/list, claim, and release apply, in
 				// this transaction: completion asked the question with its
