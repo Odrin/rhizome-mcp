@@ -21,6 +21,11 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-publication
+  queue: max
+  cancel-in-progress: false
+
 jobs:
   build-release-assets:
     name: Build release assets
@@ -30,6 +35,7 @@ jobs:
     # (directly or transitively) and cascades to "skipped" automatically.
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -103,6 +109,7 @@ jobs:
     needs:
       - build-release-assets
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
         with:
@@ -142,7 +149,7 @@ jobs:
           chmod +x "$BINARY"
           # Verify --version output contains the tag's version
           OUTPUT=$("$BINARY" --version)
-          if ! echo "$OUTPUT" | grep -q "$VERSION"; then
+          if ! grep -Fq -- "$VERSION" <<< "$OUTPUT"; then
             echo "Binary version check failed. Expected $VERSION in: $OUTPUT" >&2
             exit 1
           fi
@@ -153,6 +160,7 @@ jobs:
     needs:
       - verify
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -217,6 +225,7 @@ jobs:
       - npm-launcher
       - verify
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     # This job's success/failure does not affect upload-release-assets (it has
     # no publish-npm dependency), but release-status reports partial releases.
     permissions:
@@ -333,6 +342,7 @@ jobs:
       ((github.event_name == 'release' && needs.publish-npm.result == 'success') ||
       (github.event_name == 'workflow_dispatch' && inputs.target == 'mcp-registry'))
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     # Same isolation rule as publish-npm: release assets remain independent,
     # while release-status reports a registry-listing failure.
     permissions:
@@ -458,6 +468,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' && needs.upload-release-assets.result == 'skipped')) &&
       (github.event_name == 'release' || inputs.target == 'vscode')
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     # Marketplace failures remain isolated from release assets, while
     # release-status reports the partial release.
     permissions:
@@ -606,6 +617,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' && needs.upload-release-assets.result == 'skipped')) &&
       (github.event_name == 'release' || inputs.target == 'vscode')
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     # Open VSX failures remain isolated from release assets, while
     # release-status reports the partial release. No release-asset writes here
     # (the VSIXes are already attached by publish-vscode-extension).
@@ -725,6 +737,7 @@ jobs:
     # launcher before an irreversible npm publish.
     if: github.event_name == 'release'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -817,6 +830,7 @@ jobs:
       - publish-vscode-extension
       - publish-open-vsx
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check publish job results
         env:
@@ -913,6 +927,7 @@ jobs:
     needs:
       - release-status
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:

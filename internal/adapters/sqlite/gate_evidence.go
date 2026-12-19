@@ -115,7 +115,7 @@ func (repository *AttemptRepository) SubmitGateEvidence(ctx context.Context, com
 		var eventType string
 		switch lookupErr {
 		case sql.ErrNoRows:
-			evidenceID, version, eventType = command.EvidenceID, 1, "evidence_submitted"
+			evidenceID, eventType = command.EvidenceID, "evidence_submitted"
 			if _, err := tx.ExecContext(ctx, `INSERT INTO gate_evidence(
 				id, attempt_id, issue_id, key, result, summary, details, artifact_ids_json, version, created_at, updated_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,

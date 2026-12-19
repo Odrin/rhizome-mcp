@@ -11,10 +11,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     name: Test
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -69,16 +74,91 @@ jobs:
         working-directory: packages/npm/rhizome-mcp
         run: node --test test/*.test.js
 
-      # Seed corpora run everywhere as ordinary unit tests; the generative pass
-      # costs wall-clock time, so it runs on Linux only with a short fixed
-      # budget. A crash writes its input under testdata/, which then becomes a
-      # permanent seed on every platform.
-      - name: Fuzz untrusted-input parsers
+      - name: Run Board Node tests
         if: matrix.os == 'ubuntu-latest'
         run: |
-          go test ./internal/pagination/ -run='^$' -fuzz=FuzzCodecDecode -fuzztime=30s
-          go test ./internal/normalization/ -run='^$' -fuzz=FuzzCanonicalizer -fuzztime=30s
-          go test ./internal/domain/ -run='^$' -fuzz=FuzzParseLogicalProjectImportPlan -fuzztime=30s
+          node --test \
+            internal/adapters/cli/board_live_refresh_test.js \
+            internal/adapters/cli/board_search_test.js
+
+      - name: Run npm publisher tests
+        if: matrix.os == 'ubuntu-latest'
+        run: node --test packages/npm/scripts/publish.test.mjs
+
+      - name: Run installer shell fixtures
+        if: matrix.os == 'ubuntu-latest'
+        run: bash scripts/install_test.sh
+
+      - name: Run native Windows installer tests
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: ./scripts/install_windows_test.ps1
+
+      - name: Run demo safety test
+        if: matrix.os == 'ubuntu-latest'
+        run: bash demo/demo_state_test.sh
+
+      - name: Run CI workflow offline checks
+        if: matrix.os == 'ubuntu-latest'
+        run: bash scripts/ci_workflow_test.sh
+
+      # Seed corpora run everywhere as ordinary unit tests. The generative pass
+      # runs only on Linux, with an exact fuzz target name and package for each
+      # of the ten fuzz targets. Anchored regexes prevent silent omissions.
+      - name: Run ten fuzz targets
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          FUZZTIME=10s
+          if [ "${{ github.event_name }}" = "push" ]; then
+            FUZZTIME=30s
+          fi
+          go test ./internal/pagination/ -run='^$' -fuzz='^FuzzCodecDecode$' "-fuzztime=$FUZZTIME"
+          go test ./internal/normalization/ -run='^$' -fuzz='^FuzzCanonicalizer$' "-fuzztime=$FUZZTIME"
+          go test ./internal/domain/ -run='^$' -fuzz='^FuzzParseLogicalProjectImportPlan$' "-fuzztime=$FUZZTIME"
+          go test ./internal/domain/ -run='^$' -fuzz='^FuzzNormalizePathIdempotent$' "-fuzztime=$FUZZTIME"
+          go test ./internal/domain/ -run='^$' -fuzz='^FuzzNormalizeLogicalIdempotent$' "-fuzztime=$FUZZTIME"
+          go test ./internal/domain/ -run='^$' -fuzz='^FuzzPreparedOverlap$' "-fuzztime=$FUZZTIME"
+          go test ./internal/domain/ -run='^$' -fuzz='^FuzzOverlapsSymmetric$' "-fuzztime=$FUZZTIME"
+          go test ./internal/domain/ -run='^$' -fuzz='^FuzzWorkflowPolicyInputValidateNoPanic$' "-fuzztime=$FUZZTIME"
+          go test ./internal/domain/ -run='^$' -fuzz='^FuzzGateSnapshotFingerprintOrderIndependent$' "-fuzztime=$FUZZTIME"
+          go test ./internal/domain/ -run='^$' -fuzz='^FuzzEvaluateGateNoPanicAndPartitionsRequirements$' "-fuzztime=$FUZZTIME"
+
+      - name: Install pinned ShellCheck
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            -o shellcheck-v0.12.0.linux.x86_64.tar.xz \
+            https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz
+          printf '%s  %s\n' '28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754' \
+            shellcheck-v0.12.0.linux.x86_64.tar.xz | sha256sum --check --strict
+          tar -xJf shellcheck-v0.12.0.linux.x86_64.tar.xz
+
+      - name: Run ShellCheck
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          ./shellcheck-v0.12.0/shellcheck -x -P demo --severity=warning \
+            scripts/install.sh scripts/install_test.sh scripts/sync-plugin-skills.sh \
+            demo/lib.sh demo/01-lease-expiry.sh demo/02-reservation-conflict.sh \
+            demo/03-seed-board.sh demo/04-review-superseded.sh demo/record.sh
+
+      # This is a deliberately focused gate: govet and ineffassign are the only
+      # selected linters. Other golangci-lint defaults and the existing Linux
+      # finding backlog are intentionally out of scope; findings are not blanket
+      # suppressed and must be fixed or addressed separately.
+      - name: Run focused Go lint
+        if: matrix.os == 'ubuntu-latest'
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: v2.16.0
+          args: --timeout=5m --enable-only=govet,ineffassign ./...
+
+      - name: Run pinned govulncheck
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
 
   race-smoke:
     name: Race smoke
@@ -137,6 +217,7 @@ jobs:
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     outputs:
       unit-coverage: ${{ steps.unit-coverage.outputs.total-coverage }}
       unit-color: ${{ steps.unit-coverage.outputs.badge-color }}
@@ -201,6 +282,7 @@ jobs:
     needs: coverage
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     concurrency:
