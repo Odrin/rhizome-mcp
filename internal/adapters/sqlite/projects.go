@@ -2371,8 +2371,8 @@ func parseLogicalStringArray(field, value string) ([]string, error) {
 	if !json.Valid([]byte(value)) {
 		return nil, corruptLogicalProjectField(fmt.Errorf("invalid JSON for %s", field), field, "INVALID_JSON")
 	}
-	var result []string
-	if err := json.Unmarshal([]byte(value), &result); err != nil {
+	result, err := unmarshalArtifactIDs([]byte(value))
+	if err != nil {
 		return nil, corruptLogicalProjectField(err, field, "INVALID_JSON_TYPE")
 	}
 	if result == nil {

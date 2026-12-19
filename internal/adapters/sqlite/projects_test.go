@@ -63,6 +63,62 @@ func TestLogicalProjectImportIgnoresDerivedSearchIdentity(t *testing.T) {
 	}
 }
 
+func TestLogicalProjectExportRejectsNullReviewArtifactElements(t *testing.T) {
+	for _, table := range []string{"review_targets", "review_requests"} {
+		t.Run(table, func(t *testing.T) {
+			fixture := newAttemptTestFixture(t, "export-null-review-artifact")
+			defer fixture.close()
+			issue := createAttemptIssue(t, fixture, "review issue", domain.StatusReview)
+			reviews, err := sqlite.NewReviewRepository(fixture.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := reviews.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+				RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issue.ID,
+				TargetIssueVersion: issue.Issue.Version, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
+				Purposes: []string{"implementation"}, OccurredAt: fixture.clock.Now(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := created.Request.ID
+			if table == "review_targets" {
+				id = created.Target.ID
+			}
+			if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+				_, err := tx.ExecContext(ctx, `UPDATE `+table+` SET artifact_ids_json = '[null]' WHERE id = ?`, id)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			repository, err := sqlite.NewProjectRepository(fixture.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := repository.ExportLogicalProject(fixture.ctx); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+				t.Fatalf("ExportLogicalProject() error = %v, want STORAGE_CORRUPT", err)
+			}
+			if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+				_, err := tx.ExecContext(ctx, `UPDATE `+table+` SET artifact_ids_json = 'null' WHERE id = ?`, id)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			exported, err := repository.ExportLogicalProject(fixture.ctx)
+			if err != nil {
+				t.Fatalf("export legacy null artifact list: %v", err)
+			}
+			encoded, err := domain.MarshalLogicalProjectDocument(exported)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := domain.ParseLogicalProjectImportPlan(encoded); err != nil {
+				t.Fatalf("reimport legacy null artifact list: %v", err)
+			}
+		})
+	}
+}
+
 func TestProjectRepositoryReturnsMetadataAndDeterministicMaximums(t *testing.T) {
 	db, now := openProjectDatabase(t, "Project name", "Project instructions")
 	ctx := context.Background()

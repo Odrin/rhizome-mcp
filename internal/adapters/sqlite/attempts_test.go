@@ -1210,6 +1210,11 @@ func TestCancelReviewRejectsBoundWorkAttempt(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	input := finishInput(claim, domain.AttemptOutcomeCompleted)
+	input.TargetIssueStatus = statusPointer(domain.StatusReady)
+	if _, err := fixture.attempts.FinishAttempt(fixture.ctx, input); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+		t.Fatalf("work FinishAttempt() error = %v, want STORAGE_CORRUPT", err)
+	}
 	request, err := reviews.GetReviewRequest(fixture.ctx, requestID)
 	if err != nil {
 		t.Fatal(err)

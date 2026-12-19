@@ -60,6 +60,56 @@ func TestNewBoardSnapshotRepositoryRejectsNilDB(t *testing.T) {
 	}
 }
 
+func TestBoardSnapshotRejectsCorruptReviewTarget(t *testing.T) {
+	for _, corruption := range []string{"null element", "missing"} {
+		t.Run(corruption, func(t *testing.T) {
+			db, path, now, _, bundle := openBoardSnapshotFixture(t)
+			issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA0"
+			if err := seedIssue(t, db, issueID, 1, domain.StatusReview, "review issue", nil, nil, now); err != nil {
+				t.Fatal(err)
+			}
+			reviews, err := sqlite.NewReviewRepository(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := reviews.CreateReviewRequest(context.Background(), ports.CreateReviewRequestCommand{
+				RequestID: "01ARZ3NDEKTSV4RRFFQ69G5FA1", TargetID: "01ARZ3NDEKTSV4RRFFQ69G5FA2",
+				IssueID: issueID, TargetIssueVersion: 1, TargetEventID: currentEventPosition(t, context.Background(), db),
+				Purposes: []string{"implementation"}, OccurredAt: now,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if corruption == "missing" {
+				raw, err := sql.Open("sqlite", path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer raw.Close()
+				conn, err := raw.Conn(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				if _, err := conn.ExecContext(context.Background(), `PRAGMA foreign_keys = OFF`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := conn.ExecContext(context.Background(), `DELETE FROM review_targets WHERE id = ?`, created.Target.ID); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := db.Write(context.Background(), func(ctx context.Context, tx sqlite.Executor) error {
+				_, err := tx.ExecContext(ctx, `UPDATE review_targets SET artifact_ids_json = '[null]' WHERE id = ?`, created.Target.ID)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := bundle.BoardService.GetBoard(context.Background()); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+				t.Fatalf("GetBoard() error = %v, want STORAGE_CORRUPT", err)
+			}
+		})
+	}
+}
+
 func TestBoardSnapshotFiltersOverdueReservationsBeforeLimit(t *testing.T) {
 	db, _, now, fakeClock, bundle := openBoardSnapshotFixture(t)
 	liveIssueID := "01ARZ3NDEKTSV4RRFFQ69G5FA0"

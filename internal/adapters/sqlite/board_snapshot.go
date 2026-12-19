@@ -563,10 +563,16 @@ func loadOpenReviewRequestsSnapshot(ctx context.Context, query Queryer, limit in
 	if err := rows.Err(); err != nil {
 		return nil, false, err
 	}
+	if err := rows.Close(); err != nil {
+		return nil, false, err
+	}
 
 	hasMore := len(items) > limit
 	if hasMore {
 		items = items[:limit]
+	}
+	if err := batchReviewTargetStaleness(ctx, query, items, make(map[string]bool)); err != nil {
+		return nil, false, err
 	}
 	return items, hasMore, nil
 }

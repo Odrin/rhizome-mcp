@@ -1323,11 +1323,13 @@ func (repository *AttemptRepository) FinishAttempt(ctx context.Context, command 
 			return err
 		}
 		var reviewRequest *domain.ReviewRequest
-		if kind == domain.AttemptKindReview && input.Outcome == domain.AttemptOutcomeCompleted {
+		if input.Outcome == domain.AttemptOutcomeCompleted {
 			reviewRequest, err = loadActiveReviewRequestForAttempt(ctx, tx, command.AttemptID)
 			if err != nil {
 				return err
 			}
+		}
+		if kind == domain.AttemptKindReview && input.Outcome == domain.AttemptOutcomeCompleted {
 			if reviewRequest != nil && reviewRequest.Status == domain.ReviewRequestStatusClaimed && reviewRequest.ActiveAttemptID != nil && *reviewRequest.ActiveAttemptID == command.AttemptID {
 				target, err := scanReviewTargetRow(tx.QueryRowContext(ctx, `SELECT `+reviewTargetColumns+` FROM review_targets WHERE id = ?`, reviewRequest.TargetID))
 				if isNoRowsError(err) {
