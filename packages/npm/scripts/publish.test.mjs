@@ -14,7 +14,13 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { publishPackage, waitForPublishedVersion, publishRelease } from './publish.mjs';
+import {
+  NPM_VIEW_TIMEOUT_MS,
+  runCapture,
+  publishPackage,
+  waitForPublishedVersion,
+  publishRelease,
+} from './publish.mjs';
 
 const notFound = { ok: false, stdout: JSON.stringify({ error: { code: 'E404', summary: 'Not Found' } }), stderr: '' };
 const failureCases = [
@@ -223,6 +229,87 @@ test('npm JSON error code is allowlisted and sentinel code is hidden', (testCont
   );
 });
 
+test('npm view timeout uses the production 30 second threshold and killSignal SIGKILL', (testContext) => {
+  assert.equal(NPM_VIEW_TIMEOUT_MS, 30_000);
+
+  const fake = makeFakeNpm(testContext);
+  const oldPath = process.env.PATH;
+  const oldFakeLog = process.env.FAKE_NPM_LOG;
+  process.env.PATH = `${fake.root}:${oldPath || ''}`;
+  process.env.FAKE_NPM_LOG = fake.logPath;
+  process.env.FAKE_STALL_VIEW = '1';
+  testContext.after(() => {
+    process.env.PATH = oldPath;
+    if (oldFakeLog === undefined) delete process.env.FAKE_NPM_LOG;
+    else process.env.FAKE_NPM_LOG = oldFakeLog;
+    delete process.env.FAKE_STALL_VIEW;
+  });
+
+  const direct = spawnSync(fake.npmPath, ['view', 'rhizome-mcp', 'version', '--json'], {
+    cwd: fake.root,
+    encoding: 'utf8',
+    timeout: 500,
+    killSignal: 'SIGKILL',
+  });
+  assert.equal(direct.error?.code, 'ETIMEDOUT', JSON.stringify(direct));
+
+  const started = Date.now();
+  assert.throws(
+    () => runCapture('npm', ['view', 'rhizome-mcp', 'version', '--json'], fake.root, 500),
+    (error) => {
+      assert.match(error.message, /timed out after 500 ms/);
+      assert.doesNotMatch(error.message, /E404/);
+      return true;
+    },
+  );
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 5_000, `stalled npm view took ${elapsed} ms`);
+  assert.equal(readFileSync(fake.logPath, 'utf8').includes('"args":["view"'), true);
+});
+
+test('npm view spawn errors are explicit and do not expose output', (testContext) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'rhizome-missing-npm-'));
+  testContext.after(() => rmSync(root, { recursive: true, force: true }));
+  assert.throws(
+    () => runCapture(path.join(root, 'missing-npm'), ['view', 'rhizome-mcp', 'version', '--json'], root, 500),
+    /failed to start/,
+  );
+});
+
+test('timed out idempotency lookup stops immediately without publication', (testContext) => {
+  const state = fixture(testContext, notFound);
+  let captureCalls = 0;
+  state.commands.capture = () => {
+    captureCalls++;
+    throw new Error('npm view timed out after 250 ms');
+  };
+  assert.throws(
+    () => publishPackage(state.root, 'rhizome-mcp', '1.2.3', false, {}, state.commands),
+    /timed out/,
+  );
+  assert.equal(captureCalls, 1);
+  assert.deepEqual(state.writes, []);
+});
+
+test('timed out visibility lookup stops immediately without retry', (testContext) => {
+  let captureCalls = 0;
+  let delays = 0;
+  assert.throws(
+    () => waitForPublishedVersion('@rhizome-mcp/linux-x64', '1.2.3', {
+      capture() {
+        captureCalls++;
+        throw new Error('npm view timed out after 250 ms');
+      },
+      delay() {
+        delays++;
+      },
+    }),
+    /timed out/,
+  );
+  assert.equal(captureCalls, 1);
+  assert.equal(delays, 0);
+});
+
 test('publishRelease dependency injection stops before main on platform lookup failure', (testContext) => {
   const root = mkdtempSync(path.join(tmpdir(), 'rhizome-publish-order-test-'));
   testContext.after(() => rmSync(root, { recursive: true, force: true }));
@@ -322,29 +409,39 @@ fs.appendFileSync(logPath, JSON.stringify({ args, cwd: process.cwd() }) + '\\n')
 if (args[0] === 'view') {
   const nameRef = args[1];
   const field = args[2];
-  if (process.env.FAKE_LOOKUP_FAIL_PKG && nameRef.startsWith(process.env.FAKE_LOOKUP_FAIL_PKG + '@')) {
-    process.stdout.write(JSON.stringify({ error: { code: 'E401' } }));
-    process.exit(0);
-  }
-  if (field === 'versions') {
-    process.stdout.write(JSON.stringify(['0.0.1']));
-    process.exit(0);
-  }
-  if (process.env.FAKE_VISIBILITY_UNAVAILABLE === '1' && nameRef.includes('@')) {
-    const exactPath = process.env.FAKE_VISIBILITY_COUNT;
-    let count = 0;
-    try { count = Number(fs.readFileSync(exactPath, 'utf8')); } catch {}
-    count++;
-    fs.writeFileSync(exactPath, String(count));
-    if (count > 1) {
-      process.stdout.write(JSON.stringify({ error: { code: 'E404' } }));
+  if (process.env.FAKE_STALL_VIEW === '1') {
+    process.stdout.write(JSON.stringify({ error: { code: 'E404' } }));
+    process.stderr.write('SENTINEL_STALL_OUTPUT');
+    process.on('SIGTERM', () => {});
+    setInterval(() => {}, 1000);
+  } else {
+    if (process.env.FAKE_LOOKUP_FAIL_PKG && nameRef.startsWith(process.env.FAKE_LOOKUP_FAIL_PKG + '@')) {
+      process.stdout.write(JSON.stringify({ error: { code: 'E401' } }));
+      process.exit(0);
+    }
+    if (field === 'versions') {
+      process.stdout.write(JSON.stringify(['0.0.1']));
+      process.exit(0);
+    }
+    if (process.env.FAKE_VISIBILITY_UNAVAILABLE === '1' && nameRef.includes('@')) {
+      const exactPath = process.env.FAKE_VISIBILITY_COUNT;
+      let count = 0;
+      try { count = Number(fs.readFileSync(exactPath, 'utf8')); } catch {}
+      count++;
+      fs.writeFileSync(exactPath, String(count));
+      if (count > 1) {
+        process.stdout.write(JSON.stringify({ error: { code: 'E404' } }));
+        process.exit(1);
+      }
+    }
+    process.stdout.write(JSON.stringify({ error: { code: 'E404' } }));
+    if (!process.env.FAKE_STALL_VIEW) {
       process.exit(1);
     }
   }
-  process.stdout.write(JSON.stringify({ error: { code: 'E404' } }));
-  process.exit(1);
 }
 
+if (args[0] !== 'view') {
 if (args[0] === 'publish') {
   const pkgDir = path.basename(process.cwd());
   if (process.env.FAKE_FAIL_PUBLISH_PKG === pkgDir) {
@@ -369,6 +466,7 @@ if (args[0] === 'publish') {
 
 process.stderr.write('unexpected fake npm invocation');
 process.exit(27);
+}
 `);
   chmodSync(npmPath, 0o755);
   testContext.after(() => rmSync(root, { recursive: true, force: true }));

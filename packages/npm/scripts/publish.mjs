@@ -165,6 +165,8 @@ import { spawnSync } from 'node:child_process';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_NPM_ROOT = path.resolve(__dirname, '..');
 
+export const NPM_VIEW_TIMEOUT_MS = 30_000;
+
 // The one-time, hand-published placeholder version every one of the 7
 // packages currently sits at. Never counts as a "real stable release" when
 // deciding whether beta publishes should also chase the `latest` dist-tag.
@@ -264,8 +266,22 @@ function run(cmd, args, cwd) {
   return result.status === 0;
 }
 
-function runCapture(cmd, args, cwd) {
-  const result = spawnSync(cmd, args, { cwd, encoding: 'utf8' });
+export function runCapture(cmd, args, cwd, timeoutMs = NPM_VIEW_TIMEOUT_MS) {
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1) {
+    throw new Error('npm view timeout must be a positive integer');
+  }
+  const result = spawnSync(cmd, args, {
+    cwd,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    killSignal: 'SIGKILL',
+  });
+  if (result.error?.code === 'ETIMEDOUT') {
+    throw new Error(`npm view timed out after ${timeoutMs} ms`);
+  }
+  if (result.error) {
+    throw new Error('npm view failed to start');
+  }
   return {
     ok: result.status === 0,
     stdout: (result.stdout || '').trim(),
