@@ -2,6 +2,7 @@ package domain_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/oklog/ulid/v2"
@@ -114,6 +115,62 @@ func TestLogicalProjectReservationsExtensionRoundTripsThroughParse(t *testing.T)
 	if !ok || destID == record.ID {
 		t.Fatalf("reservation destination ID = %q (present=%t), want a distinct minted ID", destID, ok)
 	}
+}
+
+func TestLogicalProjectReservationsExtensionCaseVariantAliases(t *testing.T) {
+	t.Run("single top-level alias is accepted", func(t *testing.T) {
+		payload := buildReservationDocument(nil, func(namespace map[string]any) {
+			namespace["Records"] = namespace["records"]
+			delete(namespace, "records")
+		})
+		if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+			t.Fatalf("single top-level alias rejected: %v", err)
+		}
+	})
+
+	t.Run("conflicting top-level aliases are rejected", func(t *testing.T) {
+		payload := buildReservationDocument(nil, func(namespace map[string]any) {
+			namespace["Records"] = namespace["records"]
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "DUPLICATE_KEY", "$.extensions.reservations.records")
+	})
+
+	t.Run("single nested alias is accepted", func(t *testing.T) {
+		payload := buildReservationDocument(func(record map[string]any) {
+			record["Attempt_ID"] = record["attempt_id"]
+			delete(record, "attempt_id")
+		}, nil)
+		if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+			t.Fatalf("single nested alias rejected: %v", err)
+		}
+	})
+
+	t.Run("conflicting nested aliases are rejected", func(t *testing.T) {
+		payload := buildReservationDocument(func(record map[string]any) {
+			record["Attempt_ID"] = record["attempt_id"]
+		}, nil)
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "DUPLICATE_KEY", "$.extensions.reservations.records[0].attempt_id")
+	})
+
+	t.Run("opaque normalized JSON preserves case-distinct keys", func(t *testing.T) {
+		payload := buildReservationDocument(func(record map[string]any) {
+			record["normalized_json"] = map[string]any{"kind": "file", "Kind": "directory"}
+		}, nil)
+		plan, err := domain.ParseLogicalProjectImportPlan(payload)
+		if err != nil {
+			t.Fatalf("case-distinct opaque JSON rejected: %v", err)
+		}
+		records, err := plan.Document.DecodeReservationsExtension()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := string(records[0].NormalizedJSON)
+		if !json.Valid(records[0].NormalizedJSON) || !strings.Contains(raw, `"kind":"file"`) || !strings.Contains(raw, `"Kind":"directory"`) {
+			t.Fatalf("opaque normalized JSON changed: %s", raw)
+		}
+	})
 }
 
 // TestLogicalProjectReservationsExtensionAbsentMeansEmpty pins the

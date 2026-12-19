@@ -232,7 +232,12 @@ the original UTF-8 JSON object bytes. The decoded string is limited to
 8192 bytes, must be valid JSON, and must decode to a JSON object. It may
 contain duplicate keys or nesting beyond the outer 64-level limit because
 it is encoded as one string and is validated after the outer document
-binding. Import restores the decoded object **byte for byte**, including
+binding. Decoded metadata has a separate SQLite `json_valid` storage limit:
+the repository's SQLite build accepts container nesting through root-inclusive
+depth 1000 and rejects depth 1001. Bracket characters inside JSON strings,
+including escaped brackets and quotes, do not increase this decoded depth.
+The limit is applied to metadata only, not to opaque event payloads. Import
+restores the decoded object **byte for byte**, including
 whitespace, escape spelling and duplicate keys. Older clients that support
 only versions 1 and 2 must reject versions 3 and 4 explicitly.
 
@@ -263,6 +268,13 @@ names but the document does not carry -- a version 1 document has no review
 entities at all, and a claimed request is excluded (below) while the events
 naming it are not -- is left as history rather than rejected, which is what
 keeps both kinds of document importable.
+For an included review request, however, a review-sourced event payload is
+typed enough to require a valid `target_id`: it must be present, be a canonical
+ULID that resolves to an included review target, and equal that request's
+`target_id`. Missing, malformed, dangling, or mismatched targets are rejected
+at `$.events[i].payload.target_id`; excluded-request history is unchanged.
+An event naming an included request must also have a recognized review event
+type, so that import can remap its references and export a valid typed view.
 
 `events` includes review-workflow event types
 (`review_requested`, `review_claimed`, `review_approved`,
@@ -340,12 +352,22 @@ or every review event would be duplicated. Referential integrity
 particular, `review_requested` history naming a claimed request remains in
 `events` but not `review_events`, even after import and re-export when the
 excluded request no longer exists.
+For an included request, `review_events[].target_id` must equal that request's
+target, and if the projection payload carries `target_id` it must carry the
+same target. Invalid or mismatched typed projections are rejected explicitly;
+historical rows whose requests are excluded are not projected or revalidated.
 
 `extensions` is a reserved top-level object introduced in version 2. Its
 values are namespaced by owning feature (currently `reservations` and
 `gates`) and are not otherwise interpreted or validated by this format; each
 namespace defines and validates its own value shape. See §7 for when a
 feature should add a namespace to `extensions` versus a new top-level array.
+Typed reservation and gate records accept one case-variant spelling of each
+known field, matching `encoding/json` field resolution. If two keys resolve
+to the same typed field -- such as `records` and `Records` -- import rejects
+the record as ambiguous with a duplicate-key field path. Unknown keys keep
+their existing strict unknown-field behavior. `json.RawMessage` blobs remain
+opaque and case-sensitive, so distinct keys inside them are preserved.
 
 ### 4.1. The `gates` namespace (ISSUE-175)
 

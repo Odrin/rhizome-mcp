@@ -1856,6 +1856,120 @@ func assertReservationImportDetail(t *testing.T, err error, wantTopCode, wantCod
 	}
 }
 
+func TestProjectRepositorySQLiteMetadataJSONValidDepthBoundary(t *testing.T) {
+	db, _ := openProjectDatabase(t, "probe", "probe")
+	ctx := context.Background()
+	validDepth := func(depth int) bool {
+		metadata := `{"x":` + strings.Repeat("[", depth-1) + `0` + strings.Repeat("]", depth-1) + `}`
+		var valid bool
+		if err := db.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+			return query.QueryRowContext(ctx, `SELECT json_valid(?)`, metadata).Scan(&valid)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return valid
+	}
+	low, high := 1, 8192
+	for low < high {
+		mid := low + (high-low+1)/2
+		if validDepth(mid) {
+			low = mid
+		} else {
+			high = mid - 1
+		}
+	}
+	if low != domain.MaxSQLiteArtifactMetadataDepth {
+		t.Fatalf("derived SQLite json_valid depth = %d, want %d", low, domain.MaxSQLiteArtifactMetadataDepth)
+	}
+	if validDepth(low + 1) {
+		t.Fatalf("SQLite json_valid unexpectedly accepted depth %d", low+1)
+	}
+
+	makeDocument := func(depth int) domain.LogicalProjectDocument {
+		metadata := "0"
+		for index := 0; index < depth; index++ {
+			metadata = `{"x":` + metadata + `}`
+		}
+		issueID := "01ARZ3NDEKTSV4RRFFQ69G5KB1"
+		return domain.LogicalProjectDocument{
+			Format: "rhizome-logical-project", Version: 3,
+			ExportedAt: "2026-07-14T10:11:12Z",
+			Project: domain.LogicalProjectProject{
+				ID: "01ARZ3NDEKTSV4RRFFQ69G5KB0", Name: nil, Instructions: nil,
+				CreatedAt: "2026-07-14T10:11:12Z", UpdatedAt: "2026-07-14T10:11:12Z",
+			},
+			Issues: []domain.LogicalIssue{{
+				ID: issueID, Type: "task", Title: "Metadata boundary",
+				Description: nil, AcceptanceCriteria: nil, Status: "ready", Priority: "medium",
+				ParentID: nil, BlockedReason: nil, CreatedBySessionID: nil,
+				CreatedAt: "2026-07-14T10:11:12Z", UpdatedAt: "2026-07-14T10:11:12Z",
+				ClosedAt: nil,
+			}},
+			Artifacts: []domain.LogicalArtifact{{
+				ID: "01ARZ3NDEKTSV4RRFFQ69G5KB2", IssueID: issueID, AttemptID: nil,
+				Type: "file", URI: "reports/deep.json", Title: nil,
+				Metadata: json.RawMessage(metadata), CreatedAt: "2026-07-14T10:11:12Z",
+			}},
+		}
+	}
+
+	atLimit, err := domain.MarshalLogicalProjectDocument(makeDocument(low))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := domain.ParseLogicalProjectImportPlan(atLimit)
+	if err != nil {
+		t.Fatalf("dry run rejected metadata at SQLite limit (%d nested objects, wire bytes %d): %v", low, len(atLimit), err)
+	}
+	repository, err := sqlite.NewProjectRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.ApplyLogicalProjectImport(ctx, assignImportDestinationIDs(t, plan)); err != nil {
+		t.Fatalf("apply at SQLite depth limit: %v", err)
+	}
+	exported, err := repository.ExportLogicalProject(ctx)
+	if err != nil {
+		t.Fatalf("export at SQLite depth limit: %v", err)
+	}
+	if len(exported.Artifacts) != 1 || string(exported.Artifacts[0].Metadata) != string(plan.Document.Artifacts[0].Metadata) {
+		t.Fatal("metadata did not round-trip byte for byte")
+	}
+
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(atLimit, &wire); err != nil {
+		t.Fatal(err)
+	}
+	var artifacts []map[string]json.RawMessage
+	if err := json.Unmarshal(wire["artifacts"], &artifacts); err != nil {
+		t.Fatal(err)
+	}
+	artifacts[0]["metadata"], err = json.Marshal(string(makeDocument(low + 1).Artifacts[0].Metadata))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire["artifacts"], err = json.Marshal(artifacts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, version := range []string{"3", "4"} {
+		wire["version"] = json.RawMessage(version)
+		overLimit, err := json.Marshal(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = domain.ParseLogicalProjectImportPlan(overLimit)
+		assertReservationImportDetail(t, err, domain.CodeInvalidArgument, "MAX_DEPTH", "$.artifacts[0].metadata")
+	}
+	unchanged, err := repository.ExportLogicalProject(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unchanged.Artifacts) != 1 || string(unchanged.Artifacts[0].Metadata) != string(exported.Artifacts[0].Metadata) {
+		t.Fatal("rejected dry run changed destination metadata")
+	}
+}
+
 func openProjectDatabase(t *testing.T, name, instructions string) (*sqlite.DB, time.Time) {
 	t.Helper()
 	db, err := sqlite.Open(context.Background(), filepath.Join(t.TempDir(), "project.db"), sqlite.Options{

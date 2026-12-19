@@ -12,6 +12,132 @@ import (
 	"rhizome-mcp/internal/domain"
 )
 
+func TestLogicalProjectReviewSourcePayloadIncludedRequestTargetValidation(t *testing.T) {
+	t.Run("valid included event with no review_events array", func(t *testing.T) {
+		targetID, requestID := ulid.Make().String(), ulid.Make().String()
+		document := buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = 2
+			issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+			document["review_targets"] = []any{map[string]any{"id": targetID, "issue_id": issueID, "issue_version": 1, "latest_event_id": 0, "artifact_ids": []any{}, "created_at": "2026-07-17T18:24:05Z"}}
+			document["review_requests"] = []any{map[string]any{"id": requestID, "target_id": targetID, "issue_id": issueID, "target_issue_version": 1, "target_event_id": 0, "artifact_ids": []any{}, "status": "open", "supersedes_id": nil, "created_at": "2026-07-17T18:24:06Z", "resolved_at": nil}}
+			document["review_outcomes"] = []any{}
+			document["review_events"] = []any{}
+			event := document["events"].([]any)[0].(map[string]any)
+			event["source"] = "review"
+			event["event_type"] = "review_requested"
+			event["payload"] = map[string]any{"request_id": requestID, "target_id": targetID, "opaque": "preserved"}
+		})
+		if _, err := domain.ParseLogicalProjectImportPlan(document); err != nil {
+			t.Fatalf("valid included event rejected: %v", err)
+		}
+	})
+
+	cases := []struct {
+		name, code, field string
+		payload           func(targetID, requestID string) any
+	}{
+		{"missing target", "REQUIRED", "$.events[0].payload.target_id", func(_, requestID string) any { return map[string]any{"request_id": requestID} }},
+		{"wrong target type", "INVALID_JSON_TYPE", "$.events[0].payload.target_id", func(_, requestID string) any { return map[string]any{"request_id": requestID, "target_id": 7} }},
+		{"dangling target", "INVALID_REFERENCE", "$.events[0].payload.target_id", func(_, requestID string) any {
+			return map[string]any{"request_id": requestID, "target_id": ulid.Make().String()}
+		}},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			targetID, requestID := ulid.Make().String(), ulid.Make().String()
+			document := buildLogicalProjectDocument(func(document map[string]any) {
+				document["version"] = 2
+				issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+				document["review_targets"] = []any{map[string]any{"id": targetID, "issue_id": issueID, "issue_version": 1, "latest_event_id": 0, "artifact_ids": []any{}, "created_at": "2026-07-17T18:24:05Z"}}
+				document["review_requests"] = []any{map[string]any{"id": requestID, "target_id": targetID, "issue_id": issueID, "target_issue_version": 1, "target_event_id": 0, "artifact_ids": []any{}, "status": "open", "supersedes_id": nil, "created_at": "2026-07-17T18:24:06Z", "resolved_at": nil}}
+				document["review_outcomes"] = []any{}
+				document["review_events"] = []any{}
+				event := document["events"].([]any)[0].(map[string]any)
+				event["source"] = "review"
+				event["event_type"] = "review_requested"
+				event["payload"] = testCase.payload(targetID, requestID)
+			})
+			_, err := domain.ParseLogicalProjectImportPlan(document)
+			assertDetail(t, err, testCase.code, testCase.field)
+		})
+	}
+
+	t.Run("different included target is rejected", func(t *testing.T) {
+		targetID, otherTargetID, requestID := ulid.Make().String(), ulid.Make().String(), ulid.Make().String()
+		document := buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = 2
+			issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+			document["review_targets"] = []any{
+				map[string]any{"id": targetID, "issue_id": issueID, "issue_version": 1, "latest_event_id": 0, "artifact_ids": []any{}, "created_at": "2026-07-17T18:24:05Z"},
+				map[string]any{"id": otherTargetID, "issue_id": issueID, "issue_version": 1, "latest_event_id": 0, "artifact_ids": []any{}, "created_at": "2026-07-17T18:24:05Z"},
+			}
+			document["review_requests"] = []any{map[string]any{"id": requestID, "target_id": targetID, "issue_id": issueID, "target_issue_version": 1, "target_event_id": 0, "artifact_ids": []any{}, "status": "open", "supersedes_id": nil, "created_at": "2026-07-17T18:24:06Z", "resolved_at": nil}}
+			document["review_outcomes"] = []any{}
+			document["review_events"] = []any{}
+			event := document["events"].([]any)[0].(map[string]any)
+			event["source"] = "review"
+			event["event_type"] = "review_requested"
+			event["payload"] = map[string]any{"request_id": requestID, "target_id": otherTargetID}
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(document)
+		assertDetail(t, err, "INCONSISTENT_REFERENCE", "$.events[0].payload.target_id")
+	})
+
+	t.Run("unknown event type for an included request is rejected", func(t *testing.T) {
+		targetID, requestID := ulid.Make().String(), ulid.Make().String()
+		document := buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = 2
+			issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+			document["review_targets"] = []any{map[string]any{"id": targetID, "issue_id": issueID, "issue_version": 1, "latest_event_id": 0, "artifact_ids": []any{}, "created_at": "2026-07-17T18:24:05Z"}}
+			document["review_requests"] = []any{map[string]any{"id": requestID, "target_id": targetID, "issue_id": issueID, "target_issue_version": 1, "target_event_id": 0, "artifact_ids": []any{}, "status": "open", "supersedes_id": nil, "created_at": "2026-07-17T18:24:06Z", "resolved_at": nil}}
+			event := document["events"].([]any)[0].(map[string]any)
+			event["source"] = "review"
+			event["event_type"] = "unexpected"
+			event["payload"] = map[string]any{"request_id": requestID, "target_id": targetID}
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(document)
+		assertDetail(t, err, "INVALID_ENUM", "$.events[0].event_type")
+	})
+
+	t.Run("excluded request history remains importable", func(t *testing.T) {
+		document := buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = 2
+			document["review_targets"] = []any{}
+			document["review_requests"] = []any{}
+			document["review_outcomes"] = []any{}
+			document["review_events"] = []any{}
+			event := document["events"].([]any)[0].(map[string]any)
+			event["source"] = "review"
+			event["event_type"] = "review_requested"
+			event["payload"] = map[string]any{"request_id": ulid.Make().String()}
+		})
+		plan, err := domain.ParseLogicalProjectImportPlan(document)
+		if err != nil {
+			t.Fatalf("excluded request history rejected: %v", err)
+		}
+		if len(plan.Document.Events) != 1 || plan.Document.Events[0].Payload == nil {
+			t.Fatalf("excluded history changed: %+v", plan.Document.Events)
+		}
+	})
+
+	t.Run("typed review event target must match included request", func(t *testing.T) {
+		targetID, otherTargetID, requestID := ulid.Make().String(), ulid.Make().String(), ulid.Make().String()
+		document := buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = 2
+			issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+			document["review_targets"] = []any{
+				map[string]any{"id": targetID, "issue_id": issueID, "issue_version": 1, "latest_event_id": 0, "artifact_ids": []any{}, "created_at": "2026-07-17T18:24:05Z"},
+				map[string]any{"id": otherTargetID, "issue_id": issueID, "issue_version": 1, "latest_event_id": 0, "artifact_ids": []any{}, "created_at": "2026-07-17T18:24:05Z"},
+			}
+			document["review_requests"] = []any{map[string]any{"id": requestID, "target_id": targetID, "issue_id": issueID, "target_issue_version": 1, "target_event_id": 0, "artifact_ids": []any{}, "status": "open", "supersedes_id": nil, "created_at": "2026-07-17T18:24:06Z", "resolved_at": nil}}
+			document["review_outcomes"] = []any{}
+			document["review_events"] = []any{map[string]any{"source_id": 1, "request_id": requestID, "target_id": otherTargetID, "attempt_id": nil, "event_type": "review_requested", "payload": map[string]any{"request_id": requestID, "target_id": otherTargetID}, "created_at": "2026-07-17T18:24:06Z"}}
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(document)
+		assertDetail(t, err, "INCONSISTENT_REFERENCE", "$.review_events[0].target_id")
+	})
+}
+
 func TestParseLogicalProjectImportPlanJSONDepthAndDuplicateKeys(t *testing.T) {
 	t.Run("accepts depth 64", func(t *testing.T) {
 		payload := buildLogicalProjectDocumentWithNestedPayload(t, 60)
@@ -198,6 +324,72 @@ func TestLogicalProjectLegacyLargeNumbers(t *testing.T) {
 }
 
 func TestParseLogicalProjectImportPlanVersion3ArtifactMetadata(t *testing.T) {
+	t.Run("real SQLite nesting boundary for decoded metadata", func(t *testing.T) {
+		makeMetadata := func(depth int) string {
+			metadata := "0"
+			for index := 0; index < depth; index++ {
+				metadata = `{"x":` + metadata + `}`
+			}
+			return metadata
+		}
+		for _, version := range []int{3, 4} {
+			payload := buildLogicalProjectDocument(func(document map[string]any) {
+				document["version"] = version
+				issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+				document["artifacts"] = []any{map[string]any{
+					"id": ulid.Make().String(), "issue_id": issueID, "attempt_id": nil,
+					"type": "file", "uri": "docs/readme.md", "title": nil,
+					"metadata":   makeMetadata(domain.MaxSQLiteArtifactMetadataDepth),
+					"created_at": "2026-07-17T18:24:06Z",
+				}}
+				if version == 4 {
+					document["review_targets"] = []any{}
+					document["review_requests"] = []any{}
+					document["review_outcomes"] = []any{}
+					document["review_events"] = []any{}
+				}
+			})
+			if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+				t.Fatalf("version %d metadata at SQLite depth limit rejected: %v", version, err)
+			}
+
+			payload = buildLogicalProjectDocument(func(document map[string]any) {
+				document["version"] = version
+				issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+				document["artifacts"] = []any{map[string]any{
+					"id": ulid.Make().String(), "issue_id": issueID, "attempt_id": nil,
+					"type": "file", "uri": "docs/readme.md", "title": nil,
+					"metadata":   makeMetadata(domain.MaxSQLiteArtifactMetadataDepth + 1),
+					"created_at": "2026-07-17T18:24:06Z",
+				}}
+				if version == 4 {
+					document["review_targets"] = []any{}
+					document["review_requests"] = []any{}
+					document["review_outcomes"] = []any{}
+					document["review_events"] = []any{}
+				}
+			})
+			_, err := domain.ParseLogicalProjectImportPlan(payload)
+			assertDetail(t, err, "MAX_DEPTH", "$.artifacts[0].metadata")
+		}
+	})
+
+	t.Run("brackets in strings and escapes do not affect nesting", func(t *testing.T) {
+		metadata := `{"text":"brackets [ ] and escaped quote \" and slash \\","ok":true}`
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = 3
+			issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+			document["artifacts"] = []any{map[string]any{
+				"id": ulid.Make().String(), "issue_id": issueID, "attempt_id": nil,
+				"type": "file", "uri": "docs/readme.md", "title": nil,
+				"metadata": metadata, "created_at": "2026-07-17T18:24:06Z",
+			}}
+		})
+		if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+			t.Fatalf("brackets inside metadata string rejected: %v", err)
+		}
+	})
+
 	t.Run("preserves valid metadata with large JSON number", func(t *testing.T) {
 		metadata := `{"value":1e1000}`
 		payload := buildLogicalProjectDocument(func(document map[string]any) {

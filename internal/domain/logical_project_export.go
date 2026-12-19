@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"reflect"
+	"sort"
 	"strings"
 )
 
@@ -631,6 +633,107 @@ type LogicalReviewApproval struct {
 	FutureCursorOffset int64  `json:"future_cursor_offset,omitempty"`
 }
 
+var logicalJSONRawMessageType = reflect.TypeOf(json.RawMessage{})
+
+type logicalTypedJSONField struct {
+	Name string
+	Type reflect.Type
+}
+
+// validateTypedJSONAliases detects two distinct object keys that
+// encoding/json would resolve to the same struct field. It is intentionally
+// limited to typed extension structs and arrays; json.RawMessage fields are
+// opaque and are not traversed, so case-distinct keys inside them remain
+// untouched. Unknown object keys are ignored, preserving DisallowUnknownFields
+// behavior in the typed decoders.
+func validateTypedJSONAliases(raw json.RawMessage, typ reflect.Type, path string) error {
+	typ = dereferenceLogicalJSONType(typ)
+	if typ == logicalJSONRawMessageType || typ.Kind() == reflect.Interface {
+		return nil
+	}
+	switch typ.Kind() {
+	case reflect.Struct:
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &object); err != nil || object == nil {
+			return nil
+		}
+		fields := logicalTypedJSONFields(typ)
+		seen := make(map[string]string)
+		keys := make([]string, 0, len(object))
+		for key := range object {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			field, exists := resolveLogicalTypedJSONField(fields, key)
+			if !exists {
+				continue
+			}
+			if previous, duplicated := seen[field.Name]; duplicated && previous != key {
+				conflictPath := path + "." + field.Name
+				return invalidArgumentPath(conflictPath, "DUPLICATE_KEY", "multiple case variants resolve to the same typed field")
+			}
+			seen[field.Name] = key
+			if err := validateTypedJSONAliases(object[key], field.Type, path+"."+field.Name); err != nil {
+				return err
+			}
+		}
+	case reflect.Array, reflect.Slice:
+		var items []json.RawMessage
+		if err := json.Unmarshal(raw, &items); err != nil {
+			return nil
+		}
+		elementType := typ.Elem()
+		for index, item := range items {
+			if err := validateTypedJSONAliases(item, elementType, fmt.Sprintf("%s[%d]", path, index)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func dereferenceLogicalJSONType(typ reflect.Type) reflect.Type {
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	return typ
+}
+
+func logicalTypedJSONFields(typ reflect.Type) []logicalTypedJSONField {
+	fields := make([]logicalTypedJSONField, 0, typ.NumField())
+	for index := 0; index < typ.NumField(); index++ {
+		field := typ.Field(index)
+		if field.PkgPath != "" {
+			continue
+		}
+		tag := field.Tag.Get("json")
+		name := strings.Split(tag, ",")[0]
+		if name == "-" {
+			continue
+		}
+		if name == "" {
+			name = field.Name
+		}
+		fields = append(fields, logicalTypedJSONField{Name: name, Type: field.Type})
+	}
+	return fields
+}
+
+func resolveLogicalTypedJSONField(fields []logicalTypedJSONField, key string) (logicalTypedJSONField, bool) {
+	for _, field := range fields {
+		if field.Name == key {
+			return field, true
+		}
+	}
+	for _, field := range fields {
+		if strings.EqualFold(field.Name, key) {
+			return field, true
+		}
+	}
+	return logicalTypedJSONField{}, false
+}
+
 // DecodeGatesExtension returns the workflow-gate state carried in
 // Extensions["gates"], or the zero extension when the namespace is absent.
 // Strict like DecodeReservationsExtension: unknown keys and an unsupported
@@ -642,6 +745,9 @@ func (document LogicalProjectDocument) DecodeGatesExtension() (LogicalGatesExten
 		return LogicalGatesExtension{}, nil
 	}
 	path := "$.extensions." + LogicalGatesExtensionKey
+	if err := validateTypedJSONAliases(raw, reflect.TypeOf(LogicalGatesExtension{}), path); err != nil {
+		return LogicalGatesExtension{}, err
+	}
 	var extension LogicalGatesExtension
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -665,14 +771,16 @@ func (document LogicalProjectDocument) DecodeGatesExtension() (LogicalGatesExten
 		}
 		for index, approval := range approvals {
 			for field, marker := range approval {
-				if !strings.EqualFold(field, "known_stale") && !strings.EqualFold(field, "future_cursor_offset") {
+				knownStale := strings.EqualFold(field, "known_stale")
+				futureOffset := strings.EqualFold(field, "future_cursor_offset")
+				if !knownStale && !futureOffset {
 					continue
 				}
 				markerPath := fmt.Sprintf("%s.review_approvals[%d].%s", path, index, field)
 				if document.Version < 4 || (field != "known_stale" && field != "future_cursor_offset") {
 					return LogicalGatesExtension{}, invalidArgumentPath(markerPath, "UNKNOWN_KEY", "unsupported field")
 				}
-				if field == "known_stale" {
+				if knownStale {
 					marker = bytes.TrimSpace(marker)
 					if !bytes.Equal(marker, []byte("true")) && !bytes.Equal(marker, []byte("false")) {
 						return LogicalGatesExtension{}, invalidArgumentPath(markerPath, "INVALID_JSON_TYPE", "expected a boolean")
@@ -710,6 +818,9 @@ func (document LogicalProjectDocument) DecodeReservationsExtension() ([]LogicalR
 		return nil, nil
 	}
 	path := "$.extensions." + LogicalReservationsExtensionKey
+	if err := validateTypedJSONAliases(raw, reflect.TypeOf(LogicalReservationsExtension{}), path); err != nil {
+		return nil, err
+	}
 	var extension LogicalReservationsExtension
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()

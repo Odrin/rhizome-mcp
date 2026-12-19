@@ -25,6 +25,10 @@ const (
 	// MaxLogicalProjectJSONDepth is the maximum accepted JSON nesting depth.
 	// The root container counts as depth 1.
 	MaxLogicalProjectJSONDepth = 64
+	// MaxSQLiteArtifactMetadataDepth is the actual nesting limit of the
+	// modernc.org/sqlite json_valid function used by this repository.
+	// The root container counts as depth 1.
+	MaxSQLiteArtifactMetadataDepth = 1000
 )
 
 // LogicalProjectImportPlan is the parsed and validated logical project import plan.
@@ -1861,6 +1865,10 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 			return err
 		}
 
+		if err := validateIncludedReviewEventPayloadTargets(document.Events, document.ReviewEvents, reviewTargets, document.ReviewRequests); err != nil {
+			return err
+		}
+
 		outcomeRequests := make(map[string]struct{})
 		for index, outcome := range document.ReviewOutcomes {
 			path := fmt.Sprintf("$.review_outcomes[%d]", index)
@@ -2639,6 +2647,98 @@ func sameDecisionScope(left, right *string) bool {
 	return *left == *right
 }
 
+func validateIncludedReviewEventPayloadTargets(
+	events []LogicalEvent,
+	reviewEvents []LogicalReviewEvent,
+	targets map[string]LogicalReviewTarget,
+	requests []LogicalReviewRequest,
+) error {
+	requestTargets := make(map[string]string, len(requests))
+	for _, request := range requests {
+		requestTargets[request.ID] = request.TargetID
+	}
+
+	for index, event := range events {
+		if event.Source != LogicalEventSourceReview {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(event.Payload, &fields); err != nil || fields == nil {
+			continue
+		}
+		requestRaw, present := fields["request_id"]
+		if !present {
+			continue
+		}
+		var requestID string
+		if err := json.Unmarshal(requestRaw, &requestID); err != nil {
+			continue
+		}
+		requestTarget, included := requestTargets[requestID]
+		if !included {
+			continue
+		}
+		if !ReviewEventType(event.EventType).Valid() {
+			return invalidArgumentPath(fmt.Sprintf("$.events[%d].event_type", index), "INVALID_ENUM", "unsupported review event type for an included request")
+		}
+		if err := validateReviewPayloadTarget(fields, requestTarget, targets, fmt.Sprintf("$.events[%d].payload", index)); err != nil {
+			return err
+		}
+	}
+
+	for index, event := range reviewEvents {
+		requestTarget, included := requestTargets[event.RequestID]
+		if !included {
+			continue
+		}
+		path := fmt.Sprintf("$.review_events[%d]", index)
+		if event.TargetID != requestTarget {
+			return invalidArgumentPath(path+".target_id", "INCONSISTENT_REFERENCE", "must equal the review request's target")
+		}
+		if err := validateOptionalReviewPayloadTarget(event.Payload, requestTarget, targets, path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateOptionalReviewPayloadTarget(payload json.RawMessage, requestTarget string, targets map[string]LogicalReviewTarget, path string) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil || fields == nil {
+		return nil
+	}
+	if _, present := fields["target_id"]; !present {
+		return nil
+	}
+	return validateReviewPayloadTarget(fields, requestTarget, targets, path+".payload")
+}
+
+func validateReviewPayloadTarget(fields map[string]json.RawMessage, requestTarget string, targets map[string]LogicalReviewTarget, path string) error {
+	raw, present := fields["target_id"]
+	targetPath := path + ".target_id"
+	if !present {
+		return invalidArgumentPath(targetPath, "REQUIRED", "target_id is required for an included review request")
+	}
+	trimmedTarget := bytes.TrimSpace(raw)
+	if len(trimmedTarget) == 0 || trimmedTarget[0] != '"' {
+		return invalidArgumentPath(targetPath, "INVALID_JSON_TYPE", "target_id must be a string")
+	}
+	var targetID string
+	if err := json.Unmarshal(raw, &targetID); err != nil {
+		return invalidArgumentPath(targetPath, "INVALID_JSON_TYPE", "target_id must be a string")
+	}
+	if _, err := ids.ParseStrict(targetID); err != nil {
+		return invalidArgumentPath(targetPath, "INVALID_ULID", "target_id must be a canonical ULID")
+	}
+	if _, exists := targets[targetID]; !exists {
+		return invalidArgumentPath(targetPath, "INVALID_REFERENCE", "target_id must name an included review target")
+	}
+	if targetID != requestTarget {
+		return invalidArgumentPath(targetPath, "INCONSISTENT_REFERENCE", "must equal the review request's target")
+	}
+	return nil
+}
+
 func validateReviewRequestSupersedesGraph(requests []LogicalReviewRequest) error {
 	byID := make(map[string]LogicalReviewRequest, len(requests))
 	for _, request := range requests {
@@ -2775,7 +2875,48 @@ func validateArtifactMetadata(path string, metadata json.RawMessage) error {
 	if trimmed[0] != '{' {
 		return invalidArgumentPath(path, "INVALID_JSON_TYPE", "artifact metadata must be a JSON object")
 	}
+	if depth := sqliteArtifactMetadataNestingDepth(trimmed); depth > MaxSQLiteArtifactMetadataDepth {
+		return invalidArgumentPath(path, "MAX_DEPTH", "artifact metadata nesting exceeds the SQLite json_valid storage limit")
+	}
 	return nil
+}
+
+// sqliteArtifactMetadataNestingDepth counts JSON containers in decoded
+// artifact metadata, including the root object. Bracket characters inside
+// JSON strings are opaque even when escaped; only structural brackets outside
+// strings advance the depth.
+func sqliteArtifactMetadataNestingDepth(metadata []byte) int {
+	depth, maxDepth := 0, 0
+	inString, escaped := false, false
+	for _, char := range metadata {
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch char {
+			case '\\':
+				escaped = true
+			case '"':
+				inString = false
+			}
+			continue
+		}
+		switch char {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+			if depth > maxDepth {
+				maxDepth = depth
+			}
+		case '}', ']':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return maxDepth
 }
 
 // isJSONObject is stricter than isValidEventPayload: the normalized

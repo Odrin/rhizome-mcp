@@ -115,6 +115,68 @@ func TestLogicalProjectGatesExtensionIsVersionGated(t *testing.T) {
 	assertDomainErrorDetail(t, err, domain.CodeUnsupportedField, domain.CodeUnsupportedField, "$.extensions")
 }
 
+func TestLogicalProjectGatesExtensionCaseVariantAliases(t *testing.T) {
+	t.Run("single top-level alias is accepted", func(t *testing.T) {
+		payload := buildGatesDocument(func(namespace map[string]any) {
+			namespace["Policies"] = namespace["policies"]
+			delete(namespace, "policies")
+		})
+		if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+			t.Fatalf("single top-level alias rejected: %v", err)
+		}
+	})
+
+	t.Run("conflicting top-level aliases are rejected", func(t *testing.T) {
+		payload := buildGatesDocument(func(namespace map[string]any) {
+			namespace["Policies"] = namespace["policies"]
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "DUPLICATE_KEY", "$.extensions.gates.policies")
+	})
+
+	t.Run("single nested alias is accepted", func(t *testing.T) {
+		payload := buildGatesDocument(func(namespace map[string]any) {
+			policies := namespace["policies"].([]any)
+			policy := policies[0].(map[string]any)
+			policy["ID"] = policy["id"]
+			delete(policy, "id")
+		})
+		if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+			t.Fatalf("single nested alias rejected: %v", err)
+		}
+	})
+
+	t.Run("conflicting nested aliases are rejected", func(t *testing.T) {
+		payload := buildGatesDocument(func(namespace map[string]any) {
+			policies := namespace["policies"].([]any)
+			policy := policies[0].(map[string]any)
+			policy["ID"] = policy["id"]
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "DUPLICATE_KEY", "$.extensions.gates.policies[0].id")
+	})
+
+	t.Run("opaque selector JSON preserves case-distinct keys", func(t *testing.T) {
+		payload := buildGatesDocument(func(namespace map[string]any) {
+			policies := namespace["policies"].([]any)
+			policy := policies[0].(map[string]any)
+			policy["selector_json"] = map[string]any{"issue_types": []any{"task"}, "Issue_Types": []any{"bug"}}
+		})
+		plan, err := domain.ParseLogicalProjectImportPlan(payload)
+		if err != nil {
+			t.Fatalf("case-distinct opaque JSON rejected: %v", err)
+		}
+		gates, err := plan.Document.DecodeGatesExtension()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := string(gates.Policies[0].SelectorJSON)
+		if !json.Valid(gates.Policies[0].SelectorJSON) || !strings.Contains(raw, `"issue_types"`) || !strings.Contains(raw, `"Issue_Types"`) {
+			t.Fatalf("opaque selector JSON changed: %s", raw)
+		}
+	})
+}
+
 // TestLogicalProjectGatesExtensionRoundTripsThroughParse: a well-formed
 // namespace parses, is counted in the dry run, and mints destination IDs
 // for its identified records.
