@@ -14,5 +14,11 @@
   ],
   "cpu": [
     "x64"
-  ]
+  ],
+  "files": [
+    "bin/"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
 }

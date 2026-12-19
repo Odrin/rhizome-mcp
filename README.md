@@ -260,7 +260,7 @@ The status board reports live lease counts, blocked issues and their reasons, op
 rhizome-mcp serve --http-address 127.0.0.1:0
 ```
 
-The bound endpoint is logged to stderr; the Streamable HTTP endpoint is `http://127.0.0.1:<port>/mcp`. The transport is loopback-only, unauthenticated, and enforces strict Host/Origin validation plus a 1 MiB outer request body limit. Modern MCP `2026-07-28` clients call `server/discover` and then send direct requests with protocol metadata; legacy `2025-11-25` clients can still use `initialize` and `notifications/initialized` without relying on a persistent transport session. If you want durable audit attribution, create an explicit `agent_session_handle` with `create_agent_session`, pass it to the relevant mutating tools, and end it later with `end_agent_session`; transport closure never ends it.
+The bound endpoint is logged to stderr; the Streamable HTTP endpoint is `http://127.0.0.1:<port>/mcp`. The transport is loopback-only, unauthenticated, and enforces strict Host/Origin validation plus a 60 MiB + 64 KiB outer request body limit. This accommodates JSON escaping around a 10 MiB logical document. Bodies are buffered before dispatch, so concurrent requests increase memory use. Modern MCP `2026-07-28` clients call `server/discover` and then send direct requests with protocol metadata; legacy `2025-11-25` clients can still use `initialize` and `notifications/initialized` without relying on a persistent transport session. If you want durable audit attribution, create an explicit `agent_session_handle` with `create_agent_session`, pass it to the relevant mutating tools, and end it later with `end_agent_session`; transport closure never ends it.
 
 ## How it works
 
@@ -297,7 +297,7 @@ Use `--data-root PATH` to select an explicit data root for any command. Nothing 
 | `projects list [--format table\|json]` / `projects migrate --project-id ID` | List known projects; migrate a project's data to its marker `project_id` |
 | `search QUERY` | Full-text search across issues, comments, decisions, notes |
 | `graph ISSUE-ID` | Dependency graph as table, JSON, or Mermaid |
-| `project info` / `project export` / `project import` | Project metadata; logical JSON export; logical JSON import (`--input PATH|-` with `--dry-run` or `--apply`) |
+| `project info` / `project export` / `project import` | Project metadata; logical JSON export and import (10 MiB maximum per document; `--input PATH|-` with `--dry-run` or `--apply` for imports) |
 | `backup --output PATH` | WAL-safe online backup |
 | `doctor [--full]` | Integrity, schema, and invariant checks |
 | `maintenance release-attempt` / `rebuild-search-index` / `normalize-issue-timestamps --backup PATH` | Administrative recovery; timestamp normalization requires a new validated backup |

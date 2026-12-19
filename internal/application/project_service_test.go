@@ -99,6 +99,60 @@ func TestProjectServiceExportsLogicalProjectDocument(t *testing.T) {
 	}
 }
 
+func TestProjectServiceLogicalDocumentByteLimits(t *testing.T) {
+	const limit = 10 * 1024 * 1024
+	const stamp = "2026-07-17T18:24:06Z"
+	ctx := context.Background()
+	instructions := ""
+	repository := &recordingProjectRepository{export: domain.LogicalProjectDocument{
+		Format: "rhizome-logical-project", Version: 2, ExportedAt: stamp,
+		Project: domain.LogicalProjectProject{
+			ID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", CreatedAt: stamp, UpdatedAt: stamp, Instructions: &instructions,
+		},
+	}}
+	service, err := application.NewProjectService(repository, fixedIDGenerator{id: "01ARZ3NDEKTSV4RRFFQ69G5FA1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkLimit := func(err error) {
+		t.Helper()
+		var e *domain.Error
+		if !errors.As(err, &e) || e.Code != domain.CodeLimitExceeded || e.Retryable || !strings.Contains(e.Message, "10485760 bytes") ||
+			len(e.Details) != 1 || e.Details[0].Code != "MAX_BYTES" || e.Details[0].Field != "$.document" || e.Details[0].Message != "maximum 10485760" {
+			t.Fatalf("unexpected logical size error: %+v", e)
+		}
+	}
+	base, err := service.ExportLogicalProject(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The limit counts rendered bytes, including escaped characters.
+	padding := "<" + strings.Repeat("x", limit-len(base)-6+1)
+	instructions = padding[:len(padding)-1]
+	exact, err := service.ExportLogicalProject(ctx)
+	if err != nil || len(exact) != limit {
+		t.Fatalf("export at limit: %d bytes, %v", len(exact), err)
+	}
+	if _, err := service.ApplyLogicalProjectImport(ctx, exact); err != nil || repository.applyCalls != 1 {
+		t.Fatalf("apply at limit: calls=%d err=%v", repository.applyCalls, err)
+	}
+	instructions = padding
+	data, err := service.ExportLogicalProject(ctx)
+	checkLimit(err)
+	if data != nil {
+		t.Fatalf("oversized export returned %d bytes", len(data))
+	}
+	over := append(exact, ' ')
+	repository.called = false
+	_, err = service.ValidateLogicalProjectImport(ctx, over)
+	checkLimit(err)
+	_, err = service.ApplyLogicalProjectImport(ctx, over)
+	checkLimit(err)
+	if repository.called || repository.applyCalls != 1 {
+		t.Fatal("oversized import reached the destination")
+	}
+}
+
 func TestNewProjectServiceRequiresRepository(t *testing.T) {
 	if _, err := application.NewProjectService(nil, fixedIDGenerator{id: "01ARZ3NDEKTSV4RRFFQ69G5FA1"}); !errors.Is(err, &domain.Error{Code: domain.CodeInvalidArgument}) {
 		t.Fatalf("NewProjectService(nil) error = %v, want invalid argument", err)

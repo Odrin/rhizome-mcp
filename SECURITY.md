@@ -58,9 +58,11 @@ Both listeners share the same controls:
 - An `Origin` header, when present, must exactly equal the endpoint's own
   origin; anything else is refused. No `Access-Control-*` response headers are
   ever emitted and credentials are never allowed.
-- Request bodies are capped on the MCP transport (a 1 MiB outer limit and an
-  8 KiB combined header limit); oversized requests are rejected rather than
-  buffered. The board accepts no bodies at all.
+- MCP HTTP limits requests to 60 MiB + 64 KiB of body and 8 KiB of combined
+  headers. This allows JSON escaping around a 10 MiB logical import. The
+  server buffers bodies before dispatch; concurrent requests and decoding
+  can require substantially more memory. Oversized requests are rejected
+  before dispatch. The board accepts no bodies at all.
 
 Neither listener has authentication, so neither is safe to expose on a LAN,
 through a reverse proxy, or through a tunnel. See

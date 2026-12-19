@@ -2009,14 +2009,18 @@ func readLogicalReviewEvents(ctx context.Context, query Queryer) ([]domain.Logic
 	// migration 008; request_id/target_id are no longer their own columns
 	// there, so pull them back out of the payload every review event
 	// already carries them in (see payloadForReviewEvent in reviews.go --
-	// every review_* event type sets both unconditionally). Applies the
-	// same archived-issue and active-attempt exclusions readLogicalEvents
-	// uses for the unified log's issue-sourced rows.
+	// every review_* event type sets both unconditionally). The unified
+	// log retains events naming excluded requests as history. Only project
+	// those whose request crosses the boundary, including on re-export
+	// when a previously excluded claim has no request row at all.
 	rows, err := query.QueryContext(ctx, `
 		SELECT e.id, json_extract(e.payload, '$.request_id'), json_extract(e.payload, '$.target_id'),
 			e.attempt_id, e.event_type, e.payload, e.created_at
 		FROM issue_events e
+		JOIN review_requests r ON r.id = json_extract(e.payload, '$.request_id')
 		WHERE e.source = 'review'
+			AND r.status <> 'claimed'
+			AND r.issue_id IN (SELECT id FROM issues WHERE archived_at IS NULL)
 			AND (e.issue_id IS NULL OR e.issue_id IN (SELECT id FROM issues WHERE archived_at IS NULL))
 			AND (e.attempt_id IS NULL OR e.attempt_id NOT IN (SELECT id FROM work_attempts WHERE status = 'active'))
 		ORDER BY e.created_at ASC, e.id ASC`)

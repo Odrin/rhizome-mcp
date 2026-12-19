@@ -23,6 +23,31 @@ function printUnresolvedError(reason, packageName) {
   process.stderr.write(lines.join('\n') + '\n');
 }
 
+function isNpxCachePath(filePath) {
+  if (typeof filePath !== 'string' || filePath.length === 0) return false;
+  const normalized = path.resolve(filePath).replace(/\\/g, '/');
+  const segments = normalized.split('/').filter((segment) => segment.length > 0);
+  for (let index = 0; index < segments.length - 3; index++) {
+    if (segments[index] !== '_npx') continue;
+    const cacheEntry = segments[index + 1];
+    if (!cacheEntry || cacheEntry === '.' || cacheEntry === '..') continue;
+    if (segments[index + 2] !== 'node_modules') continue;
+    if (segments[index + 3] !== 'rhizome-mcp') continue;
+    return true;
+  }
+  return false;
+}
+
+function shouldSetRhizomeNpx(env = process.env, launcherPath = __filename) {
+  if (Object.prototype.hasOwnProperty.call(env, 'RHIZOME_MCP_NPX')) {
+    return false;
+  }
+  if (typeof env.npm_command === 'string' && env.npm_command.toLowerCase() === 'exec') {
+    return true;
+  }
+  return isNpxCachePath(launcherPath) || isNpxCachePath(process.argv[1]);
+}
+
 function main() {
   const result = resolveBinaryPath(process.platform, process.arch, require.resolve);
 
@@ -32,13 +57,17 @@ function main() {
     return;
   }
 
-  // RHIZOME_MCP_NPX tells the server binary it was launched through this
-  // npm wrapper, so e.g. `connect` can emit an `npx rhizome-mcp` command
-  // instead of this resolved binary's absolute path, which points into the
-  // npx cache and goes stale on eviction or a version bump (ISSUE-206).
+  // RHIZOME_MCP_NPX tells the server binary it was launched through npm
+  // exec/npx. It is set only for actual npx/cache launches, never merely
+  // from an npm user-agent, and an explicit environment override is kept.
+  const childEnv = { ...process.env };
+  if (shouldSetRhizomeNpx()) {
+    childEnv.RHIZOME_MCP_NPX = '1';
+  }
+
   const child = spawn(result.binaryPath, process.argv.slice(2), {
     stdio: 'inherit',
-    env: { ...process.env, RHIZOME_MCP_NPX: '1' },
+    env: childEnv,
   });
 
   const forwardSignal = (signal) => {
@@ -65,4 +94,11 @@ function main() {
   });
 }
 
-main();
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  isNpxCachePath,
+  shouldSetRhizomeNpx,
+};

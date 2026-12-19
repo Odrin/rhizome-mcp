@@ -103,8 +103,8 @@ func (store *exportArtifactStore) read(sourceURI string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read export artifact: %w", err)
 	}
-	if len(data) > domain.MaxLogicalProjectImportBytes {
-		return nil, domain.NewError(domain.CodeLimitExceeded, "document exceeds the maximum size of 1048576 bytes", false, domain.Detail{Field: "source_uri", Code: "MAX_BYTES"})
+	if err := domain.ValidateLogicalProjectSize("source_uri", len(data)); err != nil {
+		return nil, err
 	}
 	actual := sha256.Sum256(data)
 	if hex.EncodeToString(actual[:]) != digest {

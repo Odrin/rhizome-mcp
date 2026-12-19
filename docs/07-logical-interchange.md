@@ -12,13 +12,21 @@ returns a managed artifact URI, while `delivery: "inline"` returns the document
 when it is within the MCP inline limit. Artifact URIs are local runtime
 capabilities and are not fields in this document.
 
-Import caps the document at 1 MiB
-(`domain.MaxLogicalProjectImportBytes`). This is a guard against a
-malicious or runaway payload, not a capacity plan for any one section:
-every entity type -- comments, events, and the `extensions` namespaces
-alike -- shares that one budget, and the cap has deliberately not been
-raised as sections were added. A project large enough to exceed it needs a
-streaming importer, not a bigger constant.
+Import and export accept at most **10 MiB (10,485,760 bytes)** per UTF-8
+document (`domain.MaxLogicalProjectImportBytes`). All sections, including
+extensions and whitespace, share this budget. Import measures the document
+after decoding any JSON-RPC string escaping; export measures the rendered
+JSON before delivery. Exceeding the limit returns `LIMIT_EXCEEDED` with a
+`MAX_BYTES` detail, without changing the destination or emitting a partial
+export. At the exact limit the CLI omits its usual trailing newline.
+MCP inline export retains its separate 64 KiB limit; use a managed artifact
+for larger documents. The HTTP envelope limit is separate (docs/08).
+
+Both operations materialize data in memory. Rendering, parsing and
+concurrent requests can consume substantially more memory than the document
+limit. A project too large for this format needs a different transfer
+mechanism; use a SQLite backup for database recovery.
+
 JSON containers in the outer document are limited to 64 levels of nesting,
 counting the root container as level 1; this limit also applies inside
 extension payloads. In a version 3 or 4 document, `artifacts[].metadata` is an
@@ -55,15 +63,16 @@ A version 1 document is the same shape without the last five fields, and
 without the optional `source` field on `events` records (§4) — those six
 additions are the whole of version 2.
 
-`format` and `version` are required. The exporter emits version `2` for
-documents with no artifact metadata and version `3` when any artifact has
-metadata. The importer accepts versions `1`, `2`, and `3` and rejects any other
+`format` and `version` are required. The exporter emits version `4` when
+review staleness or a future approval cursor must be preserved (§4.2).
+Otherwise it emits version `3` when any artifact has metadata and version
+`2` when none does. The importer accepts versions `1` through `4` and rejects any other
 version, or an unsupported `format`, before any mutation with a stable
 `UNSUPPORTED_FORMAT_VERSION` error. All versions reject unknown top-level
 fields and unknown fields in every record with `UNSUPPORTED_FIELD`; which
 top-level fields are known depends on the document's own declared `version`
 (see §7) -- this prevents silently dropping future data, and prevents a
-version 1 document from smuggling in version-2-only fields.
+version 1 document from smuggling in fields introduced in version 2.
 
 All timestamps are required RFC 3339 strings in UTC, with fractional seconds
 preserved when present. JSON `null` represents a nullable stored value; an
@@ -147,7 +156,7 @@ It assigns a fresh destination sequence number, maps every non-null
 `parent_id`, and imports `created_by_session_id` as `null`.
 
 `version` is the issue's optimistic-concurrency version, restored verbatim.
-It is **version 2 only** and optional: it is omitted when it equals `1`, and
+It is optional **from version 2 onward**: it is omitted when it equals `1`, and
 a version 1 record shape rejects the key outright. An issue that carries no
 `version` is restored at version `1` — the behavior every import had before
 the field existed.
@@ -223,20 +232,20 @@ the original UTF-8 JSON object bytes. The decoded string is limited to
 8192 bytes, must be valid JSON, and must decode to a JSON object. It may
 contain duplicate keys or nesting beyond the outer 64-level limit because
 it is encoded as one string and is validated after the outer document
-binding. Import restores the decoded object bytes; duplicate keys are not
-silently normalized or discarded. Older clients that support only versions
-1 and 2 cannot import a version 3 document and will reject it explicitly.
+binding. Import restores the decoded object **byte for byte**, including
+whitespace, escape spelling and duplicate keys. Older clients that support
+only versions 1 and 2 must reject versions 3 and 4 explicitly.
 
 `events` records contain `source_id`, `issue_id`, `event_type`, `session_id`,
 `attempt_id`, `payload`, and `created_at`. `source_id` is not a destination
 identity — the destination assigns its own monotonic event IDs — but it is
 not inert either: it is the key the importer remaps every event-log cursor
 through (see "Event cursor remapping" below). `session_id` imports as
-`null`. Payloads are valid JSON and are otherwise carried byte-identically,
-with one deliberate exception: a **review** event's payload is rewritten so
+`null`. Event payloads preserve JSON values, not their original formatting:
+whitespace and equivalent character escapes can change. One deliberate
+exception to value preservation is that a **review** event's payload is rewritten so
 the identities its contract names (`request_id`, `target_id`, `attempt_id`,
-`issue_id`) address destination rows, while every other member of it is
-preserved untouched.
+`issue_id`) address destination rows. Every other member retains its value.
 
 That exception is required rather than cosmetic. A review event's request and
 target are recorded nowhere else -- migration 008 folded `review_events` into
@@ -249,7 +258,7 @@ destination's own next export is a document that no longer parses
 
 Every other event payload is a frozen audit fact naming the source project's
 rows, the same rule §4.1's snapshot blobs follow: nothing derives a reference
-field from one, so nothing is rewritten. And a reference a review payload
+field from one, so its identities are not rewritten. And a reference a review payload
 names but the document does not carry -- a version 1 document has no review
 entities at all, and a claimed request is excluded (below) while the events
 naming it are not -- is left as history rather than rejected, which is what
@@ -260,7 +269,7 @@ keeps both kinds of document importable.
 `review_changes_requested`, `review_blocked`, `review_cancelled`,
 `review_superseded`) alongside issue-sourced ones.
 
-`events` records additionally carry `source` in **version 2 only**: either
+`events` records additionally carry `source` **from version 2 onward**: either
 `"issue"` or `"review"`, mirroring the unified event log's own `source`
 column. It is optional — an absent `source` imports as `"issue"` — and a
 version 1 document may not carry it at all (version 1 predates the unified
@@ -307,12 +316,19 @@ silently dropping them.
 `review_outcomes` records contain `id`, `request_id`, `attempt_id`,
 `outcome`, `reason`, and `created_at`. `request_id` must reference an
 included `review_requests` record; `attempt_id` must reference an included
-`attempts` record. `reason` is required when `outcome` is `blocked` and
-absent otherwise.
+`attempts` record. Each request has at most one outcome. `reason` is required
+when `outcome` is `blocked` and null otherwise.
+
+Native `approved`, `changes_requested` and `blocked` resolutions use the
+same ID for the outcome and its own completed review attempt. This is the
+only exception to logical ID uniqueness: the attempt must belong to the
+request's issue and the request must be resolved with the matching status.
+Import maps both IDs to the same newly generated attempt ID. Historical
+outcomes with distinct IDs keep independent destination IDs.
 
 `review_events` records contain `source_id`, `request_id`, `target_id`,
-`attempt_id`, `event_type`, `payload`, and `created_at`: the same
-review-sourced rows already present in `events` (see above), re-shaped with
+`attempt_id`, `event_type`, `payload`, and `created_at`: the subset of
+review-sourced `events` whose requests are included, re-shaped with
 `request_id`/`target_id` promoted out of the opaque payload into their own
 fields. It exists for tools and humans that want the review workflow's
 history scoped and typed without parsing every event's payload; it is
@@ -320,9 +336,12 @@ export-only and read-only -- an importer replays `events`, which already
 contains every one of these rows, and must not also replay `review_events`,
 or every review event would be duplicated. Referential integrity
 (`request_id` and `target_id` must resolve to included `review_requests` /
-`review_targets` records) is still validated on parse regardless.
+`review_targets` records) is still validated on parse regardless. In
+particular, `review_requested` history naming a claimed request remains in
+`events` but not `review_events`, even after import and re-export when the
+excluded request no longer exists.
 
-`extensions` is a reserved top-level object, present only in version 2. Its
+`extensions` is a reserved top-level object introduced in version 2. Its
 values are namespaced by owning feature (currently `reservations` and
 `gates`) and are not otherwise interpreted or validated by this format; each
 namespace defines and validates its own value shape. See §7 for when a
@@ -344,18 +363,39 @@ exported before.
 Attempt-owned records (attempt snapshots, evidence, evidence events) follow
 the reservations rule: only rows whose owning attempt itself crosses the
 boundary are exported. Approvals additionally require their approving
-attempt to be exported. Policy selector/requirement blobs and both snapshot
-payloads are carried verbatim and re-inserted verbatim: a snapshot's
-fingerprint is computed over its canonical payload, so rewriting the
+attempt to be exported. Policy selectors, requirements and frozen
+requirement/source-policy arrays preserve their JSON values, array order,
+gate behavior and snapshot fingerprints. Whitespace and equivalent escape
+spellings may change. A snapshot's fingerprint is computed over its
+canonical payload, not the rendered document bytes, so rewriting the
 embedded policy identities to destination IDs would falsify it. Embedded
 policy IDs inside snapshots are therefore frozen audit identities naming the
 *source* document's policies -- the same rule non-review event payloads
 follow (§4) -- while every reference *column* (attempt, target, request,
 issue, policy) is remapped like any other import.
 
+Live and frozen requirements follow the same write-time rules (docs/02
+§17.2), including at most 50 requirements per policy and unique keys within
+each policy. Snapshots may span multiple policies. Each frozen requirement
+names a canonical source `policy_id`, which need not exist in the current
+policy table. Review targets freeze only `review_approval` requirements;
+each attached request must cover every required purpose. Empty snapshots
+and legacy `null` snapshot arrays remain valid.
+
+**Legacy compatibility limitation:** older importers could accept and
+re-export documents containing surrounding whitespace in requirement
+`key`, `evidence_key` or `purpose` values. Native writes already trim these
+values. Import rejects noncanonical policy and frozen snapshot requirements
+at the offending field's JSON path before writing anything. It never trims
+stored requirements or changes snapshot fingerprints to repair them.
+
 Review targets and requests additionally carry an optional `purposes` field
 (docs/02 §17.5), omitted when it equals the `["implementation"]`
-compatibility default. On import, an absent `purposes` and an absent `gates`
+compatibility default. Unlike frozen requirement values, these lists accept
+surrounding whitespace and arbitrary order. Import trims and sorts them,
+preserving case and rejecting duplicates after trimming. Request coverage
+is checked against the frozen requirements using those normalized values.
+On import, an absent `purposes` and an absent `gates`
 namespace both produce exactly what a pre-gates project holds after
 migration 012: implementation-only purposes, no policies, and -- for every
 imported review target without a carried snapshot -- the same empty sentinel
@@ -429,13 +469,13 @@ The following are intentionally excluded:
 - active attempts, their leases, raw tokens, token hashes, heartbeat
   ownership, and their dependent history;
 - active resource reservations, and any reservation whose owning attempt is
-  still active (version 2 only -- see docs/02 §18.7);
-- claimed review requests and their active review attempt binding (version
-  2 only -- see §4);
+  still active (from version 2 onward -- see docs/02 §18.7);
+- claimed review requests and their active review attempt binding (from
+  version 2 onward -- see §4);
 - generated issue display IDs, source event IDs as destination identities
   (they survive only as `events[].source_id`, the key cursors are remapped
   through -- §4.2), and every source row version other than the issue version
-  a version 2 document carries (§3);
+  a version 2 or later document carries (§3);
 - binary artifact content, filesystem contents, absolute local paths, and
   machine-specific credentials;
 - SQLite internals, WAL files, query plans, and implementation indexes.
@@ -471,9 +511,12 @@ itself, sessions, idempotency records, migration state, and the derived search
 index (including `search_index_identity`) are excluded, matching §5.
 
 References must target records of the correct included type. The importer
-rejects dangling references, invalid ULIDs, duplicate logical IDs,
+rejects dangling references, invalid ULIDs, duplicate logical IDs (except
+the outcome/attempt identity described in §4),
 noncanonical enum values, malformed timestamps, invalid artifact metadata,
-and source active attempts. It does not coerce malformed values.
+and source active attempts. It does not coerce malformed values. Arbitrary
+JSON numbers in opaque payloads and legacy metadata need not fit a
+floating-point type; integer fields retain their declared bounds.
 
 ## 7. Compatibility policy
 
@@ -538,7 +581,7 @@ down-convert.
 
 Version 3 is used only for the artifact-metadata wire change: versions 1
 and 2 keep `artifacts[].metadata` as an object or `null`, while version 3
-uses a string or `null` as specified in §5. It retains every version 2 field
+uses a string or `null` as specified in §4. It retains every version 2 field
 and invariant, including review/gate state. It is not
 down-convertible for older readers, which must reject version 3 explicitly.
 Version 4 retains version 3's metadata representation and adds the optional

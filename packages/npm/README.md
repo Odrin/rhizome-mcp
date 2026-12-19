@@ -41,6 +41,10 @@ prints one actionable error to stderr and exits 1 instead of throwing.
 
 None of the 7 packages have `preinstall`/`install`/`postinstall` scripts.
 Resolution happens lazily when the binary is invoked, not at install time.
+The launcher sets `RHIZOME_MCP_NPX=1` only for actual npm exec/npx launches
+(including launches from npm's `_npx` cache). Global/direct launches do not
+point the server at an npx cache, and an explicitly provided
+`RHIZOME_MCP_NPX` environment override is preserved.
 
 ## Binaries in this checkout
 
@@ -81,11 +85,12 @@ node scripts/publish.mjs --binaries-dir <dir> --tag <tag> [--dry-run] [--skip-st
   prerelease suffixes directly, so the published version is the tag with
   its leading `v` stripped, verbatim - no odd/even remapping.
 - `--dry-run` - runs `npm publish --dry-run` (packs and validates, never
-  uploads) and only logs the `npm dist-tag add` calls it would otherwise
-  make. Binary staging, `package.json` version stamping, and the read-only
-  `npm view` checks (idempotency + "has a stable version shipped" below)
-  still happen for real, since they're either local-disk writes or
-  read-only registry reads.
+  uploads) and reports the dist-tag it would publish. It stages, stamps, and packs only in a private temporary copy of
+  the seven-package npm tree; the supplied npm root and repository are left
+  byte-for-byte unchanged. The temporary copy is removed on success or
+  error. Read-only `npm view` checks (idempotency + "has a stable version
+  shipped" below) still run, but no npm visibility waiting occurs because
+  dry-run publication does not publish anything.
 - `--skip-staging` - skip copying binaries into each platform package's
   `bin/`; assumes they're already staged. Useful for re-running just the
   publish logic.
@@ -99,9 +104,15 @@ Per package, the script: stages the platform's binary into `bin/`
 its `optionalDependencies` pins on the 6 platform packages, which must move
 in lockstep), skips publishing if that exact `<pkg>@<version>` already
 exists on the registry (idempotent re-runs), and otherwise runs
-`npm publish --provenance`. **Platform packages are published before the
-main package**, so `optionalDependencies` are never left pointing at a
-version that isn't on the registry yet.
+`npm publish`. Provenance is requested only when both GitHub Actions OIDC
+environment values (`ACTIONS_ID_TOKEN_REQUEST_URL` and
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN`) are present; the token is never logged.
+All six platform packages are processed first. For a real publication,
+the script then waits for the exact published version of each platform
+package to become visible, retrying up to 10 times with 2-second delays.
+Only a genuine npm E404 is retried; auth, network, malformed JSON, and
+exhaustion fail closed. The main package is published only after these
+visibility checks pass.
 
 ### Dist-tag policy
 
@@ -117,11 +128,10 @@ placeholder that was published by hand before this pipeline existed. If
 `beta` (likely for a while - this project is pre-1.0), plain `npx
 rhizome-mcp` would stay useless indefinitely.
 
-So: **while no real stable version has ever been published, a beta publish
-also repoints `latest` at that same version** (`npm dist-tag add
-<pkg>@<version> latest`, run immediately after the `--tag beta` publish
-succeeds). Once a real stable version ships for a package, this stops -
-only stable publishes move `latest` from then on.
+So: **while no real stable version has ever been published, beta publishes
+use `--tag latest` directly**. Once a real stable version ships for a
+package, betas switch to `--tag beta`; stable publishes always use
+`--tag latest`.
 
 "Has a real stable version ever been published" is decided per package via
 `npm view <pkg> versions --json`: any returned version that both (a) isn't

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync"
@@ -304,7 +305,13 @@ func schemaExportProjectOutput() *jsonschema.Schema {
 }
 
 func schemaValidateImport() *jsonschema.Schema {
-	return withAgentSessionHandle(object(map[string]*jsonschema.Schema{"document": nullableBoundedStringSchema(domain.MaxLogicalProjectImportBytes), "source_uri": nullableBoundedStringSchema(4096)}))
+	// JSON Schema maxLength counts code points, not bytes. Let the shared
+	// byte guard reject oversize documents without the SDK echoing their
+	// contents in its schema-validation error.
+	return withAgentSessionHandle(object(map[string]*jsonschema.Schema{
+		"document":   withDescription(nullableStringSchema(), fmt.Sprintf("Logical project JSON, maximum %d UTF-8 bytes. The server checks bytes rather than schema maxLength (characters) so oversized errors do not echo the document.", domain.MaxLogicalProjectImportBytes)),
+		"source_uri": nullableBoundedStringSchema(4096),
+	}))
 }
 
 func schemaValidateImportOutput() *jsonschema.Schema {
@@ -312,7 +319,7 @@ func schemaValidateImportOutput() *jsonschema.Schema {
 }
 
 func schemaApplyImport() *jsonschema.Schema {
-	return withAgentSessionHandle(object(map[string]*jsonschema.Schema{"document": nullableBoundedStringSchema(domain.MaxLogicalProjectImportBytes), "source_uri": nullableBoundedStringSchema(4096)}))
+	return schemaValidateImport()
 }
 
 func schemaApplyImportOutput() *jsonschema.Schema {

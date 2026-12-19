@@ -525,12 +525,12 @@ func TestRunServeHTTPUsesEscapedJSONRPCEnvelopeLimit(t *testing.T) {
 		}, io.Discard, router)
 	}()
 
-	outerLimit := int64(6*domain.MaxLogicalProjectImportBytes + 64*1024)
+	const outerLimit = 60*1024*1024 + 64*1024
 	client := &http.Client{Timeout: 10 * time.Second}
 	deadline := time.Now().Add(3 * time.Second)
 	var lastStatus int
 	for time.Now().Before(deadline) {
-		req, err := http.NewRequest(http.MethodPost, "http://"+address+"/mcp", strings.NewReader(strings.Repeat(" ", int(3*domain.MaxLogicalProjectImportBytes))))
+		req, err := http.NewRequest(http.MethodPost, "http://"+address+"/mcp", strings.NewReader("{}"))
 		if err != nil {
 			t.Fatalf("build POST: %v", err)
 		}
@@ -539,9 +539,6 @@ func TestRunServeHTTPUsesEscapedJSONRPCEnvelopeLimit(t *testing.T) {
 		if err == nil {
 			resp.Body.Close()
 			lastStatus = resp.StatusCode
-			if resp.StatusCode == http.StatusRequestEntityTooLarge {
-				t.Fatalf("3 MiB JSON-RPC envelope was rejected despite outer limit %d", outerLimit)
-			}
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -553,6 +550,7 @@ func TestRunServeHTTPUsesEscapedJSONRPCEnvelopeLimit(t *testing.T) {
 		t.Fatalf("status = %d, want envelope below outer limit accepted by HTTP wrapper", lastStatus)
 	}
 
+	const sentinel = "oversized-apply-import-must-not-echo"
 	call := func(tool string, arguments map[string]any) map[string]any {
 		t.Helper()
 		payload, err := json.Marshal(map[string]any{
@@ -574,9 +572,16 @@ func TestRunServeHTTPUsesEscapedJSONRPCEnvelopeLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
+		var response io.Reader = resp.Body
+		if tool == "apply_import" {
+			response = io.LimitReader(response, 4097)
+		}
+		body, err := io.ReadAll(response)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if tool == "apply_import" && (len(body) > 4096 || bytes.Contains(body, []byte(sentinel))) {
+			t.Fatalf("apply_import returned excessive or echoed input: %d bytes read", len(body))
 		}
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("%s HTTP %d: %s", tool, resp.StatusCode, body)
@@ -599,14 +604,15 @@ func TestRunServeHTTPUsesEscapedJSONRPCEnvelopeLimit(t *testing.T) {
 	if !ok {
 		t.Fatalf("open_project structured content = %#v", content)
 	}
+	instructions := strings.Repeat("<", 1100*1024)
 	document := `{"format":"rhizome-logical-project","version":1,"exported_at":"2026-07-17T18:24:06Z",` +
 		`"project":{"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV","name":null,"instructions":"` +
-		strings.Repeat("<", 750*1024) +
+		instructions +
 		`","created_at":"2026-07-17T18:24:06Z","updated_at":"2026-07-17T18:24:06Z"},` +
 		`"issues":[],"labels":[],"issue_labels":[],"relations":[],"comments":[],"decisions":[],` +
 		`"attempts":[],"attempt_notes":[],"artifacts":[],"events":[]}`
 	encoded, err := json.Marshal(document)
-	if err != nil || len(document) >= domain.MaxLogicalProjectImportBytes || len(encoded) <= 4*domain.MaxLogicalProjectImportBytes {
+	if err != nil || len(document) >= domain.MaxLogicalProjectImportBytes || len(encoded) <= 6*1024*1024+64*1024 {
 		t.Fatalf("fixture lengths decoded=%d encoded=%d error=%v", len(document), len(encoded), err)
 	}
 	validated := call("validate_import", map[string]any{"project_ref": projectRef, "document": document})
@@ -624,10 +630,19 @@ func TestRunServeHTTPUsesEscapedJSONRPCEnvelopeLimit(t *testing.T) {
 		return document
 	}
 	before := export()
-	oversized := strings.Repeat(" ", domain.MaxLogicalProjectImportBytes) + document
+	oversized := sentinel + strings.Repeat(" ", domain.MaxLogicalProjectImportBytes+1-len(sentinel))
 	rejected := call("apply_import", map[string]any{"project_ref": projectRef, "document": oversized})
-	if rejected["isError"] != true {
-		t.Fatalf("oversized decoded import was not rejected: %#v", rejected)
+	failure, _ := rejected["structuredContent"].(map[string]any)
+	if rejected["isError"] != true || failure["code"] != domain.CodeLimitExceeded {
+		t.Fatalf("oversized decoded import: isError=%v code=%v", rejected["isError"], failure["code"])
+	}
+	details, _ := failure["details"].([]any)
+	if len(details) != 1 {
+		t.Fatalf("oversized decoded import: %d details", len(details))
+	}
+	detail, _ := details[0].(map[string]any)
+	if detail["code"] != "MAX_BYTES" || detail["field"] != "$.document" || detail["message"] != "maximum 10485760" {
+		t.Fatalf("wrong logical limit detail: %v", detail)
 	}
 	if after := export(); !reflect.DeepEqual(before, after) {
 		t.Fatal("oversized import changed destination")
@@ -639,22 +654,39 @@ func TestRunServeHTTPUsesEscapedJSONRPCEnvelopeLimit(t *testing.T) {
 	loaded := call("get_project", map[string]any{"project_ref": projectRef, "include_instructions": true})
 	loadedContent, _ := loaded["structuredContent"].(map[string]any)
 	project, ok := loadedContent["project"].(map[string]any)
-	if !ok || project["instructions"] != strings.Repeat("<", 750*1024) {
+	if !ok || project["instructions"] != instructions {
 		t.Fatal("escaped logical import did not preserve project instructions")
 	}
 
-	req, err := http.NewRequest(http.MethodPost, "http://"+address+"/mcp", strings.NewReader(strings.Repeat("x", int(outerLimit)+1)))
-	if err != nil {
-		t.Fatalf("build oversized POST: %v", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("POST outer-limit-plus-one: %v", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Fatalf("outer-limit-plus-one status = %d, want %d", resp.StatusCode, http.StatusRequestEntityTooLarge)
+	// Probe the real listener's Content-Length admission boundary without
+	// allocating two full 60 MiB request bodies. A 100 response means the
+	// wrapper accepted the length and started reading the request.
+	for _, tc := range []struct{ size, status int }{
+		{outerLimit, http.StatusContinue},
+		{outerLimit + 1, http.StatusRequestEntityTooLarge},
+	} {
+		conn, err := net.DialTimeout("tcp", address, 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			conn.Close()
+			t.Fatal(err)
+		}
+		_, err = fmt.Fprintf(conn, "POST /mcp HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n", address, tc.size)
+		if err != nil {
+			conn.Close()
+			t.Fatal(err)
+		}
+		response, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		conn.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != tc.status {
+			t.Fatalf("Content-Length %d: HTTP %d, want %d", tc.size, response.StatusCode, tc.status)
+		}
 	}
 
 	cancel()

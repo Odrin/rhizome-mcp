@@ -690,6 +690,8 @@ func runServeStdio(ctx context.Context, cfg *config.Config, stderr io.Writer, ro
 	return server.Run(ctx, &sdkmcp.StdioTransport{})
 }
 
+// A document byte can expand to a six-byte JSON escape in a tools/call
+// envelope. The HTTP wrapper and the MCP SDK must enforce the same limit.
 const mcpHTTPMaxRequestBodyBytes = 6*domain.MaxLogicalProjectImportBytes + 64*1024
 
 func runServeHTTP(ctx context.Context, cfg *config.Config, stderr io.Writer, router projectrouting.ProjectRouter) error {

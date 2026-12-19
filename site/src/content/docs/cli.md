@@ -60,7 +60,7 @@ Supported flags:
 
 Because an inherited environment variable can change the transport, tool catalog, or content mode silently, `serve` prints a stderr notice whenever any of those settings comes from an environment variable rather than an explicit CLI flag. See [docs/04-storage-runtime.md §17.1](https://github.com/Odrin/rhizome-mcp/blob/main/docs/04-storage-runtime.md#171-environment-variables) for the full environment-variable precedence (`flag > RHIZOME_* > deprecated legacy > default`).
 
-The HTTP server logs the bound endpoint to stderr and serves `http://127.0.0.1:<port>/mcp`. Modern `2026-07-28` clients call `server/discover` and send direct requests with protocol metadata; legacy `2025-11-25` clients can still use `initialize` and `notifications/initialized`. The HTTP transport is loopback-only, unauthenticated, rejects hostnames and mismatched `Host`/`Origin` headers, and enforces a 1 MiB outer request body limit. Durable audit attribution uses explicit `create_agent_session` and `end_agent_session` handles; HTTP `DELETE` or connection shutdown does not end those handles.
+The HTTP server logs the bound endpoint to stderr and serves `http://127.0.0.1:<port>/mcp`. Modern `2026-07-28` clients call `server/discover` and send direct requests with protocol metadata; legacy `2025-11-25` clients can still use `initialize` and `notifications/initialized`. The HTTP transport is loopback-only, unauthenticated, rejects hostnames and mismatched `Host`/`Origin` headers, and enforces a 60 MiB + 64 KiB outer request body limit to accommodate escaped logical imports. Requests are buffered before dispatch, so concurrent calls increase memory use. Durable audit attribution uses explicit `create_agent_session` and `end_agent_session` handles; HTTP `DELETE` or connection shutdown does not end those handles.
 
 Supported `--profile` values:
 
@@ -133,7 +133,7 @@ Supported flags:
 
 ### `project export`
 
-Export the current project as a version 1 logical interchange document.
+Export the current project as a logical interchange document (version 2, 3 or 4). If the encoded JSON exceeds 10 MiB (10,485,760 bytes), export fails without writing or replacing the output.
 
 ```bash
 rhizome-mcp project export --output /path/to/export.json
@@ -149,7 +149,7 @@ Use `project export` for logical JSON interchange with another Rhizome installat
 
 ### `project import`
 
-Validate or apply a version 1 logical interchange document.
+Validate or apply a logical interchange document (versions 1–4) of at most 10 MiB, including whitespace.
 
 ```bash
 rhizome-mcp project import --input /path/to/export.json --dry-run

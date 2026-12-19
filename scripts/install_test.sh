@@ -126,6 +126,9 @@ setup_mock_bin() {
   cat > "${bin_dir}/curl" <<'EOF'
 #!/bin/sh
 set -eu
+  if [ -n "${MOCK_CALL_LOG:-}" ]; then
+    printf 'curl %s\n' "$*" >> "$MOCK_CALL_LOG"
+  fi
 out=""
 url=""
 while [ "$#" -gt 0 ]; do
@@ -149,6 +152,10 @@ done
 
 case "$url" in
   https://api.github.com/repos/*/releases/*)
+    if [ "${MOCK_MALFORMED_API:-0}" = "1" ]; then
+      printf '{not-json\n'
+      exit 0
+    fi
     printf '{"tag_name":"%s"}\n' "${MOCK_TAG:-v1.2.3}"
     ;;
   *.tar.gz)
@@ -216,6 +223,10 @@ run_case() {
   skip_checksum="${4:-0}"
   fail_checksum="${5:-0}"
   fail_sha256sum="${6:-0}"
+  repo_override="${7-Odrin/rhizome-mcp}"
+  version_override="${8-v1.2.3}"
+  mock_tag_override="${9-v1.2.3}"
+  malformed_api="${10-0}"
 
   case_dir="${TEST_ROOT}/case_${case_name}"
   mock_bin="${case_dir}/bin"
@@ -235,8 +246,10 @@ run_case() {
   PATH="$mock_bin" \
     HOME="$case_home" \
     RHIZOME_INSTALL_DIR="$install_dir" \
-    RHIZOME_VERSION="v1.2.3" \
-    MOCK_TAG="v1.2.3" \
+    RHIZOME_REPO="$repo_override" \
+    RHIZOME_VERSION="$version_override" \
+    MOCK_TAG="$mock_tag_override" \
+    MOCK_MALFORMED_API="$malformed_api" \
     MOCK_ARCHIVE_FILE="$ARCHIVE_FILE" \
     MOCK_CHECKSUM_FILE="$checksum_override" \
     MOCK_CURL_SKIP_CHECKSUM="$skip_checksum" \
@@ -392,6 +405,141 @@ test_sha256sum_failure_aborts() {
   verify_not_installed
 }
 
+test_rejects_invalid_repo_and_tag_before_download() {
+  run_case "invalid_repo" "sha256sum" "$CHECKSUM_FILE" 0 0 0 "../evil" "v1.2.3"
+  if [ "$CASE_RC" -eq 0 ]; then
+    printf 'Expected invalid repository rejection\n' >&2
+    return 1
+  fi
+  assert_file_contains "$CASE_STDERR" "Invalid RHIZOME_REPO" "stderr identifies invalid repository"
+
+  run_case "invalid_tag" "sha256sum" "$CHECKSUM_FILE" 0 0 0 "Odrin/rhizome-mcp" "--tag"
+  if [ "$CASE_RC" -eq 0 ]; then
+    printf 'Expected invalid tag rejection\n' >&2
+    return 1
+  fi
+  assert_file_contains "$CASE_STDERR" "Invalid RHIZOME_VERSION" "stderr identifies invalid tag"
+}
+
+test_malformed_checksum_does_not_replace_existing_binary() {
+  malformed_checksum="${TEST_ROOT}/malformed.sha256"
+  printf '63hexchars-not-a-valid-sha256\n' > "$malformed_checksum"
+  run_case "malformed_checksum" "sha256sum" "$malformed_checksum"
+  if [ "$CASE_RC" -eq 0 ]; then
+    printf 'Expected malformed checksum rejection\n' >&2
+    return 1
+  fi
+  assert_file_contains "$CASE_STDERR" "malformed checksum" "stderr identifies malformed checksum"
+
+  case_dir="${TEST_ROOT}/case_existing_binary_mismatch"
+  install_dir="${case_dir}/install_bin"
+  mkdir -p "$install_dir"
+  printf 'existing-binary\n' > "$install_dir/rhizome-mcp"
+  chmod 0755 "$install_dir/rhizome-mcp"
+  bad_checksum="${TEST_ROOT}/existing-binary-mismatch.sha256"
+  printf '0000000000000000000000000000000000000000000000000000000000000000\n' > "$bad_checksum"
+  mock_bin="${case_dir}/bin"
+  case_home="${case_dir}/home"
+  mkdir -p "$mock_bin" "$case_home"
+  setup_mock_bin "$mock_bin" "sha256sum"
+  CASE_STDERR="${case_dir}/stderr.log"
+  set +e
+  PATH="$mock_bin" \
+    HOME="$case_home" \
+    RHIZOME_INSTALL_DIR="$install_dir" \
+    RHIZOME_REPO="Odrin/rhizome-mcp" \
+    RHIZOME_VERSION="v1.2.3" \
+    MOCK_TAG="v1.2.3" \
+    MOCK_ARCHIVE_FILE="$ARCHIVE_FILE" \
+    MOCK_CHECKSUM_FILE="$bad_checksum" \
+    MOCK_CURL_SKIP_CHECKSUM="0" \
+    MOCK_CURL_FAIL_CHECKSUM="0" \
+    MOCK_SHA256SUM_FAIL="0" \
+    MOCK_CALL_LOG="${case_dir}/calls.log" \
+    MOCK_HASH_HELPER="$MOCK_HASH_HELPER" \
+    HOST_HASHER_KIND="$HOST_HASHER_KIND" \
+    HOST_HASHER_BIN="$HOST_HASHER_BIN" \
+    MOCK_FALLBACK_HASH="$ARCHIVE_SHA256" \
+    "$INSTALL_TEST_SHELL" "$INSTALL_SCRIPT" >/dev/null 2>"$CASE_STDERR"
+  case_rc=$?
+  set -e
+  if [ "$case_rc" -eq 0 ]; then
+    printf 'Expected checksum mismatch rejection\n' >&2
+    return 1
+  fi
+  if [ "$(cat "$install_dir/rhizome-mcp")" != "existing-binary" ]; then
+    printf 'Existing binary was modified after checksum mismatch\n' >&2
+    return 1
+  fi
+}
+
+test_curl_uses_https_and_tls_flags() {
+  run_case "https_tls_flags" "sha256sum"
+  if [ "$CASE_RC" -ne 0 ]; then
+    printf 'Expected HTTPS/TLS case to succeed\n' >&2
+    cat "$CASE_STDERR" >&2 || true
+    return 1
+  fi
+  assert_file_contains "$CASE_CALL_LOG" "--proto =https" "curl pins HTTPS"
+  assert_file_contains "$CASE_CALL_LOG" "--proto-redir =https" "curl pins HTTPS redirects"
+  assert_file_contains "$CASE_CALL_LOG" "--tlsv1.2" "curl enables TLS 1.2"
+}
+
+test_safe_tag_segments_and_resolved_tag_validation() {
+  run_case "safe_rc_tag" "sha256sum" "$CHECKSUM_FILE" 0 0 0 "Odrin/rhizome-mcp" "v1.2.3-rc.1" "v1.2.3-rc.1"
+  if [ "$CASE_RC" -ne 0 ]; then
+    printf 'Expected safe v1.2.3-rc.1 input and resolved tag to succeed\n' >&2
+    cat "$CASE_STDERR" >&2 || true
+    return 1
+  fi
+  verify_installed_binary
+
+  run_case "safe_alt_repo_tag" "sha256sum" "$CHECKSUM_FILE" 0 0 0 "OtherOwner/repo_name" "release_2026" "release_2026"
+  if [ "$CASE_RC" -ne 0 ]; then
+    printf 'Expected safe alternate repository and one-segment tag to succeed\n' >&2
+    cat "$CASE_STDERR" >&2 || true
+    return 1
+  fi
+
+  for unsafe_tag in "" "-evil" "../evil" "release/evil" "release?x" "release#x" "release%2f" "release evil" ".hidden" "..evil"; do
+    run_case "unsafe_tag_$(printf '%s' "$unsafe_tag" | tr -c 'A-Za-z0-9' '_')" "sha256sum" "$CHECKSUM_FILE" 0 0 0 "Odrin/rhizome-mcp" "$unsafe_tag"
+    if [ "$CASE_RC" -eq 0 ]; then
+      printf 'Expected unsafe tag rejection for <%s>\n' "$unsafe_tag" >&2
+      return 1
+    fi
+  done
+
+  run_case "malicious_resolved_tag" "sha256sum" "$CHECKSUM_FILE" 0 0 0 "Odrin/rhizome-mcp" "latest" "../evil"
+  if [ "$CASE_RC" -eq 0 ]; then
+    printf 'Expected malicious API-resolved tag rejection\n' >&2
+    return 1
+  fi
+  assert_file_contains "$CASE_STDERR" "Invalid release tag resolved" "stderr identifies malicious resolved tag"
+
+  run_case "resolved_latest_tag" "sha256sum" "$CHECKSUM_FILE" 0 0 0 "Odrin/rhizome-mcp" "latest" "latest"
+  if [ "$CASE_RC" -eq 0 ]; then
+    printf 'Expected API-resolved latest sentinel rejection\n' >&2
+    return 1
+  fi
+  assert_file_contains "$CASE_STDERR" "Invalid release tag resolved" "stderr identifies resolved latest sentinel"
+
+  newline_tag=$(printf 'v1.2.3\ninvalid')
+  run_case "newline_tag" "sha256sum" "$CHECKSUM_FILE" 0 0 0 "Odrin/rhizome-mcp" "$newline_tag"
+  if [ "$CASE_RC" -eq 0 ]; then
+    printf 'Expected newline-bearing input tag rejection\n' >&2
+    return 1
+  fi
+  assert_file_contains "$CASE_STDERR" "Invalid RHIZOME_VERSION" "stderr identifies newline-bearing input tag"
+  assert_file_not_contains "$CASE_CALL_LOG" "curl " "newline-bearing tag is rejected before curl"
+
+  run_case "malformed_resolved_json" "sha256sum" "$CHECKSUM_FILE" 0 0 0 "Odrin/rhizome-mcp" "latest" "v1.2.3" 1
+  if [ "$CASE_RC" -eq 0 ]; then
+    printf 'Expected malformed API response rejection\n' >&2
+    return 1
+  fi
+  assert_file_contains "$CASE_STDERR" "Failed to resolve release tag" "stderr identifies malformed resolved response"
+}
+
 run_test() {
   name="$1"
   fn="$2"
@@ -415,6 +563,10 @@ run_test "normalizes spaces and CRLF in checksum file" test_checksum_normalizati
 run_test "fails on empty checksum without installing binary" test_empty_checksum_fails
 run_test "fails on missing checksum file without installing binary" test_missing_checksum_file_fails
 run_test "fails when sha256sum exits non-zero without installing binary" test_sha256sum_failure_aborts
+run_test "rejects unsafe repository and tag inputs" test_rejects_invalid_repo_and_tag_before_download
+run_test "rejects malformed checksum and preserves existing binary" test_malformed_checksum_does_not_replace_existing_binary
+run_test "curl uses HTTPS-only and TLS 1.2 flags" test_curl_uses_https_and_tls_flags
+run_test "accepts safe release tags and rejects malicious resolved values" test_safe_tag_segments_and_resolved_tag_validation
 
 printf 'Summary: %d passed, %d failed\n' "$PASSED" "$FAILED"
 [ "$FAILED" -eq 0 ]

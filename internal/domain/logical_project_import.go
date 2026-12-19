@@ -20,8 +20,8 @@ const (
 	CodeUnsupportedFormatVersion = "UNSUPPORTED_FORMAT_VERSION"
 	// CodeUnsupportedField identifies an unknown JSON object field in a v1 logical project document.
 	CodeUnsupportedField = "UNSUPPORTED_FIELD"
-	// MaxLogicalProjectImportBytes bounds the maximum import payload size.
-	MaxLogicalProjectImportBytes = 1 << 20
+	// MaxLogicalProjectImportBytes bounds the encoded document on both export and import.
+	MaxLogicalProjectImportBytes = 10 << 20
 	// MaxLogicalProjectJSONDepth is the maximum accepted JSON nesting depth.
 	// The root container counts as depth 1.
 	MaxLogicalProjectJSONDepth = 64
@@ -116,9 +116,19 @@ func NewLogicalProjectImportDestinationIDs(document LogicalProjectDocument, gene
 	if err != nil {
 		return LogicalProjectImportDestinationIDs{}, err
 	}
-	reviewOutcomeIDs, err := logicalDestinationIDs(document.ReviewOutcomes, func(item LogicalReviewOutcome) string { return item.ID }, generate)
-	if err != nil {
-		return LogicalProjectImportDestinationIDs{}, err
+	reviewOutcomeIDs := make(map[string]string, len(document.ReviewOutcomes))
+	for _, outcome := range document.ReviewOutcomes {
+		// Native resolutions share their attempt's identity. Historical
+		// outcomes with an independent ID must remain independent.
+		if outcome.ID == outcome.AttemptID {
+			reviewOutcomeIDs[outcome.ID] = attemptIDs[outcome.AttemptID]
+			continue
+		}
+		id, err := generate()
+		if err != nil {
+			return LogicalProjectImportDestinationIDs{}, err
+		}
+		reviewOutcomeIDs[outcome.ID] = id
 	}
 	// Reservations live in the extensions namespace rather than in a
 	// top-level array, so they are decoded here instead of ranged over
@@ -235,19 +245,27 @@ type LogicalProjectImportWrites struct {
 	Count int `json:"count"`
 }
 
+// ValidateLogicalProjectSize checks the UTF-8 document, not its transport envelope.
+func ValidateLogicalProjectSize(field string, size int) error {
+	if size > MaxLogicalProjectImportBytes {
+		return NewError(
+			CodeLimitExceeded,
+			fmt.Sprintf("document exceeds the maximum size of %d bytes", MaxLogicalProjectImportBytes),
+			false,
+			Detail{Field: field, Code: "MAX_BYTES", Message: fmt.Sprintf("maximum %d", MaxLogicalProjectImportBytes)},
+		)
+	}
+	return nil
+}
+
 // ParseLogicalProjectImportPlan validates a logical project document and returns a deterministic dry run.
 func ParseLogicalProjectImportPlan(document []byte) (LogicalProjectImportPlan, error) {
 	plan := LogicalProjectImportPlan{}
+	if err := ValidateLogicalProjectSize("$.document", len(document)); err != nil {
+		return plan, err
+	}
 	if len(bytes.TrimSpace(document)) == 0 {
 		return plan, invalidArgumentPath("$.document", "EMPTY_DOCUMENT", "document is required")
-	}
-	if len(document) > MaxLogicalProjectImportBytes {
-		return plan, NewError(
-			CodeLimitExceeded,
-			"document exceeds the maximum size of 1048576 bytes",
-			false,
-			Detail{Field: "$.document", Code: "MAX_BYTES", Message: "maximum 1048576"},
-		)
 	}
 	if !utf8.Valid(document) {
 		return plan, invalidArgumentPath("$.document", "INVALID_UTF8", "must contain valid UTF-8")
@@ -372,6 +390,7 @@ func renderLogicalJSONPath(path []logicalJSONPathComponent) string {
 // It keeps path components and only renders a JSON path when an error occurs.
 func validateLogicalProjectJSONBounds(document []byte) error {
 	decoder := json.NewDecoder(bytes.NewReader(document))
+	decoder.UseNumber()
 	if err := scanLogicalJSONValue(decoder, nil, 1); err != nil {
 		return err
 	}
@@ -535,6 +554,7 @@ func validateLogicalProjectDocumentStructure(document []byte) error {
 		return err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(document))
+	decoder.UseNumber()
 	if err := validateTopLevelLogicalProjectDocument(decoder, version); err != nil {
 		return err
 	}
@@ -1030,7 +1050,7 @@ func validateAnyJSONValue(decoder *json.Decoder, path string) error {
 			return validateArbitraryArray(decoder, path)
 		}
 		return invalidArgumentPath(path, "INVALID_JSON_TYPE", "unexpected JSON delimiter")
-	case string, bool, float64, nil:
+	case string, bool, json.Number, nil:
 		return nil
 	default:
 		return invalidArgumentPath(path, "INVALID_JSON_TYPE", "unexpected JSON value")
@@ -1051,7 +1071,7 @@ func validateAnyJSONValuePath(decoder *json.Decoder, path []logicalJSONPathCompo
 			return validateArbitraryArrayPath(decoder, path)
 		}
 		return invalidArgumentPath(renderLogicalJSONPath(path), "INVALID_JSON_TYPE", "unexpected JSON delimiter")
-	case string, bool, float64, nil:
+	case string, bool, json.Number, nil:
 		return nil
 	default:
 		return invalidArgumentPath(renderLogicalJSONPath(path), "INVALID_JSON_TYPE", "unexpected JSON value")
@@ -1156,6 +1176,7 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 	decisionIDs := make(map[string]struct{})
 	attemptIDs := make(map[string]struct{})
 	attemptIssueIDs := make(map[string]string)
+	completedReviewIssues := make(map[string]string)
 	attemptNoteIDs := make(map[string]struct{})
 	artifactIDs := make(map[string]struct{})
 	artifactIssueIDs := make(map[string]string)
@@ -1506,6 +1527,9 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 			if err := validateNullableUTCTimestamp(path+".finished_at", *attempt.FinishedAt); err != nil {
 				return err
 			}
+			if attempt.Kind == "review" && attempt.Status == "completed" {
+				completedReviewIssues[attempt.ID] = attempt.IssueID
+			}
 		}
 		if attempt.SessionID != nil {
 			return unsupportedSessionReferenceError(path + ".session_id")
@@ -1754,6 +1778,7 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 		}
 
 		reviewRequestIDs := make(map[string]struct{})
+		resolvedRequests := make(map[string]LogicalReviewRequest)
 		for index, request := range document.ReviewRequests {
 			path := fmt.Sprintf("$.review_requests[%d]", index)
 			if err := requireNonEmptyString(path+".id", request.ID); err != nil {
@@ -1811,6 +1836,7 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 				if err := validateNullableUTCTimestamp(path+".resolved_at", *request.ResolvedAt); err != nil {
 					return err
 				}
+				resolvedRequests[request.ID] = request
 			}
 		}
 
@@ -1835,7 +1861,7 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 			return err
 		}
 
-		reviewOutcomeIDs := make(map[string]struct{})
+		outcomeRequests := make(map[string]struct{})
 		for index, outcome := range document.ReviewOutcomes {
 			path := fmt.Sprintf("$.review_outcomes[%d]", index)
 			if err := requireNonEmptyString(path+".id", outcome.ID); err != nil {
@@ -1844,14 +1870,21 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 			if err := validateCanonicalULID(path+".id", outcome.ID); err != nil {
 				return err
 			}
-			if _, exists := seenIDs[outcome.ID]; exists {
-				return invalidArgumentPath(path+".id", "DUPLICATE_ID", "duplicate logical ID")
+			if owner, exists := seenIDs[outcome.ID]; exists {
+				request, resolved := resolvedRequests[outcome.RequestID]
+				if owner != "attempt" || outcome.ID != outcome.AttemptID || !resolved ||
+					request.Status != outcome.Outcome || completedReviewIssues[outcome.AttemptID] != request.IssueID {
+					return invalidArgumentPath(path+".id", "DUPLICATE_ID", "duplicate logical ID")
+				}
 			}
 			seenIDs[outcome.ID] = "review_outcome"
-			reviewOutcomeIDs[outcome.ID] = struct{}{}
 			if err := validateReference(path+".request_id", outcome.RequestID, reviewRequestIDs, "review_request"); err != nil {
 				return err
 			}
+			if _, exists := outcomeRequests[outcome.RequestID]; exists {
+				return invalidArgumentPath(path+".request_id", "DUPLICATE_ID", "one outcome per review request")
+			}
+			outcomeRequests[outcome.RequestID] = struct{}{}
 			if err := validateReference(path+".attempt_id", outcome.AttemptID, attemptIDs, "attempt"); err != nil {
 				return err
 			}
@@ -1862,7 +1895,7 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 				return invalidArgumentPath(path+".reason", "REQUIRED", "required when outcome is blocked")
 			}
 			if outcome.Reason != nil && outcome.Outcome != "blocked" {
-				// For non-blocked outcomes, reason can be present but is not required
+				return invalidArgumentPath(path+".reason", "UNEXPECTED_FIELD", "only blocked outcomes may have a reason")
 			}
 			if outcome.Reason != nil {
 				if err := ValidateText(path+".reason", *outcome.Reason, MaxAttemptNoteRunes); err != nil {
@@ -2017,11 +2050,11 @@ func validateLogicalReservations(
 }
 
 // validateLogicalGates validates the extensions["gates"] namespace
-// (ISSUE-175 AC3). Version-2 only, like reservations: v1's frozen key table
+// (ISSUE-175 AC3). From version 2, like reservations: v1's frozen key table
 // has no extensions map at all. Every record must reference entities that
 // exist in this document, and cross-entity identities must be consistent,
-// so the apply pass is a plain insert. Snapshot requirement and
-// source-policy blobs are shape-checked but otherwise carried verbatim --
+// so the apply pass is a plain insert. Snapshot requirements and
+// source policies are inspected without rewriting their JSON values --
 // their embedded policy identities are frozen audit facts protected by the
 // snapshot fingerprint, not references to remap (see
 // LogicalAttemptGateSnapshot).
@@ -2076,7 +2109,7 @@ func validateLogicalGates(
 		if !isJSONArray(policy.RequirementsJSON) {
 			return invalidArgumentPath(path+".requirements_json", "INVALID_JSON", "requirements_json must be a JSON array")
 		}
-		if err := validateLogicalWorkflowRequirements(path+".requirements_json", policy.RequirementsJSON); err != nil {
+		if err := validateLogicalWorkflowRequirements(path+".requirements_json", policy.RequirementsJSON, logicalRequirementRules{}); err != nil {
 			return err
 		}
 		if !PolicyStatus(policy.Status).Valid() {
@@ -2134,7 +2167,7 @@ func validateLogicalGates(
 			return invalidArgumentPath(path+".attempt_id", "DUPLICATE_ID", "one snapshot per attempt")
 		}
 		snapshotAttempts[snapshot.AttemptID] = struct{}{}
-		if err := validateLogicalGateSnapshotBody(path, snapshot.RequirementsJSON, snapshot.SourcePoliciesJSON, snapshot.Fingerprint, snapshot.IssueVersion, snapshot.CreatedAt); err != nil {
+		if err := validateLogicalGateSnapshotBody(path, snapshot.RequirementsJSON, snapshot.SourcePoliciesJSON, snapshot.Fingerprint, snapshot.IssueVersion, snapshot.CreatedAt, nil); err != nil {
 			return err
 		}
 		if err := validateFrozenIssueVersion(path+".issue_version", attemptIssueIDs[snapshot.AttemptID], snapshot.IssueVersion, issueVersions); err != nil {
@@ -2142,7 +2175,7 @@ func validateLogicalGates(
 		}
 	}
 
-	snapshotTargets := make(map[string]struct{}, len(gates.ReviewTargetSnapshots))
+	snapshotTargets := make(map[string]map[string]struct{}, len(gates.ReviewTargetSnapshots))
 	for index, snapshot := range gates.ReviewTargetSnapshots {
 		path := fmt.Sprintf("%s.review_target_snapshots[%d]", base, index)
 		if err := validateReference(path+".target_id", snapshot.TargetID, reviewTargetIDs, "review_target"); err != nil {
@@ -2151,12 +2184,34 @@ func validateLogicalGates(
 		if _, exists := snapshotTargets[snapshot.TargetID]; exists {
 			return invalidArgumentPath(path+".target_id", "DUPLICATE_ID", "one snapshot per review target")
 		}
-		snapshotTargets[snapshot.TargetID] = struct{}{}
-		if err := validateLogicalGateSnapshotBody(path, snapshot.RequirementsJSON, snapshot.SourcePoliciesJSON, snapshot.Fingerprint, snapshot.IssueVersion, snapshot.CreatedAt); err != nil {
+		required := make(map[string]struct{})
+		snapshotTargets[snapshot.TargetID] = required
+		if err := validateLogicalGateSnapshotBody(path, snapshot.RequirementsJSON, snapshot.SourcePoliciesJSON, snapshot.Fingerprint, snapshot.IssueVersion, snapshot.CreatedAt, required); err != nil {
 			return err
 		}
 		if err := validateFrozenIssueVersion(path+".issue_version", reviewTargetIssueIDs[snapshot.TargetID], snapshot.IssueVersion, issueVersions); err != nil {
 			return err
+		}
+	}
+	for index, request := range document.ReviewRequests {
+		required := snapshotTargets[request.TargetID]
+		if len(required) == 0 {
+			continue
+		}
+		purposes := request.Purposes
+		if purposes == nil {
+			purposes = DefaultReviewPurposes()
+		}
+		covered := 0
+		for _, purpose := range purposes {
+			// ValidateReviewPurposes checked uniqueness after trimming; compare
+			// the values that will actually be stored, not the input spelling.
+			if _, ok := required[strings.TrimSpace(purpose)]; ok {
+				covered++
+			}
+		}
+		if covered != len(required) {
+			return invalidArgumentPath(fmt.Sprintf("$.review_requests[%d].purposes", index), "INCONSISTENT_REFERENCE", "must cover the review target's frozen approval requirements")
 		}
 	}
 
@@ -2359,6 +2414,7 @@ func validateLogicalGates(
 }
 
 type logicalWorkflowRequirementJSON struct {
+	PolicyID           string          `json:"policy_id"`
 	Key                string          `json:"key"`
 	Kind               RequirementKind `json:"kind"`
 	Field              string          `json:"field"`
@@ -2367,20 +2423,25 @@ type logicalWorkflowRequirementJSON struct {
 	AllowNotApplicable bool            `json:"allow_not_applicable"`
 }
 
-// validateLogicalWorkflowRequirements validates the active-policy requirement
-// blob using the same requirement validator used by write contracts, while
-// leaving the RawMessage untouched. Active policy JSON is restored verbatim;
-// this pass only inspects it and does not canonicalize or normalize any bytes.
-func validateLogicalWorkflowRequirements(path string, payload json.RawMessage) error {
+type logicalRequirementRules struct {
+	frozen         bool
+	reviewPurposes map[string]struct{} // non-nil only for a review target
+}
+
+// Inspect requirements without rewriting audit bytes. Frozen policies are
+// source identities, not references to the destination's current policy rows.
+func validateLogicalWorkflowRequirements(path string, payload json.RawMessage, rules logicalRequirementRules) error {
 	var rawRequirements []json.RawMessage
 	if err := json.Unmarshal(payload, &rawRequirements); err != nil {
 		return invalidArgumentPath(path, "INVALID_JSON", "must be a JSON array")
 	}
-	if _, err := CopyBounded(path, rawRequirements, MaxPolicyRequirements); err != nil {
-		return err
+	if !rules.frozen {
+		if _, err := CopyBounded(path, rawRequirements, MaxPolicyRequirements); err != nil {
+			return err
+		}
 	}
 
-	seenKeys := make(map[string]struct{}, len(rawRequirements))
+	keysByPolicy := make(map[string]map[string]struct{})
 	for index, raw := range rawRequirements {
 		requirementPath := fmt.Sprintf("%s[%d]", path, index)
 		trimmed := bytes.TrimSpace(raw)
@@ -2390,6 +2451,16 @@ func validateLogicalWorkflowRequirements(path string, payload json.RawMessage) e
 		var requirement logicalWorkflowRequirementJSON
 		if err := json.Unmarshal(trimmed, &requirement); err != nil {
 			return invalidArgumentPath(requirementPath, "INVALID_JSON", "requirement must contain a valid policy requirement shape")
+		}
+		if rules.frozen {
+			if err := validateCanonicalULID(requirementPath+".policy_id", requirement.PolicyID); err != nil {
+				return err
+			}
+		} else if requirement.PolicyID != "" {
+			return invalidArgumentPath(requirementPath+".policy_id", "UNEXPECTED_FIELD", "policy ownership is implicit")
+		}
+		if rules.reviewPurposes != nil && requirement.Kind != RequirementKindReviewApproval {
+			return invalidArgumentPath(requirementPath+".kind", "INVALID_ENUM", "review targets only freeze review_approval requirements")
 		}
 		normalized, err := (PolicyRequirementInput{
 			Key:                requirement.Key,
@@ -2402,10 +2473,31 @@ func validateLogicalWorkflowRequirements(path string, payload json.RawMessage) e
 		if err != nil {
 			return rebaseLogicalRequirementValidationError(err, requirementPath)
 		}
+		if requirement.Key != normalized.Key {
+			return invalidArgumentPath(requirementPath+".key", "NONCANONICAL_VALUE", "key must not have surrounding whitespace")
+		}
+		if requirement.EvidenceKey != normalized.EvidenceKey {
+			return invalidArgumentPath(requirementPath+".evidence_key", "NONCANONICAL_VALUE", "evidence_key must not have surrounding whitespace")
+		}
+		if requirement.Purpose != normalized.Purpose {
+			return invalidArgumentPath(requirementPath+".purpose", "NONCANONICAL_VALUE", "purpose must not have surrounding whitespace")
+		}
+		seenKeys := keysByPolicy[requirement.PolicyID]
+		if seenKeys == nil {
+			seenKeys = make(map[string]struct{})
+			keysByPolicy[requirement.PolicyID] = seenKeys
+		}
 		if _, exists := seenKeys[normalized.Key]; exists {
 			return invalidArgumentPath(requirementPath+".key", "DUPLICATE_KEY", "must not contain duplicate keys")
 		}
+		if len(seenKeys) >= MaxPolicyRequirements {
+			return NewError(CodeLimitExceeded, "too many requirements for a single policy", false,
+				Detail{Field: requirementPath + ".policy_id", Code: "MAX_ITEMS", Message: fmt.Sprintf("maximum %d", MaxPolicyRequirements)})
+		}
 		seenKeys[normalized.Key] = struct{}{}
+		if rules.reviewPurposes != nil {
+			rules.reviewPurposes[normalized.Purpose] = struct{}{}
+		}
 	}
 	return nil
 }
@@ -2450,15 +2542,16 @@ func validateFrozenIssueVersion(path, issueID string, frozen int64, issueVersion
 }
 
 // validateLogicalGateSnapshotBody validates the fields the two snapshot
-// tables share. Fingerprint length matches the storage CHECK (64), and the
-// blobs are shape-checked only -- they are frozen audit facts carried
-// verbatim. JSON null is accepted alongside an array because the snapshot
+// tables share. Fingerprint length matches the storage CHECK (64).
+// JSON null is accepted alongside an array because the snapshot
 // writer marshals a nil source-policy slice as null (a shape live rows
-// really hold), and rewriting it to [] on export would stop the carried
-// bytes matching what the fingerprint was computed over.
-func validateLogicalGateSnapshotBody(path string, requirements, sourcePolicies json.RawMessage, fingerprint string, issueVersion int64, createdAt string) error {
+// really hold), and rewriting it to [] would change the canonical snapshot.
+func validateLogicalGateSnapshotBody(path string, requirements, sourcePolicies json.RawMessage, fingerprint string, issueVersion int64, createdAt string, reviewPurposes map[string]struct{}) error {
 	if !isJSONArrayOrNull(requirements) {
 		return invalidArgumentPath(path+".requirements_json", "INVALID_JSON", "requirements_json must be a JSON array or null")
+	}
+	if err := validateLogicalWorkflowRequirements(path+".requirements_json", requirements, logicalRequirementRules{frozen: true, reviewPurposes: reviewPurposes}); err != nil {
+		return err
 	}
 	if !isJSONArrayOrNull(sourcePolicies) {
 		return invalidArgumentPath(path+".source_policies_json", "INVALID_JSON", "source_policies_json must be a JSON array or null")

@@ -84,6 +84,7 @@ func TestParseLogicalProjectImportPlanJSONDepthAndDuplicateKeys(t *testing.T) {
 }
 
 func TestLogicalProjectVersion4ReviewStalenessCompatibility(t *testing.T) {
+	metadata := `{ "value": 1e1000, "value":"<&>", "deep":` + strings.Repeat("[", 70) + "0" + strings.Repeat("]", 70) + ` }`
 	makeDocument := func(version int, knownMarker, approvalMarker any) []byte {
 		return buildLogicalProjectDocument(func(document map[string]any) {
 			document["version"] = version
@@ -101,7 +102,7 @@ func TestLogicalProjectVersion4ReviewStalenessCompatibility(t *testing.T) {
 			document["artifacts"] = []any{map[string]any{
 				"id": ulid.Make().String(), "issue_id": issueID, "attempt_id": nil,
 				"type": "file", "uri": "docs/readme.md", "title": nil,
-				"metadata": `{"value":1e1000}`, "created_at": "2026-07-17T18:24:06Z",
+				"metadata": metadata, "created_at": "2026-07-17T18:24:06Z",
 			}}
 		})
 	}
@@ -109,7 +110,7 @@ func TestLogicalProjectVersion4ReviewStalenessCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("version 4 stale marker rejected: %v", err)
 	}
-	if string(plan.Document.Artifacts[0].Metadata) != `{"value":1e1000}` {
+	if string(plan.Document.Artifacts[0].Metadata) != metadata {
 		t.Fatal("version 4 lost encoded artifact metadata")
 	}
 	plan.Document.Version = 2
@@ -119,7 +120,7 @@ func TestLogicalProjectVersion4ReviewStalenessCompatibility(t *testing.T) {
 	}
 	reparsed, err := domain.ParseLogicalProjectImportPlan(wire)
 	if err != nil || reparsed.Document.Version != 4 || !reparsed.Document.ReviewRequests[0].KnownStale || !reparsed.Document.ReviewRequests[0].ApprovalStale ||
-		string(reparsed.Document.Artifacts[0].Metadata) != `{"value":1e1000}` {
+		string(reparsed.Document.Artifacts[0].Metadata) != metadata {
 		t.Fatalf("version 4 marker and metadata did not round trip: version=%d error=%v", reparsed.Document.Version, err)
 	}
 	for _, invalid := range []any{nil, "true", 1} {
@@ -167,6 +168,32 @@ func TestGatesApprovalStalenessFieldsAreVersionedAndStrict(t *testing.T) {
 				t.Fatalf("DecodeGatesExtension() error = %v, want error %t", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestLogicalProjectLegacyLargeNumbers(t *testing.T) {
+	const metadata = `{"value":1e1000}`
+	for _, version := range []int{1, 2} {
+		payload := buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = version
+			document["artifacts"] = []any{map[string]any{
+				"id": ulid.Make().String(), "issue_id": document["issues"].([]any)[0].(map[string]any)["id"],
+				"attempt_id": nil, "type": "file", "uri": "result.json", "title": nil,
+				"metadata": json.RawMessage(metadata), "created_at": "2026-07-17T18:24:06Z",
+			}}
+			document["events"].([]any)[0].(map[string]any)["payload"] = json.RawMessage(`-1e1000`)
+		})
+		plan, err := domain.ParseLogicalProjectImportPlan(payload)
+		if err != nil {
+			t.Fatalf("v%d: %v", version, err)
+		}
+		if string(plan.Document.Artifacts[0].Metadata) != metadata || string(plan.Document.Events[0].Payload) != "-1e1000" {
+			t.Fatalf("v%d changed opaque numbers", version)
+		}
+		invalid := bytes.Replace(payload, []byte(`"source_id":1`), []byte(`"source_id":1e1000`), 1)
+		if _, err := domain.ParseLogicalProjectImportPlan(invalid); err == nil {
+			t.Fatalf("v%d accepted an overflowing integer", version)
+		}
 	}
 }
 
@@ -642,6 +669,70 @@ func TestParseLogicalProjectImportPlanRejectsMismatchedReviewTargets(t *testing.
 			assertDetail(t, err, "INCONSISTENT_REFERENCE", "$.review_requests[0]."+field)
 		})
 	}
+}
+
+func TestLogicalProjectReviewOutcomeAlias(t *testing.T) {
+	makeDocument := func() domain.LogicalProjectDocument {
+		t.Helper()
+		plan, err := domain.ParseLogicalProjectImportPlan(buildGatesDocument(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := plan.Document
+		d.Extensions = nil
+		d.Attempts[0].Kind = "review"
+		d.ReviewOutcomes = []domain.LogicalReviewOutcome{{
+			ID: d.Attempts[0].ID, AttemptID: d.Attempts[0].ID, RequestID: d.ReviewRequests[0].ID,
+			Outcome: "approved", CreatedAt: *d.ReviewRequests[0].ResolvedAt,
+		}}
+		return d
+	}
+	parse := func(d domain.LogicalProjectDocument) error {
+		t.Helper()
+		wire, err := domain.MarshalLogicalProjectDocument(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = domain.ParseLogicalProjectImportPlan(wire)
+		return err
+	}
+	for _, version := range []int{2, 3, 4} {
+		d := makeDocument()
+		d.Version = version
+		if err := parse(d); err != nil {
+			t.Fatalf("v%d rejected valid alias: %v", version, err)
+		}
+		d.ReviewOutcomes[0].ID = ulid.Make().String()
+		if err := parse(d); err != nil {
+			t.Fatalf("v%d rejected distinct outcome: %v", version, err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*domain.LogicalProjectDocument)
+	}{
+		{"work", func(d *domain.LogicalProjectDocument) { d.Attempts[0].Kind = "work" }},
+		{"interrupted", func(d *domain.LogicalProjectDocument) { d.Attempts[0].Status = "interrupted" }},
+		{"other issue", func(d *domain.LogicalProjectDocument) { d.Attempts[0].IssueID = d.Issues[1].ID }},
+		{"unresolved", func(d *domain.LogicalProjectDocument) { d.ReviewRequests[0].ResolvedAt = nil }},
+		{"wrong resolution", func(d *domain.LogicalProjectDocument) { d.ReviewRequests[0].Status = "blocked" }},
+		{"other entity", func(d *domain.LogicalProjectDocument) { d.ReviewOutcomes[0].ID = d.ReviewTargets[0].ID }},
+		{"other attempt", func(d *domain.LogicalProjectDocument) {
+			other := d.Attempts[0]
+			other.ID = ulid.Make().String()
+			d.Attempts = append(d.Attempts, other)
+			d.ReviewOutcomes[0].ID = other.ID
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := makeDocument()
+			tc.mutate(&d)
+			assertDetail(t, parse(d), "DUPLICATE_ID", "$.review_outcomes[0].id")
+		})
+	}
+	d := makeDocument()
+	d.ReviewOutcomes = append(d.ReviewOutcomes, d.ReviewOutcomes[0])
+	assertDetail(t, parse(d), "DUPLICATE_ID", "$.review_outcomes[1].id")
 }
 
 func TestParseLogicalProjectImportPlanAcceptsLegacyNullReviewArtifacts(t *testing.T) {

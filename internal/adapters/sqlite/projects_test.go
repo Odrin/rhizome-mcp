@@ -1200,6 +1200,107 @@ func TestProjectRepositoryExportIncludesReviewSourcedEventsAndImportPreservesThe
 	}
 }
 
+func TestLogicalProjectReviewLifecycleRoundTrip(t *testing.T) {
+	for _, outcome := range []domain.ReviewOutcome{domain.ReviewOutcomeApproved, domain.ReviewOutcomeBlocked, domain.ReviewOutcomeChangesRequested} {
+		t.Run(string(outcome), func(t *testing.T) {
+			fixture := newAttemptTestFixture(t, "interchange-"+string(outcome))
+			defer fixture.close()
+			issue := createAttemptIssue(t, fixture, "review lifecycle", domain.StatusReview)
+			_, requestID := openReviewRequestFor(t, fixture, issue)
+			ctx := fixture.ctx
+			source, err := sqlite.NewProjectRepository(fixture.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			roundTrip := func() domain.LogicalProjectDocument {
+				t.Helper()
+				parseExport := func(repo *sqlite.ProjectRepository) domain.LogicalProjectImportPlan {
+					t.Helper()
+					doc, err := repo.ExportLogicalProject(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					data, err := domain.MarshalLogicalProjectDocument(doc)
+					if err != nil {
+						t.Fatal(err)
+					}
+					plan, err := domain.ParseLogicalProjectImportPlan(data)
+					if err != nil {
+						t.Fatalf("parse exported review history: %+v", err)
+					}
+					return plan
+				}
+				plan := assignImportDestinationIDs(t, parseExport(source))
+				db, _ := openProjectDatabase(t, "review destination", "instructions")
+				dest, err := sqlite.NewProjectRepository(db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := dest.ApplyLogicalProjectImport(ctx, plan); err != nil {
+					t.Fatal(err)
+				}
+				return parseExport(dest).Document
+			}
+			review, err := fixture.attempts.ClaimIssue(ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if outcome == domain.ReviewOutcomeApproved {
+				for i := range 2 {
+					history := roundTrip()
+					if len(history.ReviewTargets) != 1 || len(history.ReviewRequests) != 0 || len(history.ReviewEvents) != 0 || len(history.Attempts) != i {
+						t.Fatalf("claimed request or active history crossed the boundary: %+v", history)
+					}
+					requested := 0
+					for _, event := range history.Events {
+						if event.Source == "review" && event.EventType == "review_requested" {
+							requested++
+							if !bytes.Contains(event.Payload, []byte(requestID)) || !bytes.Contains(event.Payload, []byte(history.ReviewTargets[0].ID)) {
+								t.Fatalf("lost historical request or mapped target: %s", event.Payload)
+							}
+						}
+					}
+					if requested != i+1 {
+						t.Fatalf("review_requested count = %d, want %d", requested, i+1)
+					}
+					if i == 0 {
+						interrupt := finishInput(review, domain.AttemptOutcomeInterrupted)
+						interrupt.InterruptionReasonCode = interruptionPointer(domain.InterruptionReasonHandoff)
+						if _, err := fixture.attempts.FinishAttempt(ctx, interrupt); err != nil {
+							t.Fatal(err)
+						}
+						review, err = fixture.attempts.ClaimIssue(ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			}
+			finish := finishInput(review, domain.AttemptOutcomeCompleted)
+			finish.ReviewOutcome = &outcome
+			if outcome == domain.ReviewOutcomeBlocked {
+				finish.BlockedReason = stringValuePointer("missing input")
+			}
+			if _, err := fixture.attempts.FinishAttempt(ctx, finish); err != nil {
+				t.Fatal(err)
+			}
+			doc := roundTrip()
+			if len(doc.ReviewTargets) != 1 || len(doc.ReviewOutcomes) != 1 || len(doc.ReviewRequests) != 1 || len(doc.ReviewEvents) < 3 {
+				t.Fatalf("incomplete resolution: %+v", doc)
+			}
+			got := doc.ReviewOutcomes[0]
+			if got.ID != got.AttemptID || got.ID == review.Attempt.ID || got.RequestID != doc.ReviewRequests[0].ID ||
+				got.RequestID == requestID || got.Outcome != string(outcome) {
+				t.Fatalf("incorrectly remapped outcome: %+v", got)
+			}
+			last := doc.ReviewEvents[len(doc.ReviewEvents)-1]
+			if last.AttemptID == nil || *last.AttemptID != got.ID || last.RequestID != got.RequestID || last.TargetID != doc.ReviewTargets[0].ID {
+				t.Fatalf("incorrectly remapped resolution event: %+v", last)
+			}
+		})
+	}
+}
+
 // TestProjectRepositoryAppliesVersion2ReviewEntitiesWithRemappedReferences is
 // ISSUE-215 AC2's round-trip coverage: a hand-built version 2 document
 // carrying one issue and its full review lifecycle (target, request,
@@ -1315,7 +1416,7 @@ func TestProjectRepositoryAppliesVersion2ReviewEntitiesWithRemappedReferences(t 
 	if destRequestID == "" || destRequestID == requestID {
 		t.Fatalf("review_requests.id = %q, want a remapped, non-empty ID", destRequestID)
 	}
-	if destOutcomeID == "" || destOutcomeID == outcomeID {
+	if destOutcomeID == "" || destOutcomeID == outcomeID || destOutcomeID == destAttemptID {
 		t.Fatalf("review_outcomes.id = %q, want a remapped, non-empty ID", destOutcomeID)
 	}
 	if destIssueID == "" || destIssueID == issueID {

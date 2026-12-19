@@ -1,13 +1,48 @@
 package mcp
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"rhizome-mcp/internal/domain"
 )
+
+func TestExportArtifactImportSize(t *testing.T) {
+	store, err := newExportArtifactStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte(" "), domain.MaxLogicalProjectImportBytes)
+	artifact, err := store.write(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.read(artifact.ArtifactURI)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("exact limit read %d bytes: %v", len(got), err)
+	}
+	_, name, err := parseExportArtifactURI(artifact.ArtifactURI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filepath.Join(store.directory, name), int64(len(data))+1); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.read(artifact.ArtifactURI)
+	var sizeErr *domain.Error
+	if got != nil || !errors.As(err, &sizeErr) || sizeErr.Code != domain.CodeLimitExceeded ||
+		!strings.Contains(sizeErr.Message, "10485760 bytes") || len(sizeErr.Details) != 1 ||
+		sizeErr.Details[0].Field != "source_uri" || sizeErr.Details[0].Code != "MAX_BYTES" ||
+		sizeErr.Details[0].Message != "maximum 10485760" {
+		t.Fatalf("oversized read returned %d bytes and error %+v", len(got), sizeErr)
+	}
+}
 
 func TestExportArtifactStoreRoundTripAndPermissions(t *testing.T) {
 	store, err := newExportArtifactStore(t.TempDir())

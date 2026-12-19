@@ -1,17 +1,23 @@
 package sqlite_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"rhizome-mcp/internal/adapters/sqlite"
+	"rhizome-mcp/internal/application"
+	"rhizome-mcp/internal/clock"
 	"rhizome-mcp/internal/domain"
+	"rhizome-mcp/internal/ids"
 	"rhizome-mcp/internal/ports"
 )
 
@@ -392,7 +398,7 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 // ISSUE-175 AC3: every durable gate entity -- policy, policy event, both
 // snapshot kinds, evidence, evidence event, purpose-scoped approval, and
 // non-default review purposes -- survives export and import, with reference
-// columns remapped and frozen blobs carried verbatim.
+// columns remapped and frozen values and fingerprints intact.
 func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testing.T) {
 	db, now := openProjectDatabase(t, "Gates", "Instructions")
 	ctx := context.Background()
@@ -410,9 +416,24 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 	artifactRefs := `["` + artifactID + `"]`
 	sessionID := "01ARZ3NDEKTSV4RRFFQ69G5GA9"
 	insertTestAgentSession(t, db, sessionID, now)
-	fingerprint := strings.Repeat("ab", 32)
-	requirementsBlob := `[{"policy_id":"` + policyID + `","key":"impl","kind":"attempt_evidence","evidence_key":"impl"}]`
-	sourcePoliciesBlob := `[{"policy_id":"` + policyID + `","version":1}]`
+	sources := []domain.SourcePolicyRef{{PolicyID: policyID, Version: 1}}
+	snapshot, err := domain.NewGateSnapshot([]domain.PolicyRequirement{
+		{PolicyID: policyID, Key: "impl", Kind: domain.RequirementKindAttemptEvidence, EvidenceKey: "impl"},
+	}, sources, 1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewSnapshot, err := domain.NewGateSnapshot([]domain.PolicyRequirement{
+		{PolicyID: policyID, Key: "security", Kind: domain.RequirementKindReviewApproval, Purpose: "security"},
+	}, sources, 1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requirementsBlob := `[ { "policy_id" : "` + policyID + `", "key": "impl","kind":"attempt_evidence",  "evidence_key" : "\u0069mpl" } ]`
+	reviewRequirements := `[{"policy_id":"` + policyID + `","key":"security","kind":"review_approval","purpose":"security"}]`
+	sourcePoliciesBlob := `[ { "PolicyID" : "` + policyID + `", "Version":1 } ]`
+	eventText := "<&>" + strings.Repeat("x", 1<<20)
+	eventPayload := `{ "text" : "` + eventText + `", "value" : 1e1000 }`
 	later := now.Add(2 * time.Second)
 
 	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
@@ -422,6 +443,8 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 		}{
 			{`INSERT INTO issues(id, sequence_no, type, title, status, priority, version, created_at, updated_at) VALUES (?, 1, 'task', 'Gated issue', 'done', 'medium', 1, ?, ?)`,
 				[]any{issueID, sqlite.FormatStorageTime(now), sqlite.FormatStorageTime(now)}},
+			{`INSERT INTO issue_events(issue_id, event_type, payload, created_at) VALUES (?, 'issue_created', ?, ?)`,
+				[]any{issueID, eventPayload, sqlite.FormatStorageTime(now)}},
 			{`INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at, finished_at, result_summary, next_steps_json, verification_json) VALUES (?, ?, 'work', 'completed', 1, 0, X'03', ?, ?, ?, ?, 'done', '[]', '[]')`,
 				[]any{attemptID, issueID, sqlite.FormatStorageTime(later), sqlite.FormatStorageTime(now), sqlite.FormatStorageTime(later), sqlite.FormatStorageTime(later)}},
 			{`INSERT INTO artifacts(id, issue_id, attempt_id, type, uri, created_at) VALUES (?, ?, ?, 'file', 'evidence.txt', ?)`,
@@ -433,7 +456,7 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 			{`INSERT INTO workflow_policy_events(policy_id, event_type, session_id, prior_version, new_version, payload, created_at) VALUES (?, 'policy_updated', NULL, 1, 2, '{}', ?)`,
 				[]any{policyID, sqlite.FormatStorageTime(later)}},
 			{`INSERT INTO attempt_gate_snapshots(attempt_id, requirements_json, source_policies_json, fingerprint, issue_version, created_at) VALUES (?, ?, ?, ?, 1, ?)`,
-				[]any{attemptID, requirementsBlob, sourcePoliciesBlob, fingerprint, sqlite.FormatStorageTime(now)}},
+				[]any{attemptID, requirementsBlob, sourcePoliciesBlob, snapshot.Fingerprint, sqlite.FormatStorageTime(now)}},
 			{`INSERT INTO gate_evidence(id, attempt_id, issue_id, key, result, summary, details, artifact_ids_json, version, created_at, updated_at) VALUES (?, ?, ?, 'impl', 'satisfied', 'Implemented', 'details text', ?, 1, ?, ?)`,
 				[]any{evidenceID, attemptID, issueID, artifactRefs, sqlite.FormatStorageTime(now), sqlite.FormatStorageTime(later)}},
 			{`INSERT INTO gate_evidence_events(evidence_id, attempt_id, issue_id, key, event_type, version, payload, created_at) VALUES (?, ?, ?, 'impl', 'evidence_submitted', 1, '{}', ?)`,
@@ -441,7 +464,7 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 			{`INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at) VALUES (?, ?, 1, 0, ?, '["implementation","security"]', 1, ?)`,
 				[]any{targetID, issueID, artifactRefs, sqlite.FormatStorageTime(now)}},
 			{`INSERT INTO review_target_gate_snapshots(target_id, requirements_json, source_policies_json, fingerprint, issue_version, created_at) VALUES (?, ?, ?, ?, 1, ?)`,
-				[]any{targetID, requirementsBlob, sourcePoliciesBlob, fingerprint, sqlite.FormatStorageTime(now)}},
+				[]any{targetID, reviewRequirements, sourcePoliciesBlob, reviewSnapshot.Fingerprint, sqlite.FormatStorageTime(now)}},
 			{`INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, supersedes_id, active_attempt_id, version, created_at, resolved_at) VALUES (?, ?, ?, 1, 0, ?, '["implementation","security"]', 'approved', NULL, NULL, 1, ?, ?)`,
 				[]any{requestID, targetID, issueID, artifactRefs, sqlite.FormatStorageTime(now), sqlite.FormatStorageTime(later)}},
 			{`INSERT INTO review_approvals(id, issue_id, target_id, request_id, attempt_id, purpose, target_issue_version, target_event_id, version, created_at) VALUES (?, ?, ?, ?, ?, 'security', 1, 0, 1, ?)`,
@@ -487,8 +510,8 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 	if gates.PolicyEvents[1].EventType != "policy_updated" || gates.PolicyEvents[1].PriorVersion == nil || *gates.PolicyEvents[1].PriorVersion != 1 {
 		t.Fatalf("second policy event = %#v, want policy_updated from version 1", gates.PolicyEvents[1])
 	}
-	if gates.AttemptSnapshots[0].Fingerprint != fingerprint || string(gates.AttemptSnapshots[0].RequirementsJSON) != requirementsBlob {
-		t.Fatalf("attempt snapshot = %#v, want the frozen blob verbatim", gates.AttemptSnapshots[0])
+	if gates.AttemptSnapshots[0].Fingerprint != snapshot.Fingerprint {
+		t.Fatalf("attempt fingerprint changed on export: %s", gates.AttemptSnapshots[0].Fingerprint)
 	}
 	if gates.Evidence[0].Key != "impl" || gates.Evidence[0].Result != "satisfied" || gates.Evidence[0].Details == nil {
 		t.Fatalf("evidence = %#v", gates.Evidence[0])
@@ -534,6 +557,69 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	generator, err := ids.NewGenerator(clock.NewFakeClock(now), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := application.NewProjectService(destRepository, generator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ original, padded, field string }{
+		{`"evidence_key": "impl"`, `"evidence_key": " impl"`, "policies[0].requirements_json[0].evidence_key"},
+		{`"purpose": "security"`, `"purpose": "security "`, "review_target_snapshots[0].requirements_json[0].purpose"},
+	} {
+		invalid := bytes.Replace(data, []byte(tc.original), []byte(tc.padded), 1)
+		_, err := service.ValidateLogicalProjectImport(ctx, invalid)
+		assertReservationImportDetail(t, err, domain.CodeInvalidArgument, "NONCANONICAL_VALUE", "$.extensions.gates."+tc.field)
+		_, err = service.ApplyLogicalProjectImport(ctx, invalid)
+		assertReservationImportDetail(t, err, domain.CodeInvalidArgument, "NONCANONICAL_VALUE", "$.extensions.gates."+tc.field)
+	}
+	t.Run("legacy purpose lists normalize without changing frozen requirements", func(t *testing.T) {
+		legacy := exported
+		legacy.ReviewTargets = append([]domain.LogicalReviewTarget(nil), exported.ReviewTargets...)
+		legacy.ReviewRequests = append([]domain.LogicalReviewRequest(nil), exported.ReviewRequests...)
+		legacy.ReviewTargets[0].Purposes = []string{" security ", "implementation"}
+		legacy.ReviewRequests[0].Purposes = []string{"security\t", " implementation"}
+		payload, err := domain.MarshalLogicalProjectDocument(legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		db, _ := openProjectDatabase(t, "Legacy purposes", "Instructions")
+		repo, err := sqlite.NewProjectRepository(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		importer, err := application.NewProjectService(repo, generator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := importer.ApplyLogicalProjectImport(ctx, payload); err != nil {
+			t.Fatal(err)
+		}
+		restored, err := repo.ExportLogicalProject(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"implementation", "security"}
+		if len(restored.ReviewTargets) != 1 || len(restored.ReviewRequests) != 1 ||
+			!reflect.DeepEqual(restored.ReviewTargets[0].Purposes, want) || !reflect.DeepEqual(restored.ReviewRequests[0].Purposes, want) {
+			t.Fatal("stored target and request purposes were not normalized")
+		}
+		restoredGates, err := restored.DecodeGatesExtension()
+		if err != nil || len(restoredGates.ReviewTargetSnapshots) != 1 ||
+			restoredGates.ReviewTargetSnapshots[0].Fingerprint != reviewSnapshot.Fingerprint ||
+			!bytes.Equal(restoredGates.ReviewTargetSnapshots[0].RequirementsJSON, gates.ReviewTargetSnapshots[0].RequirementsJSON) {
+			t.Fatalf("legacy list normalization changed the frozen snapshot: %v", err)
+		}
+		legacy.ReviewRequests[0].Purposes = []string{" implementation "}
+		payload, err = domain.MarshalLogicalProjectDocument(legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = service.ValidateLogicalProjectImport(ctx, payload)
+		assertReservationImportDetail(t, err, domain.CodeInvalidArgument, "INCONSISTENT_REFERENCE", "$.review_requests[0].purposes")
+	})
 	invalidPlan := plan
 	invalidPlan.Document.ReviewTargets = append([]domain.LogicalReviewTarget(nil), plan.Document.ReviewTargets...)
 	invalidPlan.Document.ReviewTargets[0].ArtifactIDs = []string{"01ARZ3NDEKTSV4RRFFQ69G5GA9"}
@@ -556,12 +642,36 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 		t.Fatal(err)
 	}
 	if string(afterJSON) != string(beforeJSON) {
-		t.Fatal("missing destination artifact mapping left partial writes")
+		t.Fatal("rejected import left partial writes")
 	}
 	if _, err := destRepository.ApplyLogicalProjectImport(ctx, plan); err != nil {
 		t.Fatalf("ApplyLogicalProjectImport() error = %v", err)
 	}
+	var wire domain.LogicalProjectDocument
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	wireGates, err := wire.DecodeGatesExtension()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := destDB.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		for _, row := range []struct {
+			table        string
+			requirements json.RawMessage
+		}{
+			{"workflow_policies", wireGates.Policies[0].RequirementsJSON},
+			{"attempt_gate_snapshots", wireGates.AttemptSnapshots[0].RequirementsJSON},
+			{"review_target_gate_snapshots", wireGates.ReviewTargetSnapshots[0].RequirementsJSON},
+		} {
+			var stored string
+			if err := query.QueryRowContext(ctx, "SELECT requirements_json FROM "+row.table).Scan(&stored); err != nil {
+				return err
+			}
+			if stored != string(row.requirements) {
+				return fmt.Errorf("import rewrote %s requirements: %s", row.table, stored)
+			}
+		}
 		var count int
 		if err := query.QueryRowContext(ctx, `SELECT count(*) FROM workflow_policy_events WHERE session_id IS NOT NULL`).Scan(&count); err != nil {
 			return err
@@ -610,6 +720,40 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 	if destPolicyID == "" || destPolicyID == policyID {
 		t.Fatalf("destination policy id not remapped: %q", destPolicyID)
 	}
+	reexport, err := service.ExportLogicalProject(ctx)
+	if err != nil || len(reexport) <= 1<<20 {
+		t.Fatalf("large re-export: %d bytes, %v", len(reexport), err)
+	}
+	restored, err := domain.ParseLogicalProjectImportPlan(reexport)
+	if err != nil || len(restored.Document.Events) != 1 {
+		t.Fatalf("large re-export did not parse with one event: %v", err)
+	}
+	var event struct {
+		Text  string      `json:"text"`
+		Value json.Number `json:"value"`
+	}
+	if err := json.Unmarshal(restored.Document.Events[0].Payload, &event); err != nil || event.Text != eventText || event.Value != "1e1000" {
+		t.Fatalf("opaque event value changed: %v", err)
+	}
+	policies, err := sqlite.NewWorkflowPolicyRepository(destDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := policies.GetAttemptGateSnapshot(ctx, ports.GetAttemptGateSnapshotCommand{AttemptID: destAttemptID})
+	if err != nil || !reflect.DeepEqual(got, snapshot) {
+		t.Fatalf("restored attempt snapshot = %+v, want %+v, err=%v", got, snapshot, err)
+	}
+	gotReview, err := policies.GetReviewTargetGateSnapshot(ctx, ports.GetReviewTargetGateSnapshotCommand{TargetID: destTargetID})
+	if err != nil || !reflect.DeepEqual(gotReview, reviewSnapshot) {
+		t.Fatalf("restored target snapshot = %+v, want %+v, err=%v", gotReview, reviewSnapshot, err)
+	}
+	for _, satisfied := range []bool{false, true} {
+		evaluation, err := domain.EvaluateGate(domain.EnforcementPointCompleteWorkToDone, got.Requirements,
+			domain.GateEvidence{AttemptEvidenceKeys: map[string]bool{"impl": satisfied}})
+		if err != nil || evaluation.Passed() != satisfied {
+			t.Fatalf("evidence=%t: gate passed=%t, err=%v", satisfied, evaluation.Passed(), err)
+		}
+	}
 
 	if err := destDB.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
 		var policyStatus string
@@ -631,8 +775,8 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 		if err := query.QueryRowContext(ctx, `SELECT fingerprint, requirements_json FROM attempt_gate_snapshots WHERE attempt_id = ?`, destAttemptID).Scan(&storedFingerprint, &storedRequirements); err != nil {
 			t.Fatalf("imported attempt snapshot: %v", err)
 		}
-		if storedFingerprint != fingerprint {
-			t.Fatalf("imported snapshot fingerprint = %q, want the frozen %q", storedFingerprint, fingerprint)
+		if storedFingerprint != snapshot.Fingerprint {
+			t.Fatalf("imported snapshot fingerprint = %q, want the frozen %q", storedFingerprint, snapshot.Fingerprint)
 		}
 		if !strings.Contains(storedRequirements, policyID) || strings.Contains(storedRequirements, destPolicyID) {
 			t.Fatalf("imported snapshot requirements = %q, want the source-document policy identity carried verbatim", storedRequirements)
@@ -655,7 +799,7 @@ func TestProjectRepositoryRoundTripsGateStateThroughExtensionsNamespace(t *testi
 		if err := query.QueryRowContext(ctx, `SELECT fingerprint FROM review_target_gate_snapshots WHERE target_id = ?`, destTargetID).Scan(&targetSnapshotFingerprint); err != nil {
 			t.Fatalf("imported target snapshot: %v", err)
 		}
-		if targetSnapshotFingerprint != fingerprint {
+		if targetSnapshotFingerprint != reviewSnapshot.Fingerprint {
 			t.Fatalf("imported target snapshot fingerprint = %q, want the carried snapshot, not a backfill", targetSnapshotFingerprint)
 		}
 		var evidenceKey, evidenceResult, evidenceAttemptID string

@@ -115,11 +115,14 @@ on a LAN, through a reverse proxy, or through a tunnel.
 ## Operational limits
 
 The project MCP HTTP server uses an outer JSON-RPC envelope limit of
-`6 × 1 MiB + 64 KiB`. This separate transport cap accommodates JSON escaping
-around a logical-project import while the logical import itself remains capped
-at a decoded 1 MiB (`MaxLogicalProjectImportBytes`). The outer cap is checked
-before any handler can mutate state or return success. Board HTTP keeps the
-runtime default 1 MiB request body limit.
+**60 MiB + 64 KiB** (62,980,096 bytes). This allows a six-byte JSON escape
+for each byte of a 10 MiB logical import, plus 64 KiB of envelope overhead.
+The decoded import and rendered export are each capped separately at
+10,485,760 bytes (docs/07). The HTTP wrapper buffers the request before
+dispatch; oversized bodies return HTTP 413 before a handler can mutate
+state or return success. Allow for that buffer, decoding allocations and
+concurrent requests when sizing memory. Board HTTP keeps the runtime
+default 1 MiB request body limit.
 
 The implementation also uses an 8 KiB combined header limit. Logs record
 request method, path, status, and duration along with safe

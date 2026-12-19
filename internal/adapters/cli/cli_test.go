@@ -132,12 +132,15 @@ func TestReadProjectImportInputFileBoundaries(t *testing.T) {
 			}
 		} else if err == nil || data != nil {
 			t.Fatalf("over limit: %d bytes, %v", len(data), err)
+		} else if !errors.Is(err, &domain.Error{Code: domain.CodeLimitExceeded}) || !strings.Contains(err.Error(), "10485760 bytes") {
+			t.Fatalf("unexpected size error: %v", err)
 		}
 	}
 }
 
 type stubProjectService struct {
 	project domain.Project
+	export  []byte
 	err     error
 	calls   int
 }
@@ -149,6 +152,9 @@ func (s *stubProjectService) GetProject(context.Context) (domain.Project, error)
 
 func (s *stubProjectService) ExportLogicalProject(context.Context) ([]byte, error) {
 	s.calls++
+	if s.export != nil {
+		return s.export, s.err
+	}
 	return []byte(`{
   "format": "rhizome-logical-project",
   "version": 1,
@@ -692,6 +698,37 @@ func TestRunProjectImportApply(t *testing.T) {
 }
 
 func TestRunProjectExport(t *testing.T) {
+	t.Run("exact limit stays importable and error writes nothing", func(t *testing.T) {
+		var stdout bytes.Buffer
+		data := bytes.Repeat([]byte(" "), domain.MaxLogicalProjectImportBytes)
+		copy(data, "{}")
+		project := &stubProjectService{export: data}
+		cli := New(Services{ProjectService: project}, &stdout, io.Discard, nil, nil)
+		path := filepath.Join(t.TempDir(), "export.json")
+		for _, output := range []string{"-", path} {
+			stdout.Reset()
+			project.err = nil
+			args := []string{"project", "export", "--output", output, "--overwrite"}
+			if err := cli.Run(context.Background(), args); err != nil {
+				t.Fatal(err)
+			}
+			got, err := readProjectImportInput(output, &stdout)
+			if err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("%s: exact-limit export not readable: len=%d err=%v", output, len(got), err)
+			}
+			if err := os.WriteFile(path, []byte("original"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			project.err = domain.ValidateLogicalProjectSize("$.document", len(data)+1)
+			if err := cli.Run(context.Background(), args); !errors.Is(err, &domain.Error{Code: domain.CodeLimitExceeded}) {
+				t.Fatalf("unexpected export error: %v", err)
+			}
+			if kept, err := os.ReadFile(path); err != nil || string(kept) != "original" || stdout.Len() != 0 {
+				t.Fatal("failed export changed output")
+			}
+		}
+	})
+
 	t.Run("stdout", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		cli := New(Services{ProjectService: &stubProjectService{}}, &stdout, &stderr, nil, nil)

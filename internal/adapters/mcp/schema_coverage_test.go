@@ -1,6 +1,7 @@
 package mcp_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"path/filepath"
@@ -12,6 +13,51 @@ import (
 
 	"rhizome-mcp/internal/testutil"
 )
+
+func TestAdvertisedLogicalImportByteLimit(t *testing.T) {
+	ctx := context.Background()
+	db, source := openDatabase(t, filepath.Join(t.TempDir(), "import-schema.db"))
+	defer db.Close(ctx)
+	client, stop := newClient(t, composeServices(t, db, source))
+	defer stop()
+	tools, err := client.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"validate_import", "apply_import"} {
+		tool := toolNamed(t, tools.Tools, name)
+		if tool == nil {
+			t.Fatalf("%s not advertised", name)
+		}
+		prop := decodeInputSchema(t, tool).Properties["document"]
+		if prop == nil || !strings.Contains(prop.Description, "10485760 UTF-8 bytes") {
+			t.Fatalf("%s does not advertise the document byte limit", name)
+		}
+	}
+	const sentinel = "do-not-echo-issue364"
+	document := sentinel + strings.Repeat("x", 10*1024*1024+1-len(sentinel))
+	result := call(t, client, "validate_import", map[string]any{"document": document})
+	data, err := json.Marshal(result)
+	if err != nil || len(data) > 4096 || bytes.Contains(data, []byte(sentinel)) {
+		t.Fatalf("oversize response should be bounded and input-free: bytes=%d err=%v", len(data), err)
+	}
+	var response struct {
+		Error struct {
+			Code    string `json:"code"`
+			Details []struct {
+				Field, Code, Message string
+			} `json:"details"`
+		} `json:"structuredContent"`
+	}
+	if err := json.Unmarshal(data, &response); err != nil || !result.IsError ||
+		response.Error.Code != "LIMIT_EXCEEDED" || len(response.Error.Details) != 1 {
+		t.Fatalf("wrong oversize response: %v, err=%v", response, err)
+	}
+	detail := response.Error.Details[0]
+	if detail.Field != "$.document" || detail.Code != "MAX_BYTES" || detail.Message != "maximum 10485760" {
+		t.Fatalf("wrong oversize detail: %+v", detail)
+	}
+}
 
 func TestAdvertisedOutputSchemasAreTopLevelObjects(t *testing.T) {
 	ctx := context.Background()

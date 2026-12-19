@@ -554,6 +554,42 @@ func TestServeHTTPServerRejectsOversizedBody(t *testing.T) {
 	}
 }
 
+type generatedBody struct{}
+
+func (generatedBody) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+func TestWrapHTTPHandlerStreamedMCPEnvelopeLimit(t *testing.T) {
+	const limit int64 = 6*10*1024*1024 + 64*1024
+	for _, tc := range []struct {
+		size   int64
+		status int
+	}{
+		{limit, http.StatusNoContent},
+		{limit + 1, http.StatusRequestEntityTooLarge},
+	} {
+		body := &io.LimitedReader{R: generatedBody{}, N: tc.size}
+		request := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/mcp", body)
+		request.ContentLength = -1
+		request.TransferEncoding = []string{"chunked"}
+		called := false
+		handler := WrapHTTPHandlerWithBodyLimit(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			if n, err := io.Copy(io.Discard, r.Body); err != nil || n != limit {
+				t.Fatalf("restored body: %d bytes, err=%v", n, err)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}), request.Host, slog.New(slog.NewTextHandler(io.Discard, nil)), limit)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if body.N != 0 || response.Code != tc.status || called != (tc.size == limit) {
+			t.Fatalf("streamed %d bytes: unread=%d status=%d called=%t", tc.size, body.N, response.Code, called)
+		}
+	}
+}
+
 func TestWrapHTTPHandlerPreReadsRequestBody(t *testing.T) {
 	const limit = int64(8)
 

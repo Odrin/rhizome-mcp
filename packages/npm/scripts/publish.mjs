@@ -124,11 +124,11 @@
  *   --binaries-dir <dir>   Required unless --skip-staging. See INPUT CONTRACT.
  *   --tag <tag>            Required. Git release tag, e.g. v1.0.0-beta.3 or v1.0.0.
  *   --dry-run              Pass --dry-run to `npm publish` (packs + validates,
- *                          does NOT upload). Staging, package.json version-
- *                          stamping, and the read-only `npm view` checks
- *                          (idempotency + stable-shipped detection) still
- *                          run for real — they're safe reads (or, for
- *                          staging/stamping, local-disk-only writes).
+ *                          does NOT upload). The binary staging, package.json
+ *                          version stamping, and packing run only in a private
+ *                          temporary copy of the seven-package npm tree.
+ *                          Read-only `npm view` checks still run, but platform
+ *                          visibility waiting is skipped.
  *   --skip-staging         Skip the binary-staging step (assumes bin/ payloads
  *                          are already staged in each platform package, e.g.
  *                          for re-running just the publish logic).
@@ -153,7 +153,11 @@ import {
   writeFileSync,
   copyFileSync,
   chmodSync,
+  cpSync,
+  mkdtempSync,
+  rmSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -325,8 +329,26 @@ function readPackageName(npmRoot, pkgDir) {
   return JSON.parse(readFileSync(pkgPath, 'utf8')).name;
 }
 
+const SAFE_NPM_ERROR_CODES = new Set([
+  'E404',
+  'E401',
+  'E403',
+  'E429',
+  'E503',
+]);
+
+function safeNpmErrorCode(code) {
+  return typeof code === 'string' && SAFE_NPM_ERROR_CODES.has(code) ? code : null;
+}
+
 function readRegistryJSON(name, field, capture) {
   const { ok, stdout } = capture('npm', ['view', name, field, '--json']);
+  if (typeof stdout !== 'string' || stdout.trim() === '') {
+    if (!ok) {
+      throw new Error(`npm view failed for ${name}: registry or network command error`);
+    }
+    throw new Error(`npm view returned invalid JSON for ${name}`);
+  }
   let parsed;
   try {
     parsed = JSON.parse(stdout);
@@ -334,10 +356,20 @@ function readRegistryJSON(name, field, capture) {
     throw new Error(`npm view returned invalid JSON for ${name}`);
   }
   if (!ok) {
-    if (parsed?.error?.code === 'E404') {
+    const code = safeNpmErrorCode(parsed?.error?.code);
+    if (code === 'E404') {
       return undefined;
     }
-    throw new Error(`npm view failed for ${name}`);
+    if (code) {
+      throw new Error(`npm view failed for ${name} (${code})`);
+    }
+    throw new Error(`npm view failed for ${name} (registry/network error)`);
+  }
+  if (parsed?.error) {
+    const code = safeNpmErrorCode(parsed.error.code);
+    throw new Error(code
+      ? `npm view failed for ${name} (${code})`
+      : `npm view failed for ${name} (registry error)`);
   }
   return parsed;
 }
@@ -400,18 +432,25 @@ function decidePublishTag(name, isBeta, opts, capture = runCapture) {
   return stableShipped ? 'beta' : 'latest';
 }
 
-export function publishPackage(npmRoot, pkgDir, version, isBeta, opts, { capture = runCapture, publish = run } = {}) {
+export function publishPackage(npmRoot, pkgDir, version, isBeta, opts, { capture = runCapture, publish = run, env = process.env } = {}) {
   const cwd = path.join(npmRoot, pkgDir);
   const name = readPackageName(npmRoot, pkgDir);
   const fullRef = `${name}@${version}`;
 
   if (isAlreadyPublished(name, version, capture)) {
     console.log(`[publish] SKIP ${fullRef} - already published`);
-    return;
+    return { name, version, published: false };
   }
 
   const distTag = decidePublishTag(name, isBeta, opts, capture);
-  const publishArgs = ['publish', '--provenance', '--tag', distTag];
+  const publishArgs = ['publish'];
+  const oidcRequestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  const oidcRequestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+  if (typeof oidcRequestUrl === 'string' && oidcRequestUrl.length > 0 &&
+      typeof oidcRequestToken === 'string' && oidcRequestToken.length > 0) {
+    publishArgs.push('--provenance');
+  }
+  publishArgs.push('--tag', distTag);
   if (opts.dryRun) {
     publishArgs.push('--dry-run');
   }
@@ -421,6 +460,67 @@ export function publishPackage(npmRoot, pkgDir, version, isBeta, opts, { capture
     throw new Error(`npm publish failed for ${fullRef}`);
   }
   console.log(`[publish] published ${fullRef} (tag=${distTag}${opts.dryRun ? ', dry-run' : ''})`);
+  return { name, version, published: true };
+}
+
+export function defaultVisibilityDelay(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+export function waitForPublishedVersion(name, version, {
+  capture = runCapture,
+  delay = defaultVisibilityDelay,
+  attempts = 10,
+  delayMs = 2000,
+} = {}) {
+  if (!Number.isInteger(attempts) || attempts < 1 || attempts > 10) {
+    throw new Error('Platform visibility attempts must be between 1 and 10');
+  }
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const fullRef = `${name}@${version}`;
+    const publishedVersion = readRegistryJSON(fullRef, 'version', capture);
+    if (publishedVersion === undefined) {
+      if (attempt < attempts) {
+        delay(delayMs);
+      }
+      continue;
+    }
+    if (publishedVersion !== version) {
+      throw new Error(`npm view returned an invalid version for ${fullRef}`);
+    }
+    console.log(`[publish] verified ${fullRef} is publicly visible`);
+    return;
+  }
+  throw new Error(`npm view did not find ${name}@${version} after ${attempts} attempts`);
+}
+
+export function publishRelease(npmRoot, version, isBeta, opts, {
+  capture = runCapture,
+  publish = run,
+  visibilityWait = waitForPublishedVersion,
+  env = process.env,
+} = {}) {
+  for (const pkgDir of PLATFORM_PKG_DIRS) {
+    publishPackage(npmRoot, pkgDir, version, isBeta, opts, { capture, publish, env });
+  }
+
+  if (!opts.dryRun) {
+    for (const pkgDir of PLATFORM_PKG_DIRS) {
+      const name = readPackageName(npmRoot, pkgDir);
+      visibilityWait(name, version);
+    }
+  }
+
+  return publishPackage(npmRoot, MAIN_PKG_DIR, version, isBeta, opts, { capture, publish, env });
+}
+
+function copyNpmTree(sourceRoot, destinationRoot) {
+  for (const pkgDir of PUBLISH_ORDER) {
+    cpSync(path.join(sourceRoot, pkgDir), path.join(destinationRoot, pkgDir), {
+      recursive: true,
+      dereference: true,
+    });
+  }
 }
 
 function main() {
@@ -433,23 +533,36 @@ function main() {
     throw new Error('--binaries-dir is required (or use --skip-staging). See --help.');
   }
 
-  const npmRoot = path.resolve(opts.npmRoot);
+  const suppliedNpmRoot = path.resolve(opts.npmRoot);
   const { version, isBeta } = deriveVersion(opts.tag);
   console.log(
-    `[publish] tag=${opts.tag} version=${version} isBeta=${isBeta} dryRun=${opts.dryRun} npmRoot=${npmRoot}`,
+    `[publish] tag=${opts.tag} version=${version} isBeta=${isBeta} dryRun=${opts.dryRun} npmRoot=${suppliedNpmRoot}`,
   );
 
-  if (!opts.skipStaging) {
-    stageBinaries(path.resolve(opts.binariesDir), npmRoot);
+  let workRoot = suppliedNpmRoot;
+  let dryRunRoot = null;
+
+  try {
+    if (opts.dryRun) {
+      dryRunRoot = mkdtempSync(path.join(tmpdir(), 'rhizome-npm-dry-run-'));
+      copyNpmTree(suppliedNpmRoot, dryRunRoot);
+      workRoot = dryRunRoot;
+    }
+
+    if (!opts.skipStaging) {
+      stageBinaries(path.resolve(opts.binariesDir), workRoot);
+    }
+
+    stampVersions(workRoot, version);
+
+    publishRelease(workRoot, version, isBeta, opts);
+
+    console.log('[publish] done');
+  } finally {
+    if (dryRunRoot) {
+      rmSync(dryRunRoot, { recursive: true, force: true });
+    }
   }
-
-  stampVersions(npmRoot, version);
-
-  for (const pkgDir of PUBLISH_ORDER) {
-    publishPackage(npmRoot, pkgDir, version, isBeta, opts);
-  }
-
-  console.log('[publish] done');
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

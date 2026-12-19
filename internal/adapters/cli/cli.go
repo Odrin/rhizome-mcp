@@ -603,15 +603,16 @@ func (c *CLI) runProjectExport(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Keep CLI exports importable even when the JSON fills the entire budget.
+	if len(data) < domain.MaxLogicalProjectImportBytes {
+		data = append(data, '\n')
+	}
 	if *output == "-" {
-		payload := append([]byte{}, data...)
-		payload = append(payload, '\n')
 		if c.stdout != nil {
-			_, err = c.stdout.Write(payload)
+			_, err = c.stdout.Write(data)
 			return err
 		}
-		_, err = io.Discard.Write(payload)
-		return err
+		return nil
 	}
 	return c.writeProjectExportFile(*output, data, *overwrite)
 }
@@ -766,8 +767,8 @@ func readProjectImportInput(path string, stdin io.Reader) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > domain.MaxLogicalProjectImportBytes {
-		return nil, fmt.Errorf("input exceeds the maximum size of 1048576 bytes")
+	if err := domain.ValidateLogicalProjectSize("$.document", len(data)); err != nil {
+		return nil, err
 	}
 	return data, nil
 }
@@ -796,9 +797,7 @@ func (c *CLI) writeProjectExportFile(path string, data []byte, overwrite bool) e
 		_ = temp.Close()
 		return err
 	}
-	payload := append([]byte{}, data...)
-	payload = append(payload, '\n')
-	if _, err := temp.Write(payload); err != nil {
+	if _, err := temp.Write(data); err != nil {
 		_ = temp.Close()
 		return err
 	}

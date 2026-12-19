@@ -40,6 +40,9 @@ func (service *ProjectService) ExportLogicalProject(ctx context.Context) ([]byte
 	if err != nil {
 		return nil, domain.WrapError(err, domain.CodeStorageFailure, "logical project export could not be encoded", false)
 	}
+	if err := domain.ValidateLogicalProjectSize("$.document", len(data)); err != nil {
+		return nil, err
+	}
 	return data, nil
 }
 

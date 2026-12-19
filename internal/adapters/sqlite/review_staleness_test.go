@@ -89,9 +89,6 @@ func TestKnownStaleApprovalDoesNotSatisfyGate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// The production outcome currently reuses its attempt ID, which the
-		// interchange validator treats as a duplicate logical identity.
-		document.ReviewOutcomes[0].ID = fixture.newID(t)
 		wire, err := domain.MarshalLogicalProjectDocument(document)
 		if err != nil {
 			t.Fatal(err)

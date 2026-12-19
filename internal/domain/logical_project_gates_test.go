@@ -2,6 +2,7 @@ package domain_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -233,6 +234,71 @@ func TestLogicalProjectGatesPolicyRequirementEvidenceKeyValidation(t *testing.T)
 			t.Fatalf("requirements_json changed: got %s, want %s", gates.Policies[0].RequirementsJSON, wantRequirements)
 		}
 	})
+}
+
+func TestLogicalProjectRequirementValidation(t *testing.T) {
+	const policy = "01ARZ3NDEKTSV4RRFFQ69G5GA3"
+	makeDocument := func(section string, requirements any) []byte {
+		return buildGatesDocument(func(gates map[string]any) {
+			if section == "review_target_snapshots" {
+				gates[section] = []any{map[string]any{
+					"target_id":            gates["review_approvals"].([]any)[0].(map[string]any)["target_id"],
+					"source_policies_json": nil, "fingerprint": strings.Repeat("b", 64),
+					"issue_version": 1, "created_at": "2026-07-17T18:24:06Z",
+				}}
+			}
+			gates[section].([]any)[0].(map[string]any)["requirements_json"] = requirements
+		})
+	}
+	for _, section := range []string{"policies", "attempt_snapshots", "review_target_snapshots"} {
+		for _, field := range []string{"key", "purpose", "evidence_key"} {
+			if section == "review_target_snapshots" && field == "evidence_key" {
+				continue
+			}
+			req := map[string]any{"key": "tests", "kind": "review_approval", "purpose": "security"}
+			if field == "evidence_key" {
+				req = map[string]any{"key": "tests", "kind": "attempt_evidence", "evidence_key": "tests"}
+			}
+			if section != "policies" {
+				req["policy_id"] = policy
+			}
+			req[field] = "\t" + req[field].(string) + "\u00a0"
+			_, err := domain.ParseLogicalProjectImportPlan(makeDocument(section, []any{req}))
+			assertDetail(t, err, "NONCANONICAL_VALUE", "$.extensions.gates."+section+"[0].requirements_json[0]."+field)
+		}
+	}
+	approval := func(id, key, purpose string) map[string]any {
+		return map[string]any{"policy_id": id, "key": key, "kind": "review_approval", "purpose": purpose}
+	}
+	const section = "review_target_snapshots"
+	const path = "$.extensions.gates.review_target_snapshots[0].requirements_json"
+	for _, tc := range []struct {
+		requirements []any
+		code, field  string
+	}{
+		{[]any{nil}, "INVALID_JSON_TYPE", path + "[0]"},
+		{[]any{approval("invalid", "a", "security")}, "INVALID_ULID", path + "[0].policy_id"},
+		{[]any{approval(policy, "a", "x\x00y")}, "NUL_NOT_ALLOWED", path + "[0].purpose"},
+		{[]any{map[string]any{"policy_id": policy, "key": "tests", "kind": "attempt_evidence", "evidence_key": "tests"}}, "INVALID_ENUM", path + "[0].kind"},
+		{[]any{approval(policy, "a", "security"), approval(policy, "a", "security")}, "DUPLICATE_KEY", path + "[1].key"},
+		{[]any{approval(policy, "a", "design")}, "INCONSISTENT_REFERENCE", "$.review_requests[0].purposes"},
+	} {
+		_, err := domain.ParseLogicalProjectImportPlan(makeDocument(section, tc.requirements))
+		assertDetail(t, err, tc.code, tc.field)
+	}
+	requirements := []any{approval(ulid.Make().String(), "key0", "security")}
+	for i := range domain.MaxPolicyRequirements {
+		requirements = append(requirements, approval(policy, fmt.Sprintf("key%d", i), "security"))
+	}
+	for _, name := range []string{"attempt_snapshots", section} {
+		for _, valid := range []any{nil, []any{}, requirements} {
+			if _, err := domain.ParseLogicalProjectImportPlan(makeDocument(name, valid)); err != nil {
+				t.Fatalf("%s rejected valid historical snapshot: %v", name, err)
+			}
+		}
+		_, err := domain.ParseLogicalProjectImportPlan(makeDocument(name, append(requirements, approval(policy, "extra", "security"))))
+		assertDomainErrorDetail(t, err, domain.CodeLimitExceeded, "MAX_ITEMS", "$.extensions.gates."+name+"[0].requirements_json[51].policy_id")
+	}
 }
 
 func TestLogicalProjectAttemptListEntryValidation(t *testing.T) {
