@@ -29,14 +29,22 @@ func testConfigDirectory(t *testing.T, path string) *configDirectory {
 	return dir
 }
 
-func testConfigStage(t *testing.T, dir *configDirectory, data string) *configStage {
+func testConfigStage(t *testing.T, dir *configDirectory, data string) (*configStage, func() error) {
 	t.Helper()
 	stage, err := dir.createStage(false)
 	if err != nil {
 		t.Fatal(err)
 	}
+	closed := false
+	closeStage := func() error {
+		if closed {
+			return nil
+		}
+		closed = true
+		return stage.Close()
+	}
 	t.Cleanup(func() {
-		if err := stage.Close(); err != nil {
+		if err := closeStage(); err != nil {
 			t.Error(err)
 		}
 	})
@@ -49,7 +57,7 @@ func testConfigStage(t *testing.T, dir *configDirectory, data string) *configSta
 	if err := stage.file.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	return stage
+	return stage, closeStage
 }
 
 func TestConfigTransactionDoesNotReplaceNewCompetitor(t *testing.T) {
@@ -58,7 +66,7 @@ func TestConfigTransactionDoesNotReplaceNewCompetitor(t *testing.T) {
 	if err := dir.sourceMatches("config.json", nil); err != nil {
 		t.Fatal(err)
 	}
-	stage := testConfigStage(t, dir, "staged")
+	stage, _ := testConfigStage(t, dir, "staged")
 	target := filepath.Join(path, "config.json")
 	if err := os.WriteFile(target, []byte("competitor"), 0o600); err != nil {
 		t.Fatal(err)
@@ -92,8 +100,9 @@ func testConfigTransactionPinsRenamedParent(t *testing.T, stageBeforeRename bool
 	}
 	dir := testConfigDirectory(t, path)
 	var stage *configStage
+	var closeStage func() error
 	if stageBeforeRename {
-		stage = testConfigStage(t, dir, "staged")
+		stage, closeStage = testConfigStage(t, dir, "staged")
 	}
 	moved := filepath.Join(root, "moved")
 	if err := os.Rename(path, moved); err != nil {
@@ -107,9 +116,12 @@ func testConfigTransactionPinsRenamedParent(t *testing.T, stageBeforeRename bool
 		t.Fatal(err)
 	}
 	if stage == nil {
-		stage = testConfigStage(t, dir, "staged")
+		stage, closeStage = testConfigStage(t, dir, "staged")
 	}
 	if err := stage.publish("config.json", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeStage(); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := os.ReadFile(foreign); err != nil || string(got) != "foreign" {
