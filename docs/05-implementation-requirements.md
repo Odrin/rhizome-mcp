@@ -383,7 +383,11 @@ option processing.
 `connect` rejects symlink and non-regular configuration destinations, stages
 updates in the destination directory, and atomically replaces the file.
 Existing permissions are preserved; newly created files use private
-permissions. Failed parsing or staging leaves the original unchanged.
+permissions. On Linux, macOS, and Windows, staging files are private and
+existing access-control lists and ownership are preserved; the operation
+fails if it cannot preserve the relevant security metadata. Config writes
+on other platforms are unsupported. Failed parsing or staging leaves the
+original unchanged.
 Project import reads at most the logical-document limit plus one detection
 byte from files or stdin.
 

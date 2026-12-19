@@ -171,6 +171,7 @@ type ConnectHandler func(context.Context, ConnectOptions) error
 // CLI adapts CLI command parsing and output rendering over application services.
 type CLI struct {
 	services                           Services
+	projectLoader                      func(context.Context) (Services, error)
 	stdout                             io.Writer
 	stderr                             io.Writer
 	initHandler                        InitHandler
@@ -188,6 +189,24 @@ type CLI struct {
 // New constructs a CLI adapter around application services and output writers.
 func New(services Services, stdout, stderr io.Writer, initHandler InitHandler, serveHandler ServeHandler) *CLI {
 	return &CLI{services: services, stdout: stdout, stderr: stderr, initHandler: initHandler, serveHandler: serveHandler}
+}
+
+// SetProjectLoader delays opening project services until command arguments are valid.
+func (c *CLI) SetProjectLoader(loader func(context.Context) (Services, error)) {
+	c.projectLoader = loader
+}
+
+func (c *CLI) loadProject(ctx context.Context) error {
+	if c.projectLoader == nil {
+		return nil
+	}
+	services, err := c.projectLoader(ctx)
+	if err != nil {
+		return err
+	}
+	c.services = services
+	c.projectLoader = nil
+	return nil
 }
 
 // SetBoardServeHandler installs a handler for the board serve command.
@@ -327,6 +346,9 @@ func (c *CLI) runBackup(ctx context.Context, args []string) error {
 	if *format != "table" && *format != "json" {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
 	}
+	if err := c.loadProject(ctx); err != nil {
+		return err
+	}
 	report, err := c.backupHandler(ctx, *output)
 	if err != nil {
 		return err
@@ -353,6 +375,9 @@ func (c *CLI) runDoctor(ctx context.Context, args []string) error {
 	}
 	if *format != "table" && *format != "json" {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
+	}
+	if err := c.loadProject(ctx); err != nil {
+		return err
 	}
 	report, err := c.doctorHandler(ctx, *full)
 	// An unhealthy verdict is reported even when the handler also errored:
@@ -518,9 +543,6 @@ func (c *CLI) runProjectsList(ctx context.Context, args []string) error {
 }
 
 func (c *CLI) runProjectInfo(ctx context.Context, args []string) error {
-	if c.services.ProjectService == nil {
-		return fmt.Errorf("project service is not configured")
-	}
 	fs := flag.NewFlagSet("project info", flag.ContinueOnError)
 	format := fs.String("format", "table", "output format")
 	positionals, err := c.parseFlags(fs, args)
@@ -533,6 +555,12 @@ func (c *CLI) runProjectInfo(ctx context.Context, args []string) error {
 	if *format != "table" && *format != "json" {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
 	}
+	if err := c.loadProject(ctx); err != nil {
+		return err
+	}
+	if c.services.ProjectService == nil {
+		return fmt.Errorf("project service is not configured")
+	}
 	project, err := c.services.ProjectService.GetProject(ctx)
 	if err != nil {
 		return err
@@ -544,9 +572,6 @@ func (c *CLI) runProjectInfo(ctx context.Context, args []string) error {
 }
 
 func (c *CLI) runProjectExport(ctx context.Context, args []string) error {
-	if c.services.ProjectService == nil {
-		return fmt.Errorf("project service is not configured")
-	}
 	fs := flag.NewFlagSet("project export", flag.ContinueOnError)
 	output := fs.String("output", "", "export output path or '-' for stdout")
 	overwrite := fs.Bool("overwrite", false, "replace an existing output file")
@@ -559,6 +584,12 @@ func (c *CLI) runProjectExport(ctx context.Context, args []string) error {
 	}
 	if *output == "" {
 		return NewUsageError("output is required")
+	}
+	if err := c.loadProject(ctx); err != nil {
+		return err
+	}
+	if c.services.ProjectService == nil {
+		return fmt.Errorf("project service is not configured")
 	}
 	data, err := c.services.ProjectService.ExportLogicalProject(ctx)
 	if err != nil {
@@ -578,9 +609,6 @@ func (c *CLI) runProjectExport(ctx context.Context, args []string) error {
 }
 
 func (c *CLI) runProjectImport(ctx context.Context, args []string) error {
-	if c.services.ProjectService == nil {
-		return fmt.Errorf("project service is not configured")
-	}
 	fs := flag.NewFlagSet("project import", flag.ContinueOnError)
 	inputPath := fs.String("input", "", "input path or '-' for stdin")
 	dryRun := fs.Bool("dry-run", false, "validate without applying imports")
@@ -607,6 +635,12 @@ func (c *CLI) runProjectImport(ctx context.Context, args []string) error {
 	}
 	if *format != "table" && *format != "json" {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
+	}
+	if err := c.loadProject(ctx); err != nil {
+		return err
+	}
+	if c.services.ProjectService == nil {
+		return fmt.Errorf("project service is not configured")
 	}
 	data, err := readProjectImportInput(*inputPath, os.Stdin)
 	if err != nil {
@@ -777,10 +811,6 @@ func (c *CLI) runIssue(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return c.usageError()
 	}
-	if c.services.IssueService == nil {
-		return fmt.Errorf("issue service is not configured")
-	}
-
 	switch args[0] {
 	case "list":
 		return c.runIssueList(ctx, args[1:])
@@ -827,6 +857,12 @@ func (c *CLI) runIssueList(ctx context.Context, args []string) error {
 		Cursor:            *cursor,
 		Sort:              domain.IssueSortOrder(strings.TrimSpace(*sortOrder)),
 	}
+	if err := c.loadProject(ctx); err != nil {
+		return err
+	}
+	if c.services.IssueService == nil {
+		return fmt.Errorf("issue service is not configured")
+	}
 	page, err := c.services.IssueService.ListIssues(ctx, input)
 	if err != nil {
 		return err
@@ -850,6 +886,12 @@ func (c *CLI) runIssueShow(ctx context.Context, args []string) error {
 	if *format != "table" && *format != "json" {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
 	}
+	if err := c.loadProject(ctx); err != nil {
+		return err
+	}
+	if c.services.IssueService == nil {
+		return fmt.Errorf("issue service is not configured")
+	}
 	projection, err := c.services.IssueService.GetIssueProjection(ctx, positionals[0])
 	if err != nil {
 		return err
@@ -861,9 +903,6 @@ func (c *CLI) runIssueShow(ctx context.Context, args []string) error {
 }
 
 func (c *CLI) runSearch(ctx context.Context, args []string) error {
-	if c.services.SearchService == nil {
-		return fmt.Errorf("search service is not configured")
-	}
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	format := fs.String("format", "table", "output format")
 	limit := fs.Int("limit", 0, "maximum items to return")
@@ -903,6 +942,12 @@ func (c *CLI) runSearch(ctx context.Context, args []string) error {
 		Cursor:          *cursor,
 		SnippetLength:   *snippetLength,
 	}
+	if err := c.loadProject(ctx); err != nil {
+		return err
+	}
+	if c.services.SearchService == nil {
+		return fmt.Errorf("search service is not configured")
+	}
 	page, err := c.services.SearchService.Search(ctx, input)
 	if err != nil {
 		return err
@@ -914,9 +959,6 @@ func (c *CLI) runSearch(ctx context.Context, args []string) error {
 }
 
 func (c *CLI) runGraph(ctx context.Context, args []string) error {
-	if c.services.GraphService == nil {
-		return fmt.Errorf("graph service is not configured")
-	}
 	fs := flag.NewFlagSet("graph", flag.ContinueOnError)
 	format := fs.String("format", "table", "output format")
 	depth := newOptionalIntValue()
@@ -959,6 +1001,12 @@ func (c *CLI) runGraph(ctx context.Context, args []string) error {
 		input.IncludeTerminal = &value
 	}
 	input.RelationTypes = toDomainRelationTypes(relationTypes.values())
+	if err := c.loadProject(ctx); err != nil {
+		return err
+	}
+	if c.services.GraphService == nil {
+		return fmt.Errorf("graph service is not configured")
+	}
 	result, err := c.services.GraphService.GetIssueGraph(ctx, input)
 	if err != nil {
 		return err
@@ -991,6 +1039,9 @@ func (c *CLI) runBoard(ctx context.Context, args []string) error {
 	}
 	if *serve && *output != "" {
 		return NewUsageError("--serve and --output are mutually exclusive")
+	}
+	if err := c.loadProject(ctx); err != nil {
+		return err
 	}
 	if *serve {
 		if c.boardServeHandler == nil {
@@ -1032,10 +1083,6 @@ func (c *CLI) runMaintenance(ctx context.Context, args []string) error {
 	if args[0] == "normalize-issue-timestamps" {
 		return c.runMaintenanceNormalizeIssueTimestamps(ctx, args[1:])
 	}
-	if c.services.MaintenanceService == nil {
-		return fmt.Errorf("maintenance service is not configured")
-	}
-
 	switch args[0] {
 	case "release-attempt":
 		return c.runMaintenanceReleaseAttempt(ctx, args[1:])
@@ -1059,6 +1106,9 @@ func (c *CLI) runMaintenanceNormalizeIssueTimestamps(ctx context.Context, args [
 	}
 	if *format != "table" && *format != "json" {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
+	}
+	if err := c.loadProject(ctx); err != nil {
+		return err
 	}
 	if c.issueTimestampNormalizationHandler == nil {
 		return fmt.Errorf("issue timestamp normalization handler is not configured")
@@ -1087,6 +1137,12 @@ func (c *CLI) runMaintenanceReleaseAttempt(ctx context.Context, args []string) e
 	if *format != "table" && *format != "json" {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
 	}
+	if err := c.loadProject(ctx); err != nil {
+		return err
+	}
+	if c.services.MaintenanceService == nil {
+		return fmt.Errorf("maintenance service is not configured")
+	}
 	result, err := c.services.MaintenanceService.ForceReleaseAttempt(ctx, positionals[0])
 	if err != nil {
 		return err
@@ -1109,6 +1165,12 @@ func (c *CLI) runMaintenanceRebuildSearchIndex(ctx context.Context, args []strin
 	}
 	if *format != "table" && *format != "json" {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
+	}
+	if err := c.loadProject(ctx); err != nil {
+		return err
+	}
+	if c.services.MaintenanceService == nil {
+		return fmt.Errorf("maintenance service is not configured")
 	}
 	if err := c.services.MaintenanceService.RebuildSearchIndex(ctx); err != nil {
 		return err
@@ -1404,7 +1466,7 @@ func splitFlagArgs(fs *flag.FlagSet, args []string) ([]string, []string) {
 			positionals = append(positionals, args[i+1:]...)
 			break
 		}
-		if !strings.HasPrefix(arg, "-") {
+		if arg == "-" || !strings.HasPrefix(arg, "-") {
 			positionals = append(positionals, arg)
 			continue
 		}

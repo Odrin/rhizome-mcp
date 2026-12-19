@@ -39,6 +39,12 @@ func TestFlagParsingPreservesDashValuesAndTerminator(t *testing.T) {
 	if err != nil || *value != "--" || !reflect.DeepEqual(positionals, []string{"after"}) {
 		t.Fatalf("terminator as value=%q positionals=%v err=%v", *value, positionals, err)
 	}
+	fs = flag.NewFlagSet("test", flag.ContinueOnError)
+	value = fs.String("input", "", "")
+	positionals, err = cli.parseFlags(fs, []string{"-", "--input", "after"})
+	if err != nil || *value != "after" || !reflect.DeepEqual(positionals, []string{"-"}) {
+		t.Fatalf("standalone dash: value=%q positionals=%v err=%v", *value, positionals, err)
+	}
 }
 
 func TestInvocationErrorsUseUsageExitCode(t *testing.T) {

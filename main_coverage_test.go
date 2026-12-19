@@ -65,7 +65,7 @@ func TestConnectConfigRejectsSymlinksAndPreservesMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if goruntime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("mode = %v", info.Mode().Perm())
 	}
 	data, err := os.ReadFile(target)
@@ -77,7 +77,7 @@ func TestConnectConfigRejectsSymlinksAndPreservesMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, err = os.Stat(newPath)
-	if err != nil || info.Mode().Perm()&0o077 != 0 {
+	if err != nil || (goruntime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0) {
 		t.Fatalf("new config is not private: %v, %v", info, err)
 	}
 	malformed := filepath.Join(dir, "malformed.json")
@@ -157,6 +157,23 @@ func TestGlobalOptionScansRespectTerminator(t *testing.T) {
 	}
 }
 
+func TestProjectCommandUsageErrorsBeforeOpeningProject(t *testing.T) {
+	dir := t.TempDir()
+	for _, args := range [][]string{
+		{"project", "import"},
+		{"project", "export", "--unknown"},
+		{"backup"},
+		{"issue", "list", "--format", "invalid"},
+		{"board", "--serve", "--output", "board.html"},
+	} {
+		var stdout, stderr bytes.Buffer
+		err := runCLI(context.Background(), &config.Config{}, &stdout, &stderr, args, dir, projectconfig.PathInputs{})
+		if got := cliadapter.ExitCodeFor(err); got != cliadapter.ExitUsage {
+			t.Errorf("%v: exit=%d, err=%v", args, got, err)
+		}
+	}
+}
+
 func TestSignalShutdownAndCleanupErrors(t *testing.T) {
 	if os.Getenv("RHIZOME_TEST_SIGNAL_CHILD") == "1" {
 		dir := os.Getenv("RHIZOME_TEST_SIGNAL_DIR")
@@ -170,6 +187,9 @@ func TestSignalShutdownAndCleanupErrors(t *testing.T) {
 		t.Setenv("RHIZOME_CONTENT_MODE", "")
 		t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
 		os.Args = []string{"rhizome-mcp", "serve", "--http-address", "127.0.0.1:0"}
+		if os.Getenv("RHIZOME_TEST_SIGNAL_STDIO") == "1" {
+			os.Args = []string{"rhizome-mcp", "serve"}
+		}
 		main()
 		return
 	}
@@ -249,6 +269,76 @@ func TestSignalShutdownAndCleanupErrors(t *testing.T) {
 				t.Fatal("server did not exit")
 			}
 		})
+	}
+}
+
+func TestStdioSignalShutdown(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("process signals are not supported on Windows")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	cmd := exec.Command(executable, "-test.run=^TestSignalShutdownAndCleanupErrors$")
+	cmd.Env = append(os.Environ(), "RHIZOME_TEST_SIGNAL_CHILD=1", "RHIZOME_TEST_SIGNAL_STDIO=1", "RHIZOME_TEST_SIGNAL_DIR="+dir)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr := &captureWriter{}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	wait := make(chan error, 1)
+	go func() { wait <- cmd.Wait() }()
+	reaped := false
+	t.Cleanup(func() {
+		if !reaped {
+			_ = cmd.Process.Kill()
+			<-wait
+		}
+	})
+	if _, err := fmt.Fprintln(stdin, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"test"}}}`); err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan string, 1)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		if scanner.Scan() {
+			ready <- scanner.Text()
+		} else {
+			ready <- ""
+		}
+	}()
+	select {
+	case line := <-ready:
+		if !strings.Contains(line, `"result"`) {
+			t.Fatalf("initialization failed: %s; stderr: %s", line, stderr.String())
+		}
+	case err := <-wait:
+		reaped = true
+		t.Fatalf("server exited before readiness: %v; stderr: %s", err, stderr.String())
+	case <-time.After(15 * time.Second):
+		t.Fatal("stdio server did not become ready")
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-wait:
+		reaped = true
+		if err != nil {
+			t.Fatalf("stdio signal shutdown: %v; stderr: %s", err, stderr.String())
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("stdio server did not exit")
 	}
 }
 

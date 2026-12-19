@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2493,6 +2494,101 @@ func TestNewServerAcceptsZeroProjectRouter(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer() error = %v, want nil for zero-project router", err)
 	}
+}
+
+type failingCloseTransport struct {
+	sdkmcp.Transport
+	connected chan struct{}
+	err       error
+}
+
+func (transport failingCloseTransport) Connect(ctx context.Context) (sdkmcp.Connection, error) {
+	conn, err := transport.Transport.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	close(transport.connected)
+	return failingCloseConnection{Connection: conn, err: transport.err}, nil
+}
+
+type failingCloseConnection struct {
+	sdkmcp.Connection
+	err error
+}
+
+func (conn failingCloseConnection) Close() error {
+	return errors.Join(conn.Connection.Close(), conn.err)
+}
+
+func TestRunReportsCloseFailureOnCancellation(t *testing.T) {
+	server, err := mcpadapter.NewServer(mcpadapter.Options{
+		ProjectRouter: projectrouting.NewStaticProjectRouter("", "", application.Bundle{}),
+		ServerName:    "test-server", ServerVersion: "test-version", ConfigVersion: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverTransport, _ := sdkmcp.NewInMemoryTransports()
+	closeErr := errors.New("transport close failed")
+	transport := failingCloseTransport{Transport: serverTransport, connected: make(chan struct{}), err: closeErr}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- server.Run(ctx, transport) }()
+	<-transport.connected
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, closeErr) {
+			t.Fatalf("Run error = %v; want cancellation and close failure", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not stop")
+	}
+}
+
+func TestRunCancellationWithIOTransport(t *testing.T) {
+	server, err := mcpadapter.NewServer(mcpadapter.Options{
+		ProjectRouter: projectrouting.NewStaticProjectRouter("", "", application.Bundle{}),
+		ServerName:    "test-server", ServerVersion: "test-version", ConfigVersion: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipeReader, writer := io.Pipe()
+	defer writer.Close()
+	reader := &signalingReader{ReadCloser: pipeReader, started: make(chan struct{})}
+	transport := failingCloseTransport{
+		Transport: &sdkmcp.IOTransport{Reader: reader, Writer: nopWriteCloser{Writer: io.Discard}},
+		connected: make(chan struct{}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- server.Run(ctx, transport) }()
+	<-reader.started
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("Run error = %v; want cancellation without expected pipe-close error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not stop")
+	}
+}
+
+type nopWriteCloser struct{ io.Writer }
+
+func (nopWriteCloser) Close() error { return nil }
+
+type signalingReader struct {
+	io.ReadCloser
+	started chan struct{}
+	once    sync.Once
+}
+
+func (reader *signalingReader) Read(p []byte) (int, error) {
+	reader.once.Do(func() { close(reader.started) })
+	return reader.ReadCloser.Read(p)
 }
 
 func TestNewServerRequiresActivityService(t *testing.T) {

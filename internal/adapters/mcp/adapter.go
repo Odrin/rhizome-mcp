@@ -259,21 +259,16 @@ func (server *Server) Run(ctx context.Context, transport sdkmcp.Transport) error
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = sdkSession.Close()
-	}()
-
 	done := make(chan error, 1)
 	go func() {
 		done <- sdkSession.Wait()
 	}()
 	select {
 	case <-ctx.Done():
-		_ = sdkSession.Close()
-		<-done
-		return ctx.Err()
+		closeErr := sdkSession.Close()
+		return errors.Join(ctx.Err(), closeErr, <-done)
 	case err := <-done:
-		return err
+		return errors.Join(err, sdkSession.Close())
 	}
 }
 

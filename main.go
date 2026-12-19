@@ -246,7 +246,7 @@ func cliFlagValuePositions(args []string) map[int]bool {
 	return values
 }
 
-func runCLI(ctx context.Context, cfg *config.Config, stdout, stderr io.Writer, args []string, startingPath string, pathInputs projectconfig.PathInputs) error {
+func runCLI(ctx context.Context, cfg *config.Config, stdout, stderr io.Writer, args []string, startingPath string, pathInputs projectconfig.PathInputs) (resultErr error) {
 	// Handle version subcommand and --version/--help flags early (before project initialization)
 	if len(args) > 0 && args[0] == "version" {
 		versionStr := formatVersionOutput(cfg.Version, cfg.VersionCommit, cfg.VersionDate)
@@ -401,39 +401,34 @@ func runCLI(ctx context.Context, cfg *config.Config, stdout, stderr io.Writer, a
 		return runConnectWithOptions(ctx, startingPath, realPath, dataRootOverride, npxLaunched, opts, homeDirFn, stdout, stderr)
 	}
 
-	// Which commands need an open project is declared once, in the CLI
-	// command table, instead of in a literal list here that had to be kept in
-	// sync by hand.
+	adapter := cliadapter.New(cliadapter.Services{}, stdout, stderr, initHandler, serveHandler)
 	if cliadapter.NeedsProject(args) {
-		bundle, project, err = compose.Open(ctx, startingPath, pathInputs, dataRootOverride)
-		if err != nil {
-			return err
-		}
 		defer func() {
 			if project != nil {
 				closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				if err := project.Close(closeCtx); err != nil {
-					slog.Error("project close failed", "error", err)
+					resultErr = errors.Join(resultErr, fmt.Errorf("project close failed: %w", err))
 				}
 			}
 		}()
+		adapter.SetProjectLoader(func(ctx context.Context) (cliadapter.Services, error) {
+			bundle, project, err = compose.Open(ctx, startingPath, pathInputs, dataRootOverride)
+			if err != nil {
+				return cliadapter.Services{}, err
+			}
+			b := bundle.Bundle()
+			return cliadapter.Services{
+				ProjectService:     b.ProjectService,
+				IssueService:       b.IssueService,
+				SearchService:      b.SearchService,
+				GraphService:       b.GraphService,
+				MaintenanceService: b.MaintenanceService,
+				BoardService:       b.BoardService,
+			}, nil
+		})
 	}
 
-	var services cliadapter.Services
-	if bundle != nil {
-		b := bundle.Bundle()
-		services = cliadapter.Services{
-			ProjectService:     b.ProjectService,
-			IssueService:       b.IssueService,
-			SearchService:      b.SearchService,
-			GraphService:       b.GraphService,
-			MaintenanceService: b.MaintenanceService,
-			BoardService:       b.BoardService,
-		}
-	}
-
-	adapter := cliadapter.New(services, stdout, stderr, initHandler, serveHandler)
 	adapter.SetBoardServeHandler(boardServeHandler)
 	adapter.SetBackupHandler(backupHandler)
 	adapter.SetIssueTimestampNormalizationHandler(func(ctx context.Context, backupPath string) (cliadapter.IssueTimestampNormalizationReport, error) {
@@ -1148,7 +1143,7 @@ func canExecuteCodex() bool {
 func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, configKey string, serverKey string) (resultErr error) {
 	var existingConfig map[string]interface{}
 	var originalInfo os.FileInfo
-	mode := os.FileMode(0o600)
+	var restoreSecurity func(*os.File) error
 
 	if info, err := os.Lstat(filePath); err == nil {
 		if !info.Mode().IsRegular() {
@@ -1166,12 +1161,15 @@ func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, 
 			}
 			return fmt.Errorf("read config file: %w", errors.Join(statErr, closeErr))
 		}
+		restoreSecurity, err = captureConfigSecurity(file)
+		if err != nil {
+			return fmt.Errorf("read config security: %w", errors.Join(err, file.Close()))
+		}
 		data, readErr := io.ReadAll(file)
 		if err := errors.Join(readErr, file.Close()); err != nil {
 			return fmt.Errorf("read config file: %w", err)
 		}
 		originalInfo = info
-		mode = info.Mode().Perm()
 		normalized, err := normalizeJSONC(data)
 		if err != nil {
 			return fmt.Errorf("parse config file: %w", err)
@@ -1217,7 +1215,7 @@ func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, 
 		return fmt.Errorf("create config directory: %w", err)
 	}
 
-	temp, err := os.CreateTemp(filepath.Dir(filePath), ".rhizome-config-*")
+	temp, err := createPrivateConfigTemp(filepath.Dir(filePath))
 	if err != nil {
 		return fmt.Errorf("write config file: %w", err)
 	}
@@ -1231,11 +1229,13 @@ func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, 
 			resultErr = errors.Join(resultErr, fmt.Errorf("remove temporary config file: %w", err))
 		}
 	}()
-	if err := temp.Chmod(mode); err != nil {
-		return fmt.Errorf("write config file: %w", err)
-	}
 	if _, err := temp.Write(data); err != nil {
 		return fmt.Errorf("write config file: %w", err)
+	}
+	if restoreSecurity != nil {
+		if err := restoreSecurity(temp); err != nil {
+			return fmt.Errorf("preserve config security: %w", err)
+		}
 	}
 	if err := temp.Sync(); err != nil {
 		return fmt.Errorf("write config file: %w", err)
@@ -1261,6 +1261,10 @@ func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, 
 	}
 
 	return nil
+}
+
+func cleanupPrivateConfigTemp(temp *os.File, cause error) error {
+	return errors.Join(cause, temp.Close(), os.Remove(temp.Name()))
 }
 
 // normalizeJSONC strips UTF-8 BOM, // and /* */ comments, and trailing commas
