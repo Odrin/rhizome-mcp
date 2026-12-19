@@ -94,8 +94,9 @@ func reviewTargetStale(ctx context.Context, queryer Queryer, issueID string, tar
 		return true, nil
 	}
 	var invalidPosition bool
-	if err := queryer.QueryRowContext(ctx, `SELECT `+invalidReviewTargetPositionSQL("?", "?", "?"),
-		targetEventID, issueID, targetEventID, requestID).Scan(&invalidPosition); err != nil {
+	if err := queryer.QueryRowContext(ctx, `SELECT `+invalidReviewTargetPositionSQL("?", "?", "?")+`
+		OR EXISTS (SELECT 1 FROM review_requests WHERE id = ? AND known_stale = 1)`,
+		targetEventID, issueID, targetEventID, requestID, requestID).Scan(&invalidPosition); err != nil {
 		return false, err
 	}
 	if invalidPosition {
@@ -445,9 +446,51 @@ func invalidReviewTargetPositionSQL(issueID, eventID, requestID string) string {
 			AND json_extract(requested.payload, '$.request_id') = NULLIF(` + requestID + `, '')))`
 }
 
+func batchReviewApprovalStaleness(ctx context.Context, queryer Queryer, items []domain.ReviewRequest, stale map[string]bool) error {
+	if len(items) == 0 {
+		return nil
+	}
+	placeholders := make([]string, len(items))
+	args := make([]any, len(items))
+	for index, request := range items {
+		placeholders[index], args[index] = "?", request.ID
+	}
+	rows, err := queryer.QueryContext(ctx, `SELECT request.id,
+		request.approval_stale = 1 OR `+
+		invalidReviewTargetPositionSQL("request.issue_id", "request.target_event_id", "request.id")+`
+		OR EXISTS (SELECT 1 FROM issue_events AS event WHERE event.issue_id = request.issue_id
+			AND event.id > request.target_event_id AND `+reviewedWorkEventScopeSQL+`
+			AND NOT (`+priorityOnlyIssueUpdateSQL+`))
+		FROM review_requests AS request WHERE request.id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	seen := 0
+	for rows.Next() {
+		var id string
+		var isStale bool
+		if err := rows.Scan(&id, &isStale); err != nil {
+			return err
+		}
+		if isStale {
+			stale[id] = true
+		}
+		seen++
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if seen != len(items) {
+		return domain.NewError(domain.CodeStorageCorrupt, "review request is missing", false)
+	}
+	return nil
+}
+
 func reviewTargetStalenessSQL(issueID, version, eventID, requestID string) string {
 	return `CASE
 		WHEN issues.archived_at IS NOT NULL THEN 1
+		WHEN EXISTS (SELECT 1 FROM review_requests AS marked WHERE marked.id = ` + requestID + ` AND marked.known_stale = 1) THEN 1
 		WHEN ` + invalidReviewTargetPositionSQL(issueID, eventID, requestID) + ` THEN 1
 		WHEN EXISTS (SELECT 1 FROM issue_events AS event WHERE event.issue_id = ` + issueID + `
 			AND event.id > ` + eventID + ` AND ` + reviewedWorkEventScopeSQL + `
@@ -1244,8 +1287,12 @@ func insertReviewApprovals(ctx context.Context, tx Executor, request domain.Revi
 // first fresh one makes every later position fresh too, bounding the probes
 // to the number of distinct approval positions -- in practice one.
 func loadIssueReviewApprovalPurposes(ctx context.Context, tx Executor, issueID string) (map[string]bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT target_event_id, purpose FROM review_approvals
-		WHERE issue_id = ? ORDER BY target_event_id ASC`, issueID)
+	rows, err := tx.QueryContext(ctx, `SELECT approval.target_event_id, approval.purpose
+		FROM review_approvals AS approval
+		JOIN review_requests AS request ON request.id = approval.request_id
+		WHERE approval.issue_id = ? AND request.approval_stale = 0 AND NOT `+
+		invalidReviewTargetPositionSQL("request.issue_id", "request.target_event_id", "request.id")+
+		` ORDER BY approval.target_event_id ASC`, issueID)
 	if err != nil {
 		return nil, err
 	}

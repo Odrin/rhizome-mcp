@@ -1719,9 +1719,6 @@ func bindOpenReviewRequestForAttempt(ctx context.Context, tx Executor, issueID, 
 	if err != nil {
 		return err
 	}
-	if head, ok := ctx.Value(reviewFreshnessHeadKey{}).(int64); ok && request.TargetEventID > head {
-		return staleReviewTargetError()
-	}
 	// A stale request is not claimable (docs/09), so the attempt starts
 	// unbound and the request is left open for an explicit replace. Binding
 	// it anyway would spend a reviewer on work that can only fail at finish,

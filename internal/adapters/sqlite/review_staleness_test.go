@@ -20,6 +20,141 @@ import (
 // enforcement points -- create/replace, claim, and the release path -- plus
 // the claimability projection they feed.
 
+func TestKnownStaleApprovalDoesNotSatisfyGate(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "known-stale-approval-gate")
+	defer fixture.close()
+	createWorkflowPolicy(t, fixture, allTasksSelector(), []domain.PolicyRequirementInput{
+		{Key: "security", Kind: domain.RequirementKindReviewApproval, Purpose: "security"},
+	})
+	issue := createAttemptIssue(t, fixture, "security reviewed", domain.StatusReady)
+	work, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	toReview := finishInput(work, domain.AttemptOutcomeCompleted)
+	toReview.TargetIssueStatus = statusPointer(domain.StatusReview)
+	finished, err := fixture.attempts.FinishAttempt(fixture.ctx, toReview)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviews, err := sqlite.NewReviewRepository(fixture.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := reviews.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+		RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issue.ID,
+		TargetIssueVersion: finished.Issue.Version, TargetEventID: finished.LatestEventID,
+		Purposes: []string{"security"}, OccurredAt: fixture.clock.Now(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	review, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval := domain.ReviewOutcomeApproved
+	complete := finishInput(review, domain.AttemptOutcomeCompleted)
+	complete.ReviewOutcome = &approval
+	if _, err := fixture.attempts.FinishAttempt(fixture.ctx, complete); err != nil {
+		t.Fatal(err)
+	}
+	policies, err := sqlite.NewWorkflowPolicyRepository(fixture.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identifier, err := domain.ParseIssueIdentifier(issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagnostic := func() bool {
+		result, err := policies.LoadGateDiagnostic(fixture.ctx, ports.GateDiagnosticCommand{
+			Identifier: identifier, Point: domain.EnforcementPointCompleteWorkToDone,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Evidence.ReviewApprovalPurposes["security"]
+	}
+	if !diagnostic() {
+		t.Fatal("fresh approval must satisfy security purpose")
+	}
+	assertRoundTrip := func(wantApproval bool) {
+		t.Helper()
+		source, err := sqlite.NewProjectRepository(fixture.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		document, err := source.ExportLogicalProject(fixture.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The production outcome currently reuses its attempt ID, which the
+		// interchange validator treats as a duplicate logical identity.
+		document.ReviewOutcomes[0].ID = fixture.newID(t)
+		wire, err := domain.MarshalLogicalProjectDocument(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := domain.ParseLogicalProjectImportPlan(wire)
+		if err != nil {
+			var domainErr *domain.Error
+			if errors.As(err, &domainErr) {
+				t.Fatalf("parse round trip: %+v", *domainErr)
+			}
+			t.Fatal(err)
+		}
+		destination, _ := openProjectDatabase(t, "approval round trip", "instructions")
+		importer, err := sqlite.NewProjectRepository(destination)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := importer.ApplyLogicalProjectImport(fixture.ctx, assignImportDestinationIDs(t, plan)); err != nil {
+			t.Fatal(err)
+		}
+		var importedIssueID string
+		if err := destination.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+			return query.QueryRowContext(ctx, `SELECT id FROM issues`).Scan(&importedIssueID)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		importedIdentifier, err := domain.ParseIssueIdentifier(importedIssueID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		importedPolicies, err := sqlite.NewWorkflowPolicyRepository(destination)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := importedPolicies.LoadGateDiagnostic(fixture.ctx, ports.GateDiagnosticCommand{
+			Identifier: importedIdentifier, Point: domain.EnforcementPointCompleteWorkToDone,
+		})
+		if err != nil || result.Evidence.ReviewApprovalPurposes["security"] != wantApproval {
+			t.Fatalf("imported approval=%t, want %t; error=%v", result.Evidence.ReviewApprovalPurposes["security"], wantApproval, err)
+		}
+	}
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE review_requests SET known_stale = 1 WHERE id = ?`, created.Request.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !diagnostic() {
+		t.Fatal("request staleness alone must not invalidate an otherwise fresh approval")
+	}
+	assertRoundTrip(true)
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE review_requests SET approval_stale = 1 WHERE id = ?`, created.Request.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if diagnostic() {
+		t.Fatal("known-stale approval must not satisfy security purpose")
+	}
+	assertRoundTrip(false)
+}
+
 func TestArchivedReviewTargetsAreNotActionable(t *testing.T) {
 	fixture := newReviewFixture(t, "review-archived-target")
 	defer fixture.close()
@@ -231,7 +366,142 @@ func TestImportedReviewCreationEventPreservesCursorFreshness(t *testing.T) {
 	}
 }
 
-func TestExportRejectsUnrepresentableFutureCursorButAcceptsSparseHistory(t *testing.T) {
+func TestExportPreservesObservedStalenessAcrossExcludedAndTerminalHistory(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		excluded  bool
+		wrongCase bool
+		terminal  bool
+		changed   bool
+		wantStale bool
+	}{
+		{name: "excluded creation event", excluded: true, wantStale: true},
+		{name: "exact payload key", wrongCase: true},
+		{name: "cancelled future request", excluded: true, terminal: true, wantStale: true},
+		{name: "excluded changed work", changed: true, wantStale: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			db, now := openProjectDatabase(t, "review export", "instructions")
+			ctx := context.Background()
+			issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA0"
+			if err := seedIssue(t, db, issueID, 1, domain.StatusReady, "review", nil, nil, now); err != nil {
+				t.Fatal(err)
+			}
+			reviews, err := sqlite.NewReviewRepository(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := reviews.CreateReviewRequest(ctx, ports.CreateReviewRequestCommand{
+				RequestID: "01ARZ3NDEKTSV4RRFFQ69G5FA1", TargetID: "01ARZ3NDEKTSV4RRFFQ69G5FA2",
+				IssueID: issueID, TargetIssueVersion: 1, TargetEventID: currentEventPosition(t, ctx, db),
+				Purposes: []string{"implementation"}, OccurredAt: now,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			head := currentEventPosition(t, ctx, db)
+			if tt.terminal {
+				head += 100
+			}
+			if tt.changed {
+				head = created.Target.LatestEventID
+			}
+			if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+				if _, err := tx.ExecContext(ctx, `DROP TRIGGER issue_events_append_only_update`); err != nil {
+					return err
+				}
+				if tt.excluded {
+					attemptID := "01ARZ3NDEKTSV4RRFFQ69G5FA3"
+					if _, err := tx.ExecContext(ctx, `INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at)
+						VALUES (?, ?, 'review', 'active', 1, 0, X'01', ?, ?, ?)`, attemptID, issueID,
+						sqlite.FormatStorageTime(now.Add(time.Hour)), sqlite.FormatStorageTime(now), sqlite.FormatStorageTime(now)); err != nil {
+						return err
+					}
+					if _, err := tx.ExecContext(ctx, `UPDATE issue_events SET attempt_id = ? WHERE event_type = 'review_requested'`, attemptID); err != nil {
+						return err
+					}
+				}
+				if tt.wrongCase {
+					payload := fmt.Sprintf(`{"Request_ID":%q,"target_id":%q}`, created.Request.ID, created.Target.ID)
+					if _, err := tx.ExecContext(ctx, `UPDATE issue_events SET source = 'issue', payload = ? WHERE event_type = 'review_requested'`, payload); err != nil {
+						return err
+					}
+				}
+				if _, err := tx.ExecContext(ctx, `CREATE TRIGGER issue_events_append_only_update BEFORE UPDATE ON issue_events BEGIN SELECT RAISE(ABORT, 'issue events are append-only'); END`); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE review_targets SET latest_event_id = ? WHERE id = ?`, head, created.Target.ID); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE review_requests SET target_event_id = ? WHERE id = ?`, head, created.Request.ID); err != nil {
+					return err
+				}
+				if tt.changed {
+					attemptID := "01ARZ3NDEKTSV4RRFFQ69G5FA3"
+					if _, err := tx.ExecContext(ctx, `INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at)
+						VALUES (?, ?, 'work', 'active', 1, 0, X'01', ?, ?, ?)`, attemptID, issueID,
+						sqlite.FormatStorageTime(now.Add(time.Hour)), sqlite.FormatStorageTime(now), sqlite.FormatStorageTime(now)); err != nil {
+						return err
+					}
+					if _, err := tx.ExecContext(ctx, `INSERT INTO issue_events(issue_id, attempt_id, event_type, payload, created_at, source)
+						VALUES (?, ?, 'attempt_note_added', '{}', ?, 'issue')`, issueID, attemptID, sqlite.FormatStorageTime(now)); err != nil {
+						return err
+					}
+				}
+				if tt.terminal {
+					_, err := tx.ExecContext(ctx, `UPDATE review_requests SET status = 'cancelled', resolved_at = ? WHERE id = ?`, sqlite.FormatStorageTime(now), created.Request.ID)
+					return err
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			project, err := sqlite.NewProjectRepository(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			document, err := project.ExportLogicalProject(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if document.ReviewRequests[0].KnownStale != tt.wantStale || document.ReviewRequests[0].ApprovalStale != tt.wantStale {
+				t.Fatalf("export markers = %t/%t, want %t", document.ReviewRequests[0].KnownStale, document.ReviewRequests[0].ApprovalStale, tt.wantStale)
+			}
+			data, err := domain.MarshalLogicalProjectDocument(document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := domain.ParseLogicalProjectImportPlan(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			destination, _ := openProjectDatabase(t, "review import", "instructions")
+			importer, err := sqlite.NewProjectRepository(destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := importer.ApplyLogicalProjectImport(ctx, assignImportDestinationIDs(t, plan)); err != nil {
+				t.Fatal(err)
+			}
+			var requestID string
+			if err := destination.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+				return query.QueryRowContext(ctx, `SELECT id FROM review_requests`).Scan(&requestID)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			importedReviews, err := sqlite.NewReviewRepository(destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			imported, err := importedReviews.GetReviewRequest(ctx, requestID)
+			if err != nil || imported.TargetStale != tt.wantStale {
+				t.Fatalf("imported stale=%t, want %t; error=%v", imported.TargetStale, tt.wantStale, err)
+			}
+		})
+	}
+}
+
+func TestExportPreservesFutureCursorAndAcceptsSparseHistory(t *testing.T) {
 	db, now := openProjectDatabase(t, "sparse export", "instructions")
 	ctx := context.Background()
 	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA0"
@@ -295,8 +565,39 @@ func TestExportRejectsUnrepresentableFutureCursorButAcceptsSparseHistory(t *test
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := project.ExportLogicalProject(ctx); !errors.Is(err, &domain.Error{Code: domain.CodeReviewTargetStale}) {
-		t.Fatalf("export unrepresentable future cursor error=%v; want STALE_REVIEW_TARGET", err)
+	document, err = project.ExportLogicalProject(ctx)
+	if err != nil || document.Version != 4 {
+		t.Fatalf("export future cursor version=%d error=%v; want lossless version 4", document.Version, err)
+	}
+	data, err := domain.MarshalLogicalProjectDocument(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := domain.ParseLogicalProjectImportPlan(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination, _ := openProjectDatabase(t, "future cursor destination", "instructions")
+	importer, err := sqlite.NewProjectRepository(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := importer.ApplyLogicalProjectImport(ctx, assignImportDestinationIDs(t, plan)); err != nil {
+		t.Fatal(err)
+	}
+	var importedID string
+	if err := destination.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		return query.QueryRowContext(ctx, `SELECT id FROM review_requests`).Scan(&importedID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	importedReviews, err := sqlite.NewReviewRepository(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	imported, err := importedReviews.GetReviewRequest(ctx, importedID)
+	if err != nil || !imported.TargetStale {
+		t.Fatalf("imported target stale=%t error=%v; want stale", imported.TargetStale, err)
 	}
 }
 
@@ -377,6 +678,12 @@ func TestReviewListBatchesPriorityOnlyAndSubstantiveFreshness(t *testing.T) {
 	issueID := fixture.insertIssue(t, "batch freshness")
 	created := sqlite.FormatStorageTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		for _, payload := range []string{`{"changed_fields":["priority"]}`, `{"changed_fields":["title"]}`} {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO issue_events(issue_id, event_type, source, payload, created_at)
+				VALUES (?, 'issue_updated', 'issue', ?, ?)`, issueID, payload, created); err != nil {
+				return err
+			}
+		}
 		for i := 1; i <= 3; i++ {
 			targetID, requestID := fmt.Sprintf("%026d", i+10), fmt.Sprintf("%026d", i+20)
 			if _, err := tx.ExecContext(ctx, `INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at)
@@ -386,12 +693,6 @@ func TestReviewListBatchesPriorityOnlyAndSubstantiveFreshness(t *testing.T) {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, version, created_at, resolved_at)
 				VALUES (?, ?, ?, ?, ?, '[]', '["implementation"]', 'approved', 1, ?, ?)`,
 				requestID, targetID, issueID, i, i-1, created, created); err != nil {
-				return err
-			}
-		}
-		for _, payload := range []string{`{"changed_fields":["priority"]}`, `{"changed_fields":["title"]}`} {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO issue_events(issue_id, event_type, source, payload, created_at)
-				VALUES (?, 'issue_updated', 'issue', ?, ?)`, issueID, payload, created); err != nil {
 				return err
 			}
 		}

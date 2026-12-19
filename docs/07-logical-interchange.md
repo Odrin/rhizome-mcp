@@ -3,7 +3,7 @@
 ## 1. Scope and versioning
 
 This document specifies the logical interchange format for a Rhizome
-project, versions 1, 2, and 3. It is a UTF-8 JSON document, intended for
+project, versions 1 through 4. It is a UTF-8 JSON document, intended for
 inspection and transfer between installations. It is not a SQLite backup and
 does not preserve database implementation details.
 
@@ -21,7 +21,7 @@ raised as sections were added. A project large enough to exceed it needs a
 streaming importer, not a bigger constant.
 JSON containers in the outer document are limited to 64 levels of nesting,
 counting the root container as level 1; this limit also applies inside
-extension payloads. In a version 3 document, `artifacts[].metadata` is an
+extension payloads. In a version 3 or 4 document, `artifacts[].metadata` is an
 encoded JSON string, so nested JSON inside that string is data rather than
 part of the outer JSON container nesting.
 
@@ -217,7 +217,7 @@ not reconstructed from source values.
 Repository-relative `file` and `directory` URIs remain relative to the
 destination repository; consumers must treat them as potentially missing.
 For versions 1 and 2, `metadata` is the legacy representation: it is
-either a JSON object or `null`. Version 3 is the explicit metadata wire
+either a JSON object or `null`. Versions 3 and 4 use the explicit metadata wire
 format: `metadata` is `null` when absent, otherwise a JSON string containing
 the original UTF-8 JSON object bytes. The decoded string is limited to
 8192 bytes, must be valid JSON, and must decode to a JSON object. It may
@@ -275,7 +275,8 @@ would resolve reviews differently from the original it was exported from.
 For a typed view scoped to review-sourced rows specifically, read
 `review_events` (below).
 
-The following four record types are version 2 only.
+The following four record types were introduced in version 2 and also occur
+in versions 3 and 4.
 
 `review_targets` records contain `id`, `issue_id`, `issue_version`,
 `latest_event_id`, `artifact_ids`, and `created_at`: the immutable snapshot a
@@ -292,6 +293,13 @@ compatibility with older imports. A request whose status
 is `claimed` -- bound to a currently active review attempt -- is excluded
 the same way an active work attempt is excluded from `attempts`: a claim
 cannot be transferred safely.
+Version 4 may additionally contain the optional Boolean fields `known_stale`
+and `approval_stale`. When true, `known_stale` preserves an observed stale
+request, while `approval_stale` preserves evidence that the request's
+approvals no longer satisfy gates. These are separate because a request's
+version mismatch need not invalidate an otherwise fresh approval. False and
+absence are equivalent. Versions 1 through 3 reject these fields rather than
+silently dropping them.
 
 `review_outcomes` records contain `id`, `request_id`, `attempt_id`,
 `outcome`, `reason`, and `created_at`. `request_id` must reference an
@@ -383,11 +391,13 @@ only `context_event_id_at_start` is remapped, by the same rule. A document
 with no events at all maps every cursor to `0`, which is correct — nothing
 has been accounted for, so any later destination activity counts.
 
-Export rejects a review request whose cursor is beyond the full source log
-when its matching `review_requested` event is not retained: remapping would
-otherwise make the known-stale request appear fresh. The invalid cursor must
-be resolved before exporting. A cursor beyond the exported event subset
-alone is valid and does not trigger this error.
+Export uses version 4 when any included review request or its approval is
+observed stale, including resolved history. It carries the relevant markers
+even when the event proving staleness is excluded. Import persists them so
+that cursor remapping and later event appends cannot revive the request or
+an invalid approval. Sparse legacy history remains valid; when its
+original evidence was already lost, a previously future cursor that the log
+has passed cannot be distinguished from an ordinary historical cursor.
 
 ## 5. Explicit exclusions
 
@@ -513,6 +523,9 @@ and 2 keep `artifacts[].metadata` as an object or `null`, while version 3
 uses a string or `null` as specified in §5. It retains every version 2 field
 and invariant, including review/gate state. It is not
 down-convertible for older readers, which must reject version 3 explicitly.
+Version 4 retains version 3's metadata representation and adds the optional
+review-request `known_stale` and `approval_stale` markers. Readers that do
+not support version 4 must reject it rather than discard stale evidence.
 
 Export remains deterministic for a fixed logical project state. Volatile
 values such as export time do not alter record ordering or record content.

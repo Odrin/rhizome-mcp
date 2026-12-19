@@ -6,13 +6,14 @@ import (
 )
 
 // LogicalProjectDocument is the logical project interchange document, versions
-// 1, 2, and 3. Version 1's fields are frozen -- see docs/07 §7 for the v2
+// 1 through 4. Version 1's fields are frozen -- see docs/07 §7 for the v2
 // compatibility policy. Version 2 adds the review workflow entities
 // (ReviewTargets/ReviewRequests/ReviewOutcomes/ReviewEvents) and a reserved
 // top-level Extensions map that future work (gates, reservations) adds
 // namespaced sections to instead of each independently claiming "version 2"
 // or forcing a version bump; see ISSUE-215. Version 3 changes only the wire
 // representation of artifact metadata: non-null metadata is a JSON string.
+// Version 4 additionally carries durable review staleness.
 // All version-2 fields are optional: a version-1 document simply has none
 // of them, and an absent v2 array on import means empty, not "unset."
 type LogicalProjectDocument struct {
@@ -304,11 +305,13 @@ type LogicalReviewRequest struct {
 	ArtifactIDs        []string `json:"artifact_ids"`
 	// Purposes follows LogicalReviewTarget.Purposes: omitted when it equals
 	// the [implementation] compatibility default.
-	Purposes     []string `json:"purposes,omitempty"`
-	Status       string   `json:"status"`
-	SupersedesID *string  `json:"supersedes_id"`
-	CreatedAt    string   `json:"created_at"`
-	ResolvedAt   *string  `json:"resolved_at"`
+	Purposes      []string `json:"purposes,omitempty"`
+	Status        string   `json:"status"`
+	SupersedesID  *string  `json:"supersedes_id"`
+	CreatedAt     string   `json:"created_at"`
+	ResolvedAt    *string  `json:"resolved_at"`
+	KnownStale    bool     `json:"known_stale,omitempty"`
+	ApprovalStale bool     `json:"approval_stale,omitempty"`
 }
 
 // LogicalReviewOutcome is the exported review resolution record (version 2).
@@ -384,7 +387,15 @@ func MarshalLogicalProjectDocument(document LogicalProjectDocument) ([]byte, err
 	if normalized.Version == 2 && hasLogicalProjectArtifactMetadata(normalized.Artifacts) {
 		normalized.Version = 3
 	}
-	if normalized.Version == 3 {
+	if normalized.Version == 2 || normalized.Version == 3 {
+		for _, request := range normalized.ReviewRequests {
+			if request.KnownStale || request.ApprovalStale {
+				normalized.Version = 4
+				break
+			}
+		}
+	}
+	if normalized.Version == 3 || normalized.Version == 4 {
 		wireArtifacts := make([]logicalArtifactV3Wire, len(normalized.Artifacts))
 		for index, artifact := range normalized.Artifacts {
 			var metadata *string

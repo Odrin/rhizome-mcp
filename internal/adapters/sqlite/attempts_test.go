@@ -2061,8 +2061,8 @@ func TestClaimDoesNotBindFutureCursorAsItAppendsEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	setFutureReviewCursorWithoutCreationEvent(t, fixture, created.Request.ID)
-	if _, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID}); !errors.Is(err, &domain.Error{Code: domain.CodeReviewTargetStale}) {
-		t.Fatalf("claim future review error = %v, want STALE_REVIEW_TARGET", err)
+	if _, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID}); err != nil {
+		t.Fatal(err)
 	}
 	var status string
 	if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
@@ -2072,7 +2072,7 @@ func TestClaimDoesNotBindFutureCursorAsItAppendsEvent(t *testing.T) {
 	}
 	detail, err := reviews.GetReviewRequest(fixture.ctx, created.Request.ID)
 	if err != nil || !detail.TargetStale {
-		t.Fatalf("request stale=%t error=%v; want stale after rolled-back claim", detail.TargetStale, err)
+		t.Fatalf("request stale=%t error=%v; want stale after unbound claim", detail.TargetStale, err)
 	}
 }
 
@@ -2095,6 +2095,51 @@ func TestExpirySweepUsesEntryHeadForFutureReviewCursor(t *testing.T) {
 		return query.QueryRowContext(ctx, `SELECT status FROM review_requests WHERE id = ?`, requestID).Scan(&status)
 	}); err != nil || status != "superseded" {
 		t.Fatalf("request status = %q, error = %v; want superseded", status, err)
+	}
+}
+
+func TestUnboundReviewExpiryPreservesFutureTargetStaleness(t *testing.T) {
+	for _, mode := range []string{"sweep", "replay"} {
+		t.Run(mode, func(t *testing.T) {
+			fixture := newAttemptTestFixture(t, "unbound-expiry-"+mode)
+			defer fixture.close()
+			issue := createAttemptIssue(t, fixture, "unbound review", domain.StatusReview)
+			key := "unbound-review-claim"
+			input := domain.ClaimIssueInput{IssueID: issue.ID, IdempotencyKey: &key}
+			if _, err := fixture.attempts.ClaimIssue(fixture.ctx, input); err != nil {
+				t.Fatal(err)
+			}
+			reviews, err := sqlite.NewReviewRepository(fixture.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := reviews.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+				RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issue.ID,
+				TargetIssueVersion: issue.Issue.Version, TargetEventID: captureClientVisibleEventPosition(t, fixture),
+				Purposes: []string{"implementation"}, OccurredAt: fixture.clock.Now(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			setFutureReviewCursorWithoutCreationEvent(t, fixture, created.Request.ID)
+			fixture.clock.Advance(time.Duration(domain.DefaultLeaseSeconds) * time.Second)
+			if mode == "sweep" {
+				if result, err := fixture.attempts.ExpireAttempts(fixture.ctx); err != nil || result.ExpiredAttemptCount != 1 {
+					t.Fatalf("ExpireAttempts() = %+v, %v", result, err)
+				}
+			} else if _, err := fixture.attempts.ClaimIssue(fixture.ctx, input); !errors.Is(err, &domain.Error{Code: domain.CodeAttemptNotActive}) {
+				t.Fatalf("expired replay error = %v, want ATTEMPT_NOT_ACTIVE", err)
+			}
+			detail, err := reviews.GetReviewRequest(fixture.ctx, created.Request.ID)
+			if err != nil || !detail.TargetStale {
+				t.Fatalf("request stale=%t error=%v; want stale after %s", detail.TargetStale, err, mode)
+			}
+			claimable := true
+			page, err := reviews.ListReviewRequests(fixture.ctx, ports.ListReviewRequestsQuery{Limit: 10, Claimable: &claimable})
+			if err != nil || len(page.Items) != 0 {
+				t.Fatalf("claimable reviews = %+v, error = %v", page.Items, err)
+			}
+		})
 	}
 }
 

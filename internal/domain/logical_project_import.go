@@ -322,11 +322,13 @@ func ParseLogicalProjectImportPlan(document []byte) (LogicalProjectImportPlan, e
 // import means empty, not unset; new sections within v2 are added here,
 // coordinated across whichever epics need them, rather than any one of them
 // silently redefining v2 or forcing a version bump). v3 retains the v2
-// table and changes only the artifact-metadata wire representation.
+// table and changes only the artifact-metadata wire representation. v4 adds
+// durable review staleness and keeps the v3 artifact representation.
 var supportedLogicalProjectVersions = map[int]func() (map[string]validatorFunc, []string){
 	1: logicalProjectDocumentKeysV1,
 	2: logicalProjectDocumentKeysV2,
 	3: logicalProjectDocumentKeysV3,
+	4: logicalProjectDocumentKeysV4,
 }
 
 type logicalJSONPathComponent struct {
@@ -485,6 +487,12 @@ func logicalProjectDocumentKeysV2() (map[string]validatorFunc, []string) {
 func logicalProjectDocumentKeysV3() (map[string]validatorFunc, []string) {
 	validators, required := logicalProjectDocumentKeysV2()
 	validators["artifacts"] = validateLogicalArtifactArrayV3
+	return validators, required
+}
+
+func logicalProjectDocumentKeysV4() (map[string]validatorFunc, []string) {
+	validators, required := logicalProjectDocumentKeysV3()
+	validators["review_requests"] = validateLogicalReviewRequestArrayV4
 	return validators, required
 }
 
@@ -796,8 +804,16 @@ func validateLogicalReviewTargetArray(decoder *json.Decoder, path string) error 
 }
 
 func validateLogicalReviewRequestArray(decoder *json.Decoder, path string) error {
+	return validateLogicalReviewRequestArrayWithStaleness(decoder, path, false)
+}
+
+func validateLogicalReviewRequestArrayV4(decoder *json.Decoder, path string) error {
+	return validateLogicalReviewRequestArrayWithStaleness(decoder, path, true)
+}
+
+func validateLogicalReviewRequestArrayWithStaleness(decoder *json.Decoder, path string, allowStaleness bool) error {
 	return validateArray(decoder, path, func(decoder *json.Decoder, indexPath string) error {
-		return validateObject(decoder, indexPath, map[string]validatorFunc{
+		validators := map[string]validatorFunc{
 			"id":                   validateAnyJSONValue,
 			"target_id":            validateAnyJSONValue,
 			"issue_id":             validateAnyJSONValue,
@@ -811,8 +827,24 @@ func validateLogicalReviewRequestArray(decoder *json.Decoder, path string) error
 			"supersedes_id": validateAnyJSONValue,
 			"created_at":    validateAnyJSONValue,
 			"resolved_at":   validateAnyJSONValue,
-		}, []string{"id", "target_id", "issue_id", "target_issue_version", "target_event_id", "artifact_ids", "status", "supersedes_id", "created_at", "resolved_at"})
+		}
+		if allowStaleness {
+			validators["known_stale"] = validateLogicalBoolean
+			validators["approval_stale"] = validateLogicalBoolean
+		}
+		return validateObject(decoder, indexPath, validators, []string{"id", "target_id", "issue_id", "target_issue_version", "target_event_id", "artifact_ids", "status", "supersedes_id", "created_at", "resolved_at"})
 	})
+}
+
+func validateLogicalBoolean(decoder *json.Decoder, path string) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return decodeError(err, path)
+	}
+	if _, ok := token.(bool); !ok {
+		return invalidArgumentPath(path, "INVALID_JSON_TYPE", "expected a boolean")
+	}
+	return nil
 }
 
 func validateLogicalReviewOutcomeArray(decoder *json.Decoder, path string) error {
@@ -1568,7 +1600,7 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 
 	for index, artifact := range document.Artifacts {
 		path := fmt.Sprintf("$.artifacts[%d]", index)
-		if document.Version == 3 {
+		if document.Version == 3 || document.Version == 4 {
 			decoded, err := decodeLogicalV3ArtifactMetadata(path+".metadata", artifact.Metadata)
 			if err != nil {
 				return err

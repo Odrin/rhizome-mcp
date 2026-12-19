@@ -239,29 +239,30 @@ func (repository *ProjectRepository) ExportLogicalProject(ctx context.Context) (
 			return err
 		}
 		document.ReviewEvents = reviewEvents
-		var eventHead int64
-		if err := query.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM issue_events`).Scan(&eventHead); err != nil {
-			return err
+		staleRequests := make(map[string]bool)
+		staleApprovals := make(map[string]bool)
+		for start := 0; start < len(reviewRequests); start += domain.MaxBoardCollectionLimit {
+			end := min(start+domain.MaxBoardCollectionLimit, len(reviewRequests))
+			requests := make([]domain.ReviewRequest, 0, end-start)
+			for _, request := range reviewRequests[start:end] {
+				requests = append(requests, domain.ReviewRequest{
+					ID: request.ID, IssueID: request.IssueID, TargetID: request.TargetID,
+					TargetIssueVersion: request.TargetIssueVersion, TargetEventID: request.TargetEventID,
+					ArtifactIDs: request.ArtifactIDs,
+				})
+			}
+			if err := batchReviewTargetStaleness(ctx, query, requests, staleRequests); err != nil {
+				return err
+			}
+			if err := batchReviewApprovalStaleness(ctx, query, requests, staleApprovals); err != nil {
+				return err
+			}
 		}
-		type reviewEventOwner struct{ requestID, issueID string }
-		retainedRequests := make(map[reviewEventOwner]bool)
-		for _, event := range events {
-			if event.EventType != "review_requested" || event.IssueID == nil {
-				continue
-			}
-			var payload struct {
-				RequestID string `json:"request_id"`
-			}
-			// Event payloads may be any JSON value; only a string ID proves
-			// that this retained event identifies the request.
-			if json.Unmarshal(event.Payload, &payload) == nil && payload.RequestID != "" {
-				retainedRequests[reviewEventOwner{payload.RequestID, *event.IssueID}] = true
-			}
-		}
-		for _, request := range reviewRequests {
-			if request.TargetEventID > eventHead && !retainedRequests[reviewEventOwner{request.ID, request.IssueID}] {
-				return domain.NewError(domain.CodeReviewTargetStale,
-					fmt.Sprintf("cannot export review request %s: future target position cannot be preserved", request.ID), false)
+		for index := range reviewRequests {
+			reviewRequests[index].KnownStale = staleRequests[reviewRequests[index].ID]
+			reviewRequests[index].ApprovalStale = staleApprovals[reviewRequests[index].ID]
+			if reviewRequests[index].KnownStale || reviewRequests[index].ApprovalStale {
+				document.Version = 4
 			}
 		}
 		if latest.After(exportedAt) {
@@ -810,8 +811,8 @@ func (repository *ProjectRepository) ApplyLogicalProjectImport(ctx context.Conte
 			if err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, supersedes_id, active_attempt_id, version, created_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?)`,
-				reviewRequestDestIDs[request.ID], reviewTargetDestIDs[request.TargetID], issueDestIDs[request.IssueID], request.TargetIssueVersion, eventCursors.Remap(request.TargetEventID), string(artifactIDsJSON), purposesJSON, request.Status, nullableString(supersedesID), formatStorageTime(createdAt), nullableString(resolvedAt)); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, supersedes_id, active_attempt_id, version, created_at, resolved_at, known_stale, approval_stale) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, ?, ?)`,
+				reviewRequestDestIDs[request.ID], reviewTargetDestIDs[request.TargetID], issueDestIDs[request.IssueID], request.TargetIssueVersion, eventCursors.Remap(request.TargetEventID), string(artifactIDsJSON), purposesJSON, request.Status, nullableString(supersedesID), formatStorageTime(createdAt), nullableString(resolvedAt), request.KnownStale, request.ApprovalStale); err != nil {
 				return err
 			}
 		}

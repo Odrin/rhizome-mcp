@@ -94,7 +94,7 @@ func TestMigrateEmptyDatabaseCreatesCompleteSchema(t *testing.T) {
 		"idx_reservations_active", "idx_reservations_active_identity", "idx_reservations_attempt", "idx_reservations_issue",
 		"idx_review_approvals_issue_purpose", "idx_review_approvals_request_purpose",
 		"idx_review_requests_active_attempt", "idx_review_requests_active_issue_version", "idx_review_requests_active_target",
-		"idx_review_requests_created_id", "idx_review_requests_open_issue_created_id", "idx_review_requests_status_created_id", "idx_review_targets_issue_version",
+		"idx_review_requests_created_id", "idx_review_requests_open_issue_created_id", "idx_review_requests_status_created_id", "idx_review_requests_unmarked_event", "idx_review_targets_issue_version",
 		"idx_search_index_identity_issue_type",
 		"idx_workflow_policies_status_created", "idx_workflow_policy_events_policy",
 	}
@@ -126,10 +126,10 @@ func TestMigrateEmptyDatabaseCreatesCompleteSchema(t *testing.T) {
 		FROM schema_migrations ORDER BY version DESC LIMIT 1`).Scan(&version, &name, &checksum, &appliedAt); err != nil {
 		t.Fatal(err)
 	}
-	if version != CurrentVersion() || name != "activity_order" || checksum != activityOrderChecksum {
+	if version != CurrentVersion() || name != "review_staleness" || checksum != reviewStalenessChecksum {
 		t.Fatalf("history = (%d, %q, %q), want current embedded migration", version, name, checksum)
 	}
-	actualChecksum := sha256.Sum256([]byte(activityOrderSQL))
+	actualChecksum := sha256.Sum256([]byte(reviewStalenessSQL))
 	if checksum != hex.EncodeToString(actualChecksum[:]) {
 		t.Fatalf("stored checksum = %s, want SHA-256 of embedded bytes", checksum)
 	}
@@ -165,6 +165,73 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestMigrateReviewStalenessBackfillsAndPreservesEvidence(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	path, db := openMigrationDB(t)
+	fakeClock := clock.NewFakeClock(migrationTime)
+	if _, err := run(ctx, db, fakeClock, embeddedCatalog[:19]); err != nil {
+		t.Fatal(err)
+	}
+	inspect := openInspectionDB(t, path)
+	for index := 0; index < 3; index++ {
+		issueID, targetID, requestID := testID(200+index*3), testID(201+index*3), testID(202+index*3)
+		cursor := []int{99, 1, 0}[index]
+		if _, err := inspect.Exec(`INSERT INTO issues(id, sequence_no, type, title, status, priority, version, created_at, updated_at)
+			VALUES (?, ?, 'task', 'review', 'review', 'medium', 1, ?, ?)`, issueID, index+1, nowText(), nowText()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := inspect.Exec(`INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at)
+			VALUES (?, ?, 1, ?, '[]', '["implementation"]', 1, ?)`, targetID, issueID, cursor, nowText()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := inspect.Exec(`INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, version, created_at)
+			VALUES (?, ?, ?, 1, ?, '[]', '["implementation"]', 'open', 1, ?)`, requestID, targetID, issueID, cursor, nowText()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := inspect.Exec(`INSERT INTO issue_events(issue_id, event_type, payload, created_at, source)
+		VALUES (?, 'review_requested', ?, ?, 'review')`, testID(203), fmt.Sprintf(`{"request_id":%q}`, testID(205)), nowText()); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := Migrate(ctx, db, fakeClock); err != nil || result != (Result{Version: CurrentVersion(), Applied: 1}) {
+		t.Fatalf("upgrade = %+v, %v", result, err)
+	}
+	for index, want := range []int{1, 1, 0} {
+		var got int
+		if err := inspect.QueryRow(`SELECT known_stale FROM review_requests WHERE id = ?`, testID(202+index*3)).Scan(&got); err != nil || got != want {
+			t.Fatalf("backfill request %d = %d, %v; want %d", index, got, err, want)
+		}
+	}
+	sparseRequestID := testID(208)
+	assertSQLFails(t, inspect, `UPDATE review_requests SET known_stale = 2 WHERE id = ?`, sparseRequestID)
+	assertSQLFails(t, inspect, `UPDATE review_requests SET approval_stale = 2 WHERE id = ?`, sparseRequestID)
+	assertSQLFails(t, inspect, `UPDATE review_requests SET known_stale = 0 WHERE id = ?`, testID(202))
+	assertSQLFails(t, inspect, `UPDATE review_requests SET approval_stale = 0 WHERE id = ?`, testID(202))
+	if _, err := inspect.Exec(`UPDATE review_requests SET target_event_id = 2 WHERE id = ?`, sparseRequestID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inspect.Exec(`INSERT INTO issue_events(issue_id, event_type, payload, created_at, source)
+		VALUES (?, 'issue_created', '{}', ?, 'issue')`, testID(200), nowText()); err != nil {
+		t.Fatal(err)
+	}
+	var marked, approvalMarked int
+	if err := inspect.QueryRow(`SELECT known_stale, approval_stale FROM review_requests WHERE id = ?`, sparseRequestID).Scan(&marked, &approvalMarked); err != nil || marked != 1 || approvalMarked != 1 {
+		t.Fatalf("future markers after unrelated append = %d/%d, %v", marked, approvalMarked, err)
+	}
+	var integrity string
+	var fkViolations int
+	if err := inspect.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		t.Fatal(err)
+	}
+	if err := inspect.QueryRow(`SELECT count(*) FROM pragma_foreign_key_check`).Scan(&fkViolations); err != nil {
+		t.Fatal(err)
+	}
+	if integrity != "ok" || fkViolations != 0 {
+		t.Fatalf("integrity = %q, foreign key violations = %d", integrity, fkViolations)
+	}
+}
+
 func TestMigrateReviewIndexesUpgradeAndPlans(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -173,7 +240,7 @@ func TestMigrateReviewIndexesUpgradeAndPlans(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := Migrate(ctx, db, clock.NewFakeClock(migrationTime))
-	if err != nil || result != (Result{Version: CurrentVersion(), Applied: 2}) {
+	if err != nil || result != (Result{Version: CurrentVersion(), Applied: CurrentVersion() - 17}) {
 		t.Fatalf("upgrade = %+v, %v", result, err)
 	}
 	inspect := openInspectionDB(t, path)
@@ -245,7 +312,7 @@ func TestMigrateActivityOrderPopulatedUpgradeAndPlans(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if result, err := Migrate(ctx, db, clock.NewFakeClock(migrationTime)); err != nil || result != (Result{Version: 19, Applied: 1}) {
+	if result, err := Migrate(ctx, db, clock.NewFakeClock(migrationTime)); err != nil || result != (Result{Version: CurrentVersion(), Applied: CurrentVersion() - 18}) {
 		t.Fatalf("populated upgrade = %+v, %v", result, err)
 	}
 	inspect := openInspectionDB(t, path)
@@ -495,8 +562,8 @@ func TestMigrateReviewContextUpgradePreservesHistory(t *testing.T) {
 			t.Fatalf("history row %d changed: before %+v after %+v", index, row, after[index])
 		}
 	}
-	if after[len(after)-1].version != CurrentVersion() || after[len(after)-1].name != "activity_order" || after[len(after)-1].checksum != activityOrderChecksum {
-		t.Fatalf("new history row = %+v, want activity_order migration", after[len(after)-1])
+	if after[len(after)-1].version != CurrentVersion() || after[len(after)-1].name != "review_staleness" || after[len(after)-1].checksum != reviewStalenessChecksum {
+		t.Fatalf("new history row = %+v, want review_staleness migration", after[len(after)-1])
 	}
 	var count int
 	if err := db.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
@@ -894,7 +961,7 @@ func TestMigrateFTSIdentityUpgradeAndIndexedLookups(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := Migrate(ctx, db, clock.NewFakeClock(migrationTime))
-	if err != nil || result != (Result{Version: CurrentVersion(), Applied: 3}) {
+	if err != nil || result != (Result{Version: CurrentVersion(), Applied: CurrentVersion() - 16}) {
 		t.Fatalf("upgrade = %+v, %v", result, err)
 	}
 	var count, mismatch int

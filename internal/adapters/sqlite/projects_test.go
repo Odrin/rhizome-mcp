@@ -1344,7 +1344,8 @@ func TestProjectRepositoryAppliesVersion2ReviewEntitiesWithRemappedReferences(t 
 	if err != nil {
 		t.Fatalf("re-export ExportLogicalProject() error = %v", err)
 	}
-	if exported.Version != 2 || len(exported.ReviewTargets) != 1 || len(exported.ReviewRequests) != 1 || len(exported.ReviewOutcomes) != 1 {
+	if exported.Version != 4 || len(exported.ReviewTargets) != 1 || len(exported.ReviewRequests) != 1 || len(exported.ReviewOutcomes) != 1 ||
+		!exported.ReviewRequests[0].KnownStale || exported.ReviewRequests[0].ApprovalStale {
 		t.Fatalf("re-exported document = %#v", exported)
 	}
 }

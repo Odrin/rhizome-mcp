@@ -83,6 +83,58 @@ func TestParseLogicalProjectImportPlanJSONDepthAndDuplicateKeys(t *testing.T) {
 	})
 }
 
+func TestLogicalProjectVersion4ReviewStalenessCompatibility(t *testing.T) {
+	makeDocument := func(version int, knownMarker, approvalMarker any) []byte {
+		return buildLogicalProjectDocument(func(document map[string]any) {
+			document["version"] = version
+			issueID := document["issues"].([]any)[0].(map[string]any)["id"]
+			targetID, requestID := ulid.Make().String(), ulid.Make().String()
+			document["review_targets"] = []any{map[string]any{
+				"id": targetID, "issue_id": issueID, "issue_version": 1, "latest_event_id": 0,
+				"artifact_ids": []any{}, "created_at": "2026-07-17T18:24:05Z",
+			}}
+			document["review_requests"] = []any{map[string]any{
+				"id": requestID, "target_id": targetID, "issue_id": issueID, "target_issue_version": 1,
+				"target_event_id": 0, "artifact_ids": []any{}, "status": "open", "supersedes_id": nil,
+				"created_at": "2026-07-17T18:24:06Z", "resolved_at": nil, "known_stale": knownMarker, "approval_stale": approvalMarker,
+			}}
+			document["artifacts"] = []any{map[string]any{
+				"id": ulid.Make().String(), "issue_id": issueID, "attempt_id": nil,
+				"type": "file", "uri": "docs/readme.md", "title": nil,
+				"metadata": `{"value":1e1000}`, "created_at": "2026-07-17T18:24:06Z",
+			}}
+		})
+	}
+	plan, err := domain.ParseLogicalProjectImportPlan(makeDocument(4, true, true))
+	if err != nil {
+		t.Fatalf("version 4 stale marker rejected: %v", err)
+	}
+	if string(plan.Document.Artifacts[0].Metadata) != `{"value":1e1000}` {
+		t.Fatal("version 4 lost encoded artifact metadata")
+	}
+	plan.Document.Version = 2
+	wire, err := domain.MarshalLogicalProjectDocument(plan.Document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reparsed, err := domain.ParseLogicalProjectImportPlan(wire)
+	if err != nil || reparsed.Document.Version != 4 || !reparsed.Document.ReviewRequests[0].KnownStale || !reparsed.Document.ReviewRequests[0].ApprovalStale ||
+		string(reparsed.Document.Artifacts[0].Metadata) != `{"value":1e1000}` {
+		t.Fatalf("version 4 marker and metadata did not round trip: version=%d error=%v", reparsed.Document.Version, err)
+	}
+	for _, invalid := range []any{nil, "true", 1} {
+		if _, err := domain.ParseLogicalProjectImportPlan(makeDocument(4, invalid, true)); err == nil {
+			t.Errorf("version 4 accepted invalid stale marker %#v", invalid)
+		}
+		if _, err := domain.ParseLogicalProjectImportPlan(makeDocument(4, true, invalid)); err == nil {
+			t.Errorf("version 4 accepted invalid approval marker %#v", invalid)
+		}
+	}
+	if _, err := domain.ParseLogicalProjectImportPlan(makeDocument(3, true, true)); err == nil {
+		t.Fatal("version 3 accepted the version 4 stale marker")
+	}
+}
+
 func TestParseLogicalProjectImportPlanVersion3ArtifactMetadata(t *testing.T) {
 	t.Run("preserves valid metadata with large JSON number", func(t *testing.T) {
 		metadata := `{"value":1e1000}`
@@ -874,7 +926,7 @@ func TestParseLogicalProjectImportPlanRejectsMalformedJSONAndUnsupportedVersion(
 
 	t.Run("rejects unsupported versions", func(t *testing.T) {
 		payload := buildLogicalProjectDocument(func(document map[string]any) {
-			document["version"] = 4
+			document["version"] = 5
 		})
 		_, err := domain.ParseLogicalProjectImportPlan(payload)
 		assertDomainErrorDetail(t, err, domain.CodeUnsupportedFormatVersion, domain.CodeUnsupportedFormatVersion, "$.version")
