@@ -166,6 +166,57 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 						}
 					})
 				}
+				for _, tc := range []struct {
+					name          string
+					knownStale    bool
+					approvalStale bool
+					valid         bool
+				}{
+					{name: "both markers missing"},
+					{name: "approval marker missing", knownStale: true},
+					{name: "request marker missing", approvalStale: true},
+					{name: "both markers preserved", knownStale: true, approvalStale: true, valid: true},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						mutated := plan.Document
+						mutated.ReviewTargets = append([]domain.LogicalReviewTarget(nil), plan.Document.ReviewTargets...)
+						mutated.ReviewRequests = append([]domain.LogicalReviewRequest(nil), plan.Document.ReviewRequests...)
+						mutated.ReviewTargets[0].LatestEventID = 2
+						mutated.ReviewRequests[0].TargetEventID = 2
+						mutated.ReviewRequests[0].KnownStale = tc.knownStale
+						mutated.ReviewRequests[0].ApprovalStale = tc.approvalStale
+						payload, err := json.Marshal(mutated)
+						if err != nil {
+							t.Fatal(err)
+						}
+						parsed, err := domain.ParseLogicalProjectImportPlan(payload)
+						if !tc.valid {
+							var domainErr *domain.Error
+							if !errors.As(err, &domainErr) || domainErr.Code != domain.CodeInvalidArgument || len(domainErr.Details) != 1 ||
+								domainErr.Details[0].Code != "INCONSISTENT_VALUE" || domainErr.Details[0].Field != "$.review_requests[0].target_event_id" {
+								t.Fatalf("future request validation error = %#v", err)
+							}
+							return
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+						destination, _ := openProjectDatabase(t, "future request restore", "instructions")
+						repository, _ := sqlite.NewProjectRepository(destination)
+						if _, err := repository.ApplyLogicalProjectImport(ctx, assignImportDestinationIDs(t, parsed)); err != nil {
+							t.Fatal(err)
+						}
+						var restoredIssueID string
+						if err := destination.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+							return query.QueryRowContext(ctx, `SELECT id FROM issues`).Scan(&restoredIssueID)
+						}); err != nil {
+							t.Fatal(err)
+						}
+						if checkApproval(destination, restoredIssueID) {
+							t.Fatal("future request approval revived after import")
+						}
+					})
+				}
 				gates.ReviewApprovals[0].FutureCursorOffset = math.MaxInt64
 				overflowPayload, err := json.Marshal(gates)
 				if err != nil {

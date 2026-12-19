@@ -2338,6 +2338,13 @@ func validateLogicalGates(
 			return err
 		}
 	}
+	if hasFutureSourceHead {
+		for index, request := range document.ReviewRequests {
+			if request.TargetEventID > futureSourceHead && (!request.KnownStale || !request.ApprovalStale) {
+				return invalidArgumentPath(fmt.Sprintf("$.review_requests[%d].target_event_id", index), "INCONSISTENT_VALUE", "a request beyond the source event head must preserve both stale markers")
+			}
+		}
+	}
 	return nil
 }
 
