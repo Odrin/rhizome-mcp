@@ -72,13 +72,29 @@ func TestConfigTransactionDoesNotReplaceNewCompetitor(t *testing.T) {
 }
 
 func TestConfigTransactionPinsRenamedParent(t *testing.T) {
+	t.Run("before staging", func(t *testing.T) {
+		testConfigTransactionPinsRenamedParent(t, false)
+	})
+	// Windows refuses to rename a directory containing an open file.
+	if runtime.GOOS != "windows" {
+		t.Run("after staging", func(t *testing.T) {
+			testConfigTransactionPinsRenamedParent(t, true)
+		})
+	}
+}
+
+func testConfigTransactionPinsRenamedParent(t *testing.T, stageBeforeRename bool) {
+	t.Helper()
 	root := t.TempDir()
 	path := filepath.Join(root, "parent")
 	if err := os.Mkdir(path, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	dir := testConfigDirectory(t, path)
-	stage := testConfigStage(t, dir, "staged")
+	var stage *configStage
+	if stageBeforeRename {
+		stage = testConfigStage(t, dir, "staged")
+	}
 	moved := filepath.Join(root, "moved")
 	if err := os.Rename(path, moved); err != nil {
 		t.Fatal(err)
@@ -89,6 +105,9 @@ func TestConfigTransactionPinsRenamedParent(t *testing.T) {
 	foreign := filepath.Join(path, "config.json")
 	if err := os.WriteFile(foreign, []byte("foreign"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if stage == nil {
+		stage = testConfigStage(t, dir, "staged")
 	}
 	if err := stage.publish("config.json", false); err != nil {
 		t.Fatal(err)
