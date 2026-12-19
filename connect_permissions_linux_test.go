@@ -7,16 +7,17 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
 
-func linuxTestACL() []byte {
+func linuxTestACL(ownerPermissions uint32) []byte {
 	acl := make([]byte, 4+5*8)
 	binary.LittleEndian.PutUint32(acl, 2)
 	entries := [][3]uint32{
-		{1, 6, ^uint32(0)},
+		{1, ownerPermissions, ^uint32(0)},
 		{2, 0, 65534},
 		{4, 4, ^uint32(0)},
 		{16, 4, ^uint32(0)},
@@ -41,7 +42,7 @@ func TestConnectConfigPreservesLinuxACL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	acl := linuxTestACL()
+	acl := linuxTestACL(6)
 	aclErr := unix.Fsetxattr(int(file.Fd()), linuxAccessACL, acl, 0)
 	closeErr := file.Close()
 	if aclErr != nil || closeErr != nil {
@@ -64,7 +65,7 @@ func TestConnectConfigPreservesLinuxACL(t *testing.T) {
 
 func TestConnectNewLinuxConfigClearsInheritedACL(t *testing.T) {
 	dir := t.TempDir()
-	if err := unix.Setxattr(dir, "system.posix_acl_default", linuxTestACL(), 0); err != nil {
+	if err := unix.Setxattr(dir, "system.posix_acl_default", linuxTestACL(7), 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -91,12 +92,29 @@ func TestConnectNewLinuxConfigClearsInheritedACL(t *testing.T) {
 	}
 }
 
+func TestConnectNewLinuxConfigRejectsRestrictiveDefaultACL(t *testing.T) {
+	dir := t.TempDir()
+	if err := unix.Setxattr(dir, "system.posix_acl_default", linuxTestACL(6), 0); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "config.json")
+	config := map[string]interface{}{"mcpServers": map[string]interface{}{"rhizome-mcp": map[string]interface{}{"command": "rhizome-mcp"}}}
+	err := mergeAndWriteJSONConfig(path, config, "mcpServers", "rhizome-mcp")
+	if err == nil || !strings.Contains(err.Error(), "config staging directory is not private") {
+		t.Fatalf("expected restrictive ACL refusal, got %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("refusal left files in config directory: %v, %v", entries, err)
+	}
+}
+
 func TestLinuxStagingCannotBeOpenedBeforeSecurityIsApplied(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses file access checks")
 	}
 	dir := t.TempDir()
-	if err := unix.Setxattr(dir, "system.posix_acl_default", linuxTestACL(), 0); err != nil {
+	if err := unix.Setxattr(dir, "system.posix_acl_default", linuxTestACL(7), 0); err != nil {
 		t.Fatal(err)
 	}
 	parent, err := openConfigDirectory(dir)

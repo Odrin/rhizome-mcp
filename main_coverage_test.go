@@ -50,6 +50,7 @@ func TestConnectConfigRejectsSymlinksAndPreservesMode(t *testing.T) {
 	if err := os.WriteFile(target, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	setTestConfigPrivate(t, target)
 	config := map[string]interface{}{"mcpServers": map[string]interface{}{"rhizome-mcp": map[string]interface{}{"command": "rhizome-mcp"}}}
 	for _, name := range []string{"existing", "dangling"} {
 		link := filepath.Join(dir, name+".json")
@@ -683,6 +684,7 @@ func TestRunConnectRejectsUnsupportedTargetAndConfigWritersWork(t *testing.T) {
 		if err := os.WriteFile(configPath, []byte(`{"servers":{"existing":{"command":"/old"}}}`), 0o644); err != nil {
 			t.Fatalf("write existing config: %v", err)
 		}
+		setTestConfigPrivate(t, configPath)
 		newConfig := map[string]interface{}{
 			"mcpServers": map[string]interface{}{
 				"rhizome-mcp": map[string]interface{}{"command": "/tmp/rhizome", "args": []string{"serve"}},
@@ -851,6 +853,7 @@ func TestConnectClaudeAndVSCodeMergeExistingConfig(t *testing.T) {
 		if err := os.WriteFile(configPath, initialData, 0o644); err != nil {
 			t.Fatalf("write initial Claude config: %v", err)
 		}
+		setTestConfigPrivate(t, configPath)
 
 		invocation := resolveConnectServeInvocation("/tmp/rhizome", startingPath, false, false)
 		if err := connectClaude(startingPath, invocation, false, io.Discard); err != nil {
@@ -908,6 +911,7 @@ func TestConnectClaudeAndVSCodeMergeExistingConfig(t *testing.T) {
 		if err := os.WriteFile(configPath, initialData, 0o644); err != nil {
 			t.Fatalf("write initial VS Code config: %v", err)
 		}
+		setTestConfigPrivate(t, configPath)
 
 		var stdout bytes.Buffer
 		invocation := resolveConnectServeInvocation("/tmp/rhizome", startingPath, false, false)
@@ -1178,6 +1182,7 @@ func TestRunConnectNewTargetsProjectScopedAndNonDestructiveMerge(t *testing.T) {
 			if err := os.WriteFile(configPath, seedBytes, 0o644); err != nil {
 				t.Fatalf("write seed config: %v", err)
 			}
+			setTestConfigPrivate(t, configPath)
 
 			if err := runConnectWithOptions(context.Background(), projectRoot, "/tmp/rhizome", "", false, cliadapter.ConnectOptions{
 				Target: tc.target,
@@ -1486,6 +1491,7 @@ func TestConnectSupportsJSONCAndPlatformZedPaths(t *testing.T) {
 		if err := os.WriteFile(zedPath, []byte(zedJSONC), 0o644); err != nil {
 			t.Fatalf("write zed jsonc: %v", err)
 		}
+		setTestConfigPrivate(t, zedPath)
 
 		var stdout bytes.Buffer
 		if err := runConnectWithOptions(context.Background(), projectRoot, "/tmp/rhizome", "", false, cliadapter.ConnectOptions{
@@ -1519,6 +1525,7 @@ func TestConnectSupportsJSONCAndPlatformZedPaths(t *testing.T) {
 		if err := os.WriteFile(geminiPath, []byte("// Only comments in existing Gemini settings\n/* trailing empty */\n"), 0o644); err != nil {
 			t.Fatalf("write comment-only gemini settings: %v", err)
 		}
+		setTestConfigPrivate(t, geminiPath)
 		if err := runConnectWithOptions(context.Background(), projectRoot, "/tmp/rhizome", "", false, cliadapter.ConnectOptions{
 			Target: "gemini",
 		}, os.UserHomeDir, &stdout, io.Discard); err != nil {

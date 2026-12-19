@@ -399,8 +399,14 @@ directory.
 On Windows, updates to existing files require an enabled security privilege
 to inspect audit ACLs; encrypted files, files with audit entries, and
 encrypted staging for an unencrypted source are rejected. Files with named
-data streams are rejected. Windows ancestor directories must also have
-trusted owners and must not grant untrusted security or deletion rights.
+data streams are rejected. Existing files must be owned by the current user
+and have a protected DACL whose supported allow entries grant access only to
+that user or owner rights; unprotected, shared and unsupported ACLs are
+rejected to keep crash remnants private. This excludes many ordinary Windows
+ACLs; use `--print` when an update is rejected. Privileged principals that
+can bypass access checks are outside this privacy boundary. Windows ancestor
+directories must also have trusted owners and must not grant untrusted
+security or deletion rights.
 Windows CI must provide `SeSecurityPrivilege` to the privileged test process
 so both successful updates and fail-closed behavior are exercised.
 On macOS, updates are rejected when extended

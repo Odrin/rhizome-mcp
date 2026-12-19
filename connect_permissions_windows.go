@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"unicode/utf16"
 	"unsafe"
@@ -22,15 +23,56 @@ func validateWindowsStagingEncryption(attributes uint32) error {
 	return nil
 }
 
-func privateWindowsDescriptor() (*windows.SECURITY_DESCRIPTOR, error) {
+func currentWindowsUserSID() (*windows.SID, error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return nil, err
 	}
-	if user.User.Sid == nil {
+	if user.User.Sid == nil || !user.User.Sid.IsValid() {
 		return nil, errors.New("current user security identifier is unavailable")
 	}
-	return windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + user.User.Sid.String() + ")")
+	return user.User.Sid, nil
+}
+
+func privateWindowsDescriptor() (*windows.SECURITY_DESCRIPTOR, error) {
+	user, err := currentWindowsUserSID()
+	if err != nil {
+		return nil, err
+	}
+	return windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + user.String() + ")")
+}
+
+func validateWindowsPrivateConfigDACL(descriptor *windows.SECURITY_DESCRIPTOR, user *windows.SID) error {
+	if descriptor == nil || user == nil || !user.IsValid() {
+		return errors.New("config security descriptor or current user is unavailable")
+	}
+	owner, _, err := descriptor.Owner()
+	if err != nil {
+		return err
+	}
+	if owner == nil || !owner.IsValid() || !owner.Equals(user) {
+		return errors.New("config must be owned by the current user for private staging")
+	}
+	control, _, err := descriptor.Control()
+	if err != nil {
+		return err
+	}
+	if control&windows.SE_DACL_PRESENT == 0 || control&windows.SE_DACL_PROTECTED == 0 {
+		return errors.New("config DACL must be protected from inheritance for private staging")
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		return err
+	}
+	if dacl == nil {
+		return errors.New("config DACL must not be null for private staging")
+	}
+	err = validateWindowsDACL(descriptor, dacl, []*windows.SID{user}, ^windows.ACCESS_MASK(0), false)
+	runtime.KeepAlive(descriptor)
+	if err != nil {
+		return fmt.Errorf("config DACL is not private: %w", err)
+	}
+	return nil
 }
 
 func setNewConfigSecurity(temp *os.File) error {
@@ -110,6 +152,13 @@ func captureConfigSecurity(file *os.File) (configSecurity, error) {
 	}
 	if dacl == nil || originalOwner == nil || originalGroup == nil {
 		return configSecurity{}, errors.New("config owner, group or DACL is unavailable")
+	}
+	user, err := currentWindowsUserSID()
+	if err != nil {
+		return configSecurity{}, err
+	}
+	if err := validateWindowsPrivateConfigDACL(descriptor, user); err != nil {
+		return configSecurity{}, err
 	}
 
 	restore := func(temp *os.File) error {

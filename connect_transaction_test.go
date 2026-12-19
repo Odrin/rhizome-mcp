@@ -186,6 +186,7 @@ func TestConfigTransactionDetectsSourceChanges(t *testing.T) {
 	if err := os.WriteFile(target, []byte("original"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	setTestConfigPrivate(t, target)
 	dir := testConfigDirectory(t, path)
 	source, err := dir.openSource(name)
 	if err != nil {
@@ -290,6 +291,7 @@ func TestConfigTransactionReadersNeverSeePartialJSON(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"mcpServers":{"rhizome-mcp":{"command":"value-initial"}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	setTestConfigPrivate(t, path)
 	config := func(value string) map[string]interface{} {
 		return map[string]interface{}{"mcpServers": map[string]interface{}{"rhizome-mcp": map[string]interface{}{"command": value}}}
 	}

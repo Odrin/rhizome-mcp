@@ -315,9 +315,12 @@ func verifyWindowsDirectorySecurity(handle windows.Handle, dangerous windows.ACC
 	if !trustedOwner {
 		return errors.New("config directory is not owned by a trusted user or system principal")
 	}
-	err = validateWindowsDirectoryDACL(descriptor, dacl, trusted, dangerous)
+	err = validateWindowsDACL(descriptor, dacl, trusted, dangerous, true)
 	runtime.KeepAlive(descriptor)
-	return err
+	if err != nil {
+		return fmt.Errorf("config directory DACL: %w", err)
+	}
+	return nil
 }
 
 func trustedWindowsDirectorySIDs() ([]*windows.SID, error) {
@@ -343,56 +346,56 @@ func trustedWindowsDirectorySIDs() ([]*windows.SID, error) {
 	return []*windows.SID{user.User.Sid, system, admin, installer}, nil
 }
 
-func validateWindowsDirectoryDACL(descriptor *windows.SECURITY_DESCRIPTOR, dacl *windows.ACL, trusted []*windows.SID, dangerous windows.ACCESS_MASK) error {
+func validateWindowsDACL(descriptor *windows.SECURITY_DESCRIPTOR, dacl *windows.ACL, trusted []*windows.SID, dangerous windows.ACCESS_MASK, ignoreInheritOnly bool) error {
 	sidOffset := unsafe.Offsetof(windows.ACCESS_ALLOWED_ACE{}.SidStart)
 	descriptorStart := uintptr(unsafe.Pointer(descriptor))
 	descriptorSize := int(descriptor.Length())
 	aclStart := uintptr(unsafe.Pointer(dacl))
 	if descriptorSize < 8 || aclStart < descriptorStart || aclStart-descriptorStart > uintptr(descriptorSize-8) {
-		return errors.New("config directory DACL is outside its security descriptor")
+		return errors.New("DACL is outside its security descriptor")
 	}
 	header := unsafe.Slice((*byte)(unsafe.Pointer(dacl)), 8)
 	aclSize := int(binary.LittleEndian.Uint16(header[2:4]))
 	if aclSize < len(header) || aclSize > descriptorSize-int(aclStart-descriptorStart) {
-		return errors.New("config directory DACL has invalid bounds")
+		return errors.New("DACL has invalid bounds")
 	}
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(dacl, i, &ace); err != nil {
-			return fmt.Errorf("invalid config directory ACE: %w", err)
+			return fmt.Errorf("invalid ACE: %w", err)
 		}
 		if ace == nil {
-			return errors.New("config directory contains a null ACE")
+			return errors.New("DACL contains a null ACE")
 		}
 		aceStart := uintptr(unsafe.Pointer(ace))
 		if aceStart < aclStart || aceStart-aclStart > uintptr(aclSize-4) {
-			return errors.New("config directory ACE is outside its DACL")
+			return errors.New("ACE is outside its DACL")
 		}
 		available := aclSize - int(aceStart-aclStart)
 		if int(ace.Header.AceSize) > available || ace.Header.AceSize < uint16(sidOffset)+8 {
-			return errors.New("config directory ACE has invalid bounds")
+			return errors.New("ACE has invalid bounds")
 		}
 		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE && ace.Header.AceType != windows.ACCESS_DENIED_ACE_TYPE {
-			return errors.New("config directory contains unsupported, conditional or object ACE")
+			return errors.New("DACL contains unsupported, conditional or object ACE")
 		}
 		sidPointer := unsafe.Add(unsafe.Pointer(ace), sidOffset)
 		sidBytes := unsafe.Slice((*byte)(sidPointer), int(ace.Header.AceSize)-int(sidOffset))
 		sidLength := 8 + int(sidBytes[1])*4
 		if sidLength > len(sidBytes) {
-			return errors.New("config directory ACE SID has invalid bounds")
+			return errors.New("ACE SID has invalid bounds")
 		}
 		sid := (*windows.SID)(sidPointer)
 		if !sid.IsValid() {
-			return errors.New("config directory contains an invalid SID")
+			return errors.New("DACL contains an invalid SID")
 		}
 		sidLen := sid.Len()
 		if sidLen != sidLength {
-			return errors.New("config directory ACE SID has invalid bounds")
+			return errors.New("ACE SID has invalid bounds")
 		}
 		if ace.Header.AceType == windows.ACCESS_DENIED_ACE_TYPE {
 			continue
 		}
-		if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
+		if ignoreInheritOnly && ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
 			continue
 		}
 		trustedSID := false
@@ -409,7 +412,7 @@ func validateWindowsDirectoryDACL(descriptor *windows.SECURITY_DESCRIPTOR, dacl 
 			continue
 		}
 		if ace.Mask&dangerous != 0 {
-			return errors.New("config directory grants unsafe rights to an untrusted SID")
+			return errors.New("DACL grants unsafe rights to an untrusted SID")
 		}
 	}
 	return nil
@@ -505,6 +508,10 @@ func (dir *configDirectory) sourceMatches(name string, source *os.File) error {
 }
 
 func (dir *configDirectory) createStage(existing bool) (*configStage, error) {
+	user, err := currentWindowsUserSID()
+	if err != nil {
+		return nil, err
+	}
 	for range 10 {
 		path, err := newConfigTempPath(".")
 		if err != nil {
@@ -514,7 +521,7 @@ func (dir *configDirectory) createStage(existing bool) (*configStage, error) {
 		if err := validateWindowsLeaf(name); err != nil {
 			continue
 		}
-		descriptor, err := windows.SecurityDescriptorFromString("D:P")
+		descriptor, err := windows.SecurityDescriptorFromString("O:" + user.String() + "D:P")
 		if err != nil {
 			return nil, err
 		}
@@ -576,13 +583,24 @@ func verifyWindowsInitialStage(handle windows.Handle, existing bool) error {
 			return err
 		}
 	}
-	const identity = windows.DACL_SECURITY_INFORMATION
+	const identity = windows.OWNER_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION
 	descriptor, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, identity)
 	if err != nil {
 		return err
 	}
 	if descriptor == nil {
 		return errors.New("temporary config security descriptor is unavailable")
+	}
+	user, err := currentWindowsUserSID()
+	if err != nil {
+		return err
+	}
+	owner, _, err := descriptor.Owner()
+	if err != nil {
+		return err
+	}
+	if owner == nil || !owner.IsValid() || !owner.Equals(user) {
+		return errors.New("temporary config is not owned by the current user")
 	}
 	control, _, err := descriptor.Control()
 	if err != nil {

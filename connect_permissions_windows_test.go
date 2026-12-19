@@ -3,14 +3,18 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -77,7 +81,7 @@ func TestWindowsDirectoryDACLRejectsUntrustedMutation(t *testing.T) {
 		}
 		const mutationRights = windows.GENERIC_ALL | windows.GENERIC_WRITE | windows.DELETE |
 			windows.WRITE_DAC | windows.WRITE_OWNER | 0x2 | 0x4 | 0x40
-		err = validateWindowsDirectoryDACL(descriptor, dacl, trusted, mutationRights)
+		err = validateWindowsDACL(descriptor, dacl, trusted, mutationRights, true)
 		if (err != nil) != tc.wantErr {
 			t.Errorf("%s: error = %v, wantErr %v", tc.sddl, err, tc.wantErr)
 		}
@@ -106,11 +110,82 @@ func TestWindowsAncestorDACLRejectsUntrustedSecurityChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 		const securityRights = windows.GENERIC_ALL | windows.DELETE | windows.WRITE_DAC | windows.WRITE_OWNER | 0x40
-		err = validateWindowsDirectoryDACL(descriptor, dacl, trusted, securityRights)
+		err = validateWindowsDACL(descriptor, dacl, trusted, securityRights, true)
 		if (err != nil) != tc.wantErr {
 			t.Errorf("%s: error = %v, wantErr %v", tc.sddl, err, tc.wantErr)
 		}
 	}
+}
+
+func TestWindowsPrivateConfigDACL(t *testing.T) {
+	user, err := currentWindowsUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	userSID := user.String()
+	otherSID := "SY"
+	if user.IsWellKnown(windows.WinLocalSystemSid) {
+		otherSID = "BA"
+	}
+	for _, tc := range []struct {
+		name    string
+		sddl    string
+		wantErr bool
+	}{
+		{"owner only", "O:" + userSID + "D:P(A;;FA;;;" + userSID + ")", false},
+		{"owner rights", "O:" + userSID + "D:P(A;;FA;;;OW)", false},
+		{"deny everyone", "O:" + userSID + "D:P(D;;FA;;;WD)(A;;FA;;;" + userSID + ")", false},
+		{"everyone read", "O:" + userSID + "D:P(A;;FA;;;" + userSID + ")(A;;FR;;;WD)", true},
+		{"other privileged access", "O:" + userSID + "D:P(A;;FA;;;" + userSID + ")(A;;FA;;;" + otherSID + ")", true},
+		{"inherit-only grant", "O:" + userSID + "D:P(A;;FA;;;" + userSID + ")(A;IO;FR;;;WD)", true},
+		{"unprotected", "O:" + userSID + "D:(A;;FA;;;" + userSID + ")", true},
+		{"other owner", "O:" + otherSID + "D:P(A;;FA;;;" + userSID + ")", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			descriptor, err := windows.SecurityDescriptorFromString(tc.sddl)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = validateWindowsPrivateConfigDACL(descriptor, user)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func setWindowsTestConfigDACL(t *testing.T, path, sddl string, protected bool) {
+	t.Helper()
+	user, err := currentWindowsUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags := windows.SECURITY_INFORMATION(windows.OWNER_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION)
+	if protected {
+		flags |= windows.PROTECTED_DACL_SECURITY_INFORMATION
+	} else {
+		flags |= windows.UNPROTECTED_DACL_SECURITY_INFORMATION
+	}
+	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, flags, user, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setTestConfigPrivate(t *testing.T, path string) {
+	t.Helper()
+	user, err := currentWindowsUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setWindowsTestConfigDACL(t, path, "D:P(A;;FA;;;"+user.String()+")", true)
 }
 
 func TestWindowsConfigPathSupportsNativeAndSlashForms(t *testing.T) {
@@ -148,22 +223,11 @@ func TestConnectConfigPreservesWindowsACL(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"mcpServers":{}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	user, err := currentWindowsUserSID()
 	if err != nil {
 		t.Fatal(err)
 	}
-	descriptor, err := windows.SecurityDescriptorFromString("D:P(D;;FR;;;AN)(A;;FA;;;" + user.User.Sid.String() + ")")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dacl, _, err := descriptor.DACL()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
-		t.Fatal(err)
-	}
+	setWindowsTestConfigDACL(t, path, "D:P(D;;FR;;;AN)(A;;FA;;;"+user.String()+")", true)
 	const identity = windows.OWNER_SECURITY_INFORMATION | windows.GROUP_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION
 	before, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, identity)
 	if err != nil {
@@ -183,27 +247,43 @@ func TestConnectConfigPreservesWindowsACL(t *testing.T) {
 	}
 }
 
-func TestConnectConfigPreservesInheritedWindowsACL(t *testing.T) {
+func TestConnectConfigRejectsInheritedWindowsACL(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")
-	if err := os.WriteFile(path, []byte(`{"mcpServers":{}}`), 0o600); err != nil {
+	original := []byte(`{"mcpServers":{}}`)
+	if err := os.WriteFile(path, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	user, err := currentWindowsUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setWindowsTestConfigDACL(t, path, "D:(A;;FA;;;"+user.String()+")", false)
 	const identity = windows.OWNER_SECURITY_INFORMATION | windows.GROUP_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION
 	before, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, identity)
 	if err != nil {
 		t.Fatal(err)
 	}
 	config := map[string]interface{}{"mcpServers": map[string]interface{}{"rhizome-mcp": map[string]interface{}{"command": "rhizome-mcp"}}}
-	if err := mergeAndWriteJSONConfig(path, config, "mcpServers", "rhizome-mcp"); err != nil {
+	err = mergeAndWriteJSONConfig(path, config, "mcpServers", "rhizome-mcp")
+	if err != nil {
 		skipUnavailableWindowsAudit(t, err)
-		t.Fatal(err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "config DACL must be protected from inheritance") {
+		t.Fatalf("expected unprotected DACL refusal, got %v", err)
 	}
 	after, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, identity)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if before.String() == "" || after.String() != before.String() {
-		t.Fatalf("inherited security changed: %q != %q", before, after)
+		t.Fatalf("refusal changed security: %q != %q", before, after)
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, original) {
+		t.Fatalf("refusal changed config: %q, %v", data, err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("refusal created staging files: %v, %v", entries, err)
 	}
 }
 
@@ -275,6 +355,133 @@ func TestWindowsPrivateStagingCleanup(t *testing.T) {
 	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("staging file remains after cleanup: %v", err)
+	}
+}
+
+func TestWindowsCrashLeavesPrivateStaging(t *testing.T) {
+	const childEnv = "RHIZOME_TEST_WINDOWS_CRASH_DIR"
+	if dirPath := os.Getenv(childEnv); dirPath != "" {
+		enabled, err := enableWindowsAuditPrivilege()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !enabled {
+			if os.Getenv("CI") != "" {
+				t.Fatal("CI must provide SeSecurityPrivilege to verify crash staging")
+			}
+			if _, err := fmt.Fprintln(os.Stdout, "SKIP:Windows security privilege is unavailable"); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		dir, err := openConfigDirectory(dirPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source, err := dir.openSource("config.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		security, err := captureConfigSecurity(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stage, err := dir.createStage(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stage.file.WriteString("staged secret"); err != nil {
+			t.Fatal(err)
+		}
+		if err := security.restore(stage.file); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fmt.Fprintln(os.Stdout, "READY:"+stage.fileName); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Minute)
+		t.Fatal("parent did not terminate crash test subprocess")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	original := []byte(`{"mcpServers":{}}`)
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setTestConfigPrivate(t, path)
+	const identity = windows.OWNER_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION
+	expected, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, executable, "-test.run=^TestWindowsCrashLeavesPrivateStaging$")
+	cmd.Env = append(os.Environ(), childEnv+"="+dir)
+	cmd.Stderr = os.Stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				t.Errorf("terminate crash test subprocess: %v", err)
+			}
+			if err := cmd.Wait(); err == nil {
+				t.Error("terminated subprocess exited successfully")
+			}
+		}
+	}()
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read crash test readiness: %v; output=%q", err, line)
+	}
+	line = strings.TrimSpace(line)
+	if strings.HasPrefix(line, "SKIP:") {
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("crash test subprocess: %v", err)
+		}
+		t.Skip(strings.TrimPrefix(line, "SKIP:"))
+	}
+	name := strings.TrimPrefix(line, "READY:")
+	if !strings.HasPrefix(line, "READY:") || filepath.Base(name) != name || !strings.HasPrefix(name, ".rhizome-config-") {
+		t.Fatalf("unexpected crash test readiness %q", line)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("terminated subprocess exited successfully")
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, original) {
+		t.Fatalf("crash changed original config: %q, %v", data, err)
+	}
+	stagePath := filepath.Join(dir, name)
+	if data, err := os.ReadFile(stagePath); err != nil || string(data) != "staged secret" {
+		t.Fatalf("crash staging contents: %q, %v", data, err)
+	}
+	actual, err := windows.GetNamedSecurityInfo(stagePath, windows.SE_FILE_OBJECT, identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := currentWindowsUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateWindowsPrivateConfigDACL(actual, user); err != nil {
+		t.Fatalf("crash staging is not private: %v", err)
+	}
+	if actual.String() != expected.String() {
+		t.Fatalf("crash staging security = %q, want %q", actual, expected)
 	}
 }
 
@@ -444,6 +651,7 @@ func TestWindowsPrivilegedExistingConfigUpdate(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"mcpServers":{}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	setTestConfigPrivate(t, path)
 	const identity = windows.OWNER_SECURITY_INFORMATION | windows.GROUP_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION
 	before, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, identity)
 	if err != nil {
@@ -482,6 +690,45 @@ func TestWindowsPrivilegedExistingConfigUpdate(t *testing.T) {
 	if afterData, err := os.ReadFile(path); err != nil || !bytes.Equal(afterData, data) {
 		t.Fatalf("audit refusal changed config: %q, %v", afterData, err)
 	}
+	for _, tc := range []struct {
+		name      string
+		sddl      string
+		protected bool
+		want      string
+	}{
+		{"shared", "D:P(A;;FA;;;" + currentUserSID(t) + ")(A;;FR;;;WD)", true, "config DACL is not private"},
+		{"unprotected", "D:(A;;FA;;;" + currentUserSID(t) + ")", false, "config DACL must be protected from inheritance"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.json")
+			original := []byte(`{"mcpServers":{}}`)
+			if err := os.WriteFile(path, original, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			setWindowsTestConfigDACL(t, path, tc.sddl, tc.protected)
+			err := mergeAndWriteJSONConfig(path, config, "mcpServers", "rhizome-mcp")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected private staging refusal, got %v", err)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+				t.Fatalf("refusal changed config: %q, %v", got, err)
+			}
+			entries, err := os.ReadDir(dir)
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("refusal created staging files: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
+func currentUserSID(t *testing.T) string {
+	t.Helper()
+	user, err := currentWindowsUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return user.String()
 }
 
 func enableWindowsAuditPrivilege() (enabled bool, resultErr error) {
