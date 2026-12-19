@@ -199,7 +199,7 @@ func releaseClaimedReviewRequest(ctx context.Context, tx Executor, attemptID str
 	// become stale*. A stale one is resolved as superseded instead, so the
 	// next reviewer is never handed a request that can only fail at finish
 	// (ISSUE-188).
-	stale, err := reviewTargetStale(ctx, tx, request.IssueID, request.TargetIssueVersion, request.TargetEventID)
+	stale, err := reviewTargetStale(ctx, tx, request.IssueID, request.TargetIssueVersion, request.TargetEventID, request.ID)
 	if err != nil {
 		return err
 	}
@@ -499,6 +499,7 @@ func (repository *AttemptRepository) ExpireAttempts(ctx context.Context, command
 	}
 	now := command.OccurredAt.UTC()
 	var result ports.ExpireAttemptsResult
+	var corruptions []error
 	// The count accumulator lives inside the callback, not in the result
 	// variable captured from the enclosing scope: DB.Write retries this
 	// whole callback from scratch on SQLite BUSY/LOCKED (see
@@ -506,6 +507,7 @@ func (repository *AttemptRepository) ExpireAttempts(ctx context.Context, command
 	// outside it would double-count across a retried attempt.
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.ExpireAttemptsResult{}
+		corruptions = nil
 		rows, err := tx.QueryContext(ctx, `SELECT id FROM work_attempts
 			WHERE status = 'active' AND lease_expires_at <= ? ORDER BY id ASC`, formatStorageTime(now))
 		if err != nil {
@@ -529,8 +531,21 @@ func (repository *AttemptRepository) ExpireAttempts(ctx context.Context, command
 		}
 		var expiredCount int
 		for _, id := range attemptIDs {
+			if _, err := tx.ExecContext(ctx, `SAVEPOINT expire_attempt`); err != nil {
+				return err
+			}
 			expired, err := expireAttempt(ctx, tx, id, now)
 			if err != nil {
+				if !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+					return err
+				}
+				if _, rollbackErr := tx.ExecContext(ctx, `ROLLBACK TO expire_attempt`); rollbackErr != nil {
+					return rollbackErr
+				}
+				corruptions = append(corruptions, fmt.Errorf("expire attempt %s: %w", id, err))
+				expired = false
+			}
+			if _, err := tx.ExecContext(ctx, `RELEASE expire_attempt`); err != nil {
 				return err
 			}
 			if expired {
@@ -543,7 +558,7 @@ func (repository *AttemptRepository) ExpireAttempts(ctx context.Context, command
 	if err != nil {
 		return ports.ExpireAttemptsResult{}, err
 	}
-	return result, nil
+	return result, errors.Join(corruptions...)
 }
 
 // ListActiveAttempts returns a bounded, project-wide projection of currently
@@ -1350,7 +1365,7 @@ func (repository *AttemptRepository) FinishAttempt(ctx context.Context, command 
 				// own inlined copy, so the two answers could differ -- and
 				// did, once a priority-only update stopped counting as
 				// staleness everywhere except here (ISSUE-229).
-				stale, err := reviewTargetStale(ctx, tx, issue.ID, reviewRequest.TargetIssueVersion, reviewRequest.TargetEventID)
+				stale, err := reviewTargetStale(ctx, tx, issue.ID, reviewRequest.TargetIssueVersion, reviewRequest.TargetEventID, reviewRequest.ID)
 				if err != nil {
 					return err
 				}
@@ -1697,7 +1712,7 @@ func bindOpenReviewRequestForAttempt(ctx context.Context, tx Executor, issueID, 
 	// it anyway would spend a reviewer on work that can only fail at finish,
 	// and superseding it here would let the unbound attempt approve the issue
 	// with no request at all (ISSUE-188).
-	stale, err := reviewTargetStale(ctx, tx, issueID, request.TargetIssueVersion, request.TargetEventID)
+	stale, err := reviewTargetStale(ctx, tx, issueID, request.TargetIssueVersion, request.TargetEventID, request.ID)
 	if err != nil {
 		return err
 	}

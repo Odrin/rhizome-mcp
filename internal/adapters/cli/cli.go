@@ -1335,7 +1335,7 @@ func (c *CLI) writeBoardTable(result domain.BoardResult) error {
 	builder.WriteString("id\tissue\tattempt_id\tkind\tdisplay_value\n")
 	for _, reservation := range result.ActiveReservations {
 		builder.WriteString(fmt.Sprintf("%s\t%s\t%s\t%s\t%s\n",
-			reservation.ID, reservationIssueDisplayIDByAttempt[reservation.AttemptID], reservation.AttemptID, reservation.Kind, escapeTableValue(reservation.DisplayValue)))
+			reservation.ID, boardReservationIssueDisplayID(result.IssueDisplayIDs, reservationIssueDisplayIDByAttempt, reservation), reservation.AttemptID, reservation.Kind, escapeTableValue(reservation.DisplayValue)))
 	}
 	if result.Truncation.ActiveReservations {
 		builder.WriteString(fmt.Sprintf("truncated\ttrue\t(first %d shown)\n", domain.MaxBoardCollectionLimit))
@@ -1769,6 +1769,13 @@ type BoardGraph struct {
 	RetainedNodeCount int                 `json:"retained_node_count"`
 }
 
+func boardReservationIssueDisplayID(byIssue, byAttempt map[string]string, reservation domain.Reservation) string {
+	if displayID := byIssue[reservation.IssueID]; displayID != "" {
+		return displayID
+	}
+	return byAttempt[reservation.AttemptID]
+}
+
 func boardResponseFromDomain(result domain.BoardResult) BoardResponse {
 	counts := make([]BoardStatusCount, len(result.StatusCounts))
 	for index, item := range result.StatusCounts {
@@ -1790,7 +1797,7 @@ func boardResponseFromDomain(result domain.BoardResult) BoardResponse {
 	reservations := make([]BoardReservation, len(result.ActiveReservations))
 	for index, item := range result.ActiveReservations {
 		reservations[index] = BoardReservation{
-			ID: item.ID, IssueID: item.IssueID, IssueDisplayID: issueDisplayIDByAttempt[item.AttemptID],
+			ID: item.ID, IssueID: item.IssueID, IssueDisplayID: boardReservationIssueDisplayID(result.IssueDisplayIDs, issueDisplayIDByAttempt, item),
 			AttemptID: item.AttemptID, Kind: string(item.Kind), DisplayValue: item.DisplayValue,
 		}
 	}

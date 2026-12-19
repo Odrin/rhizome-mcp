@@ -1981,6 +1981,72 @@ func TestAttemptClaimRenewExpiryAndTakeover(t *testing.T) {
 	}
 }
 
+func TestExpireAttemptsIsolatesCorruptReviewFromHealthyLease(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "expiry-isolates-corrupt-review")
+	defer fixture.close()
+	_, review, _, requestID := claimedReviewFixture(t, fixture, "corrupt review")
+	issue := createAttemptIssue(t, fixture, "healthy work", domain.StatusReady)
+	work, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{
+		IssueID: issue.ID, Resources: []domain.Resource{{Kind: domain.ResourceKindFile, Path: "healthy.go"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE review_targets SET artifact_ids_json = '[null]' WHERE id = (SELECT target_id FROM review_requests WHERE id = ?)`, requestID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fixture.clock.Advance(time.Duration(domain.DefaultLeaseSeconds) * time.Second)
+	result, err := fixture.attempts.ExpireAttempts(fixture.ctx)
+	if !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) || result.ExpiredAttemptCount != 1 {
+		t.Errorf("ExpireAttempts() = %+v, %v; want one expiry and STORAGE_CORRUPT", result, err)
+	}
+	var reviewStatus, workStatus, reservationStatus string
+	if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		return query.QueryRowContext(ctx, `SELECT (SELECT status FROM work_attempts WHERE id = ?),
+			(SELECT status FROM work_attempts WHERE id = ?), (SELECT status FROM resource_reservations WHERE attempt_id = ?)`,
+			review.Attempt.ID, work.Attempt.ID, work.Attempt.ID).Scan(&reviewStatus, &workStatus, &reservationStatus)
+	}); err != nil || reviewStatus != "active" || workStatus != "expired" || reservationStatus != "released" {
+		t.Fatalf("review=%q work=%q reservation=%q error=%v", reviewStatus, workStatus, reservationStatus, err)
+	}
+	repeated, err := fixture.attempts.ExpireAttempts(fixture.ctx)
+	if !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) || repeated.ExpiredAttemptCount != 0 {
+		t.Errorf("repeated ExpireAttempts() = %+v, %v; want zero expiries and STORAGE_CORRUPT", repeated, err)
+	}
+}
+
+func TestExpireAttemptsRollsBackSweepOnOtherStorageErrors(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "expiry-rolls-back-storage-error")
+	defer fixture.close()
+	for _, title := range []string{"first work", "second work"} {
+		issue := createAttemptIssue(t, fixture, title, domain.StatusReady)
+		if _, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `CREATE TRIGGER fail_second_expiry BEFORE UPDATE OF status ON work_attempts
+			WHEN NEW.status = 'expired' AND (SELECT sequence_no FROM issues WHERE id = NEW.issue_id) = 2
+			BEGIN SELECT RAISE(ABORT, 'injected expiry failure'); END`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fixture.clock.Advance(time.Duration(domain.DefaultLeaseSeconds) * time.Second)
+	result, err := fixture.attempts.ExpireAttempts(fixture.ctx)
+	if err == nil || result.ExpiredAttemptCount != 0 {
+		t.Fatalf("ExpireAttempts() = %+v, %v; want zero expiries and a storage error", result, err)
+	}
+	var active int
+	if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		return query.QueryRowContext(ctx, `SELECT count(*) FROM work_attempts WHERE status = 'active'`).Scan(&active)
+	}); err != nil || active != 2 {
+		t.Fatalf("active attempts = %d, error = %v; want 2", active, err)
+	}
+}
+
 func TestExpireAttemptsCleansAllIssuesAtBoundaryAndPreservesState(t *testing.T) {
 	fixture := newAttemptTestFixture(t, "cleanup")
 	defer fixture.close()

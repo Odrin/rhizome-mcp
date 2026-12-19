@@ -170,8 +170,22 @@ func (service *BoardService) GetBoard(ctx context.Context) (domain.BoardResult, 
 		reviewRequests[index] = item.Request
 	}
 	issueDisplayIDs := make(map[string]string)
+	issueIDs := make([]string, 0, len(reviewRequests)+len(activeReservations))
+	seenIssueIDs := make(map[string]struct{}, cap(issueIDs))
+	addIssueID := func(issueID string) {
+		if _, exists := seenIssueIDs[issueID]; !exists {
+			seenIssueIDs[issueID] = struct{}{}
+			issueIDs = append(issueIDs, issueID)
+		}
+	}
 	for _, request := range reviewRequests {
-		issue, err := service.issueService.GetIssue(ctx, request.IssueID)
+		addIssueID(request.IssueID)
+	}
+	for _, reservation := range activeReservations {
+		addIssueID(reservation.IssueID)
+	}
+	for _, issueID := range issueIDs {
+		issue, err := service.issueService.GetIssue(ctx, issueID)
 		if err != nil {
 			return domain.BoardResult{}, err
 		}
@@ -184,7 +198,7 @@ func (service *BoardService) GetBoard(ctx context.Context) (domain.BoardResult, 
 			displayID = identifier.Value
 		}
 		if displayID != "" {
-			issueDisplayIDs[request.IssueID] = displayID
+			issueDisplayIDs[issueID] = displayID
 		}
 	}
 

@@ -68,9 +68,8 @@ type AttemptGateProgress struct {
 //
 // ActiveReservations is grouped under ActiveAttempts by AttemptID at the
 // view layer rather than carrying its own owner/session/lease-expiry
-// projection: every active reservation's owning attempt is, by definition,
-// active, so it always has a matching ActiveAttemptSummary row to join
-// against (ISSUE-181).
+// projection. Its owning attempt is active but can fall outside the bounded
+// ActiveAttempts page.
 //
 // Truncation reports which bounded collections were cut at
 // MaxBoardCollectionLimit. Each flag means "first MaxBoardCollectionLimit

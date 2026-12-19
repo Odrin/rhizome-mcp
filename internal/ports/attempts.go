@@ -126,6 +126,9 @@ type AttemptRepository interface {
 	LookupFinishedAttempt(context.Context, string, []byte) (FinishAttemptResult, bool, error)
 	FinishAttempt(context.Context, FinishAttemptCommand) (FinishAttemptResult, error)
 	ForceReleaseAttempt(context.Context, ForceReleaseAttemptCommand) (ForceReleaseAttemptResult, error)
+	// ExpireAttempts may commit healthy expirations and return their count with
+	// a storage-corruption error identifying attempts that could not expire.
+	// Other errors roll back the sweep and return a zero count.
 	ExpireAttempts(context.Context, ExpireAttemptsCommand) (ExpireAttemptsResult, error)
 	ListActiveAttempts(context.Context, ListActiveAttemptsCommand) (domain.ActiveAttemptList, error)
 	// SubmitGateEvidence is a lease-authenticated, idempotent upsert (ISSUE-171):

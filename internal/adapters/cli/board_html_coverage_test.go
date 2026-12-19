@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -136,13 +138,29 @@ func TestRenderBoardHTMLCoverage(t *testing.T) {
 func TestBoardRendersReservationsForAttemptsOutsideBound(t *testing.T) {
 	now := time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC)
 	result := domain.BoardResult{
-		GeneratedAt:    now,
-		ActiveAttempts: []domain.ActiveAttemptSummary{{AttemptID: "visible-attempt", IssueID: "visible-issue"}},
+		GeneratedAt:     now,
+		ActiveAttempts:  []domain.ActiveAttemptSummary{{AttemptID: "visible-attempt", IssueID: "visible-issue", IssueDisplayID: "ISSUE-1"}},
+		IssueDisplayIDs: map[string]string{"other-issue": "ISSUE-2"},
 		ActiveReservations: []domain.Reservation{
-			{AttemptID: "other-attempt", IssueID: "other-issue", Kind: domain.ResourceKindFile, DisplayValue: "outside/<script>.go"},
+			{ID: "outside-reservation", AttemptID: "other-attempt", IssueID: "other-issue", Kind: domain.ResourceKindFile, DisplayValue: "outside/<script>.go"},
 			{AttemptID: "other-attempt", IssueID: "other-issue", Kind: domain.ResourceKindGlob, DisplayValue: "outside/**"},
 			{AttemptID: "visible-attempt", IssueID: "visible-issue", Kind: domain.ResourceKindFile, DisplayValue: "visible.go"},
 		},
+	}
+	response := boardResponseFromDomain(result)
+	if response.ActiveReservations[0].IssueDisplayID != "ISSUE-2" || response.ActiveReservations[2].IssueDisplayID != "ISSUE-1" {
+		t.Errorf("reservation issue display IDs = %+v", response.ActiveReservations)
+	}
+	jsonOutput, err := json.Marshal(response)
+	if err != nil || !strings.Contains(string(jsonOutput), `"issue_display_id":"ISSUE-2"`) {
+		t.Errorf("JSON omits issue display ID: %s, error = %v", jsonOutput, err)
+	}
+	var output bytes.Buffer
+	if err := New(Services{}, &output, nil, nil, nil).writeBoardTable(result); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "outside-reservation\tISSUE-2\tother-attempt") {
+		t.Errorf("table omits issue display ID for reservation outside attempt page: %s", output.String())
 	}
 	for name, render := range map[string]func(domain.BoardResult) (string, error){"static": renderBoardHTML, "served": renderServedBoardHTML} {
 		t.Run(name, func(t *testing.T) {

@@ -154,6 +154,26 @@ func TestBoardServiceMapsReviewIssueOutsidePlanningGraph(t *testing.T) {
 	}
 }
 
+func TestBoardServiceMapsReservationIssueOutsideAttemptPage(t *testing.T) {
+	now := time.Date(2026, 8, 7, 13, 14, 15, 0, time.UTC)
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FB0"
+	issueRepo := &boardRecordingIssueRepository{getResult: map[string]domain.Issue{
+		issueID: {ID: issueID, DisplayID: "ISSUE-367", SequenceNo: 367},
+	}}
+	reservationRepo := &boardRecordingReservationRepository{listResult: domain.ReservationList{Items: []domain.Reservation{{
+		IssueID: issueID, AttemptID: "outside-page", Status: domain.ReservationStatusActive,
+	}}}}
+	issueService, attempts, reservations, reviews, graph, source := newBoardServiceDependenciesWithRepos(t, issueRepo, &boardRecordingAttemptRepository{}, reservationRepo, &boardRecordingReviewRepository{}, &boardRecordingGraphRepository{}, now)
+	service, err := NewBoardService(issueService, attempts, reservations, reviews, graph, &stubGateSummaryService{}, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.GetBoard(context.Background())
+	if err != nil || result.IssueDisplayIDs[issueID] != "ISSUE-367" {
+		t.Fatalf("reservation display IDs = %v, error = %v", result.IssueDisplayIDs, err)
+	}
+}
+
 func TestBoardServiceMapsReviewIssueSequenceWhenDisplayIDIsMissing(t *testing.T) {
 	now := time.Date(2026, 8, 7, 13, 14, 15, 0, time.UTC)
 	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FB1"

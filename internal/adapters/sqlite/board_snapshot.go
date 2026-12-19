@@ -279,7 +279,7 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 		if err != nil {
 			return err
 		}
-		issueDisplayIDs, err := loadBoardReviewIssueDisplayIDs(ctx, query, reviewRequests)
+		issueDisplayIDs, err := loadBoardIssueDisplayIDs(ctx, query, reviewRequests, activeReservations)
 		if err != nil {
 			return err
 		}
@@ -577,20 +577,24 @@ func loadOpenReviewRequestsSnapshot(ctx context.Context, query Queryer, limit in
 	return items, hasMore, nil
 }
 
-func loadBoardReviewIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests []domain.ReviewRequest) (map[string]string, error) {
+func loadBoardIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests []domain.ReviewRequest, reservations []domain.Reservation) (map[string]string, error) {
 	mapping := make(map[string]string)
-	if len(reviewRequests) == 0 {
-		return mapping, nil
-	}
-
-	issueIDs := make([]string, 0, len(reviewRequests))
-	seen := make(map[string]struct{}, len(reviewRequests))
-	for _, request := range reviewRequests {
-		if _, exists := seen[request.IssueID]; exists {
-			continue
+	issueIDs := make([]string, 0, len(reviewRequests)+len(reservations))
+	seen := make(map[string]struct{}, cap(issueIDs))
+	addIssue := func(id string) {
+		if _, exists := seen[id]; !exists {
+			seen[id] = struct{}{}
+			issueIDs = append(issueIDs, id)
 		}
-		seen[request.IssueID] = struct{}{}
-		issueIDs = append(issueIDs, request.IssueID)
+	}
+	for _, request := range reviewRequests {
+		addIssue(request.IssueID)
+	}
+	for _, reservation := range reservations {
+		addIssue(reservation.IssueID)
+	}
+	if len(issueIDs) == 0 {
+		return mapping, nil
 	}
 
 	args := make([]any, len(issueIDs))

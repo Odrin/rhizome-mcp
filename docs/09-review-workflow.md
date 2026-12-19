@@ -180,6 +180,14 @@ wording, and each one matters:
   marked requests stale the moment they were created whenever the newest event
   happened to be one of the excluded kinds.
 
+A target position beyond the current event log is stale. A retained request
+is also stale if its own `review_requested` event is at or before that
+position: a valid snapshot must predate the request. This catches legacy
+future positions even after the log catches up. Historical imports can omit
+that event or retain its original request ID; without that evidence, a future
+position that the log has already passed cannot be distinguished reliably
+from a valid historical position.
+
 `latest_event_id` itself is unchanged and remains the true unfiltered maximum
 across the log, so it stays usable as a `get_changes` cursor. It is also what
 `finish_attempt`'s change-acknowledgment gate compares against, which is why an

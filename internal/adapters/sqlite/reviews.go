@@ -64,7 +64,7 @@ func NewReviewRepository(db *DB) (*ReviewRepository, error) {
 // Both are asked inside the caller's own write transaction, so a request can
 // neither be born stale (create/replace) nor be handed to a reviewer after it
 // went stale (claim).
-func reviewTargetStale(ctx context.Context, queryer Queryer, issueID string, targetIssueVersion, targetEventID int64) (bool, error) {
+func reviewTargetStale(ctx context.Context, queryer Queryer, issueID string, targetIssueVersion, targetEventID int64, requestID string) (bool, error) {
 	var currentVersion int64
 	var archivedAt sql.NullString
 	if err := queryer.QueryRowContext(ctx, `SELECT version, archived_at FROM issues WHERE id = ?`, issueID).Scan(&currentVersion, &archivedAt); err != nil {
@@ -74,6 +74,14 @@ func reviewTargetStale(ctx context.Context, queryer Queryer, issueID string, tar
 		return false, err
 	}
 	if archivedAt.Valid {
+		return true, nil
+	}
+	var invalidPosition bool
+	if err := queryer.QueryRowContext(ctx, `SELECT `+invalidReviewTargetPositionSQL("?", "?", "?"),
+		targetEventID, issueID, targetEventID, requestID).Scan(&invalidPosition); err != nil {
+		return false, err
+	}
+	if invalidPosition {
 		return true, nil
 	}
 	changed, err := reviewedWorkChangedSince(ctx, queryer, issueID, targetEventID)
@@ -165,7 +173,7 @@ func (repository *ReviewRepository) CreateReviewRequest(ctx context.Context, com
 				if err != nil {
 					return err
 				}
-				stale, err := reviewTargetStale(ctx, tx, activeRequest.IssueID, activeRequest.TargetIssueVersion, activeRequest.TargetEventID)
+				stale, err := reviewTargetStale(ctx, tx, activeRequest.IssueID, activeRequest.TargetIssueVersion, activeRequest.TargetEventID, activeRequest.ID)
 				if err != nil {
 					return err
 				}
@@ -192,7 +200,7 @@ func (repository *ReviewRepository) CreateReviewRequest(ctx context.Context, com
 		if future {
 			return staleReviewTargetError()
 		}
-		stale, err := reviewTargetStale(ctx, tx, command.IssueID, command.TargetIssueVersion, command.TargetEventID)
+		stale, err := reviewTargetStale(ctx, tx, command.IssueID, command.TargetIssueVersion, command.TargetEventID, "")
 		if err != nil {
 			return err
 		}
@@ -261,7 +269,7 @@ func (repository *ReviewRepository) GetReviewRequest(ctx context.Context, reques
 		if err != nil {
 			return err
 		}
-		stale, err = reviewTargetStale(ctx, queryer, request.IssueID, request.TargetIssueVersion, request.TargetEventID)
+		stale, err = reviewTargetStale(ctx, queryer, request.IssueID, request.TargetIssueVersion, request.TargetEventID, request.ID)
 		return err
 	})
 	if err != nil {
@@ -289,7 +297,7 @@ func (repository *ReviewRepository) ListReviewRequests(ctx context.Context, quer
 	if query.Claimable != nil {
 		where += ` AND (review_requests.status = 'open' AND EXISTS (
 			SELECT 1 FROM issues WHERE issues.id = review_requests.issue_id AND (` +
-			reviewTargetStalenessSQL("review_requests.issue_id", "review_requests.target_issue_version", "review_requests.target_event_id") +
+			reviewTargetStalenessSQL("review_requests.issue_id", "review_requests.target_issue_version", "review_requests.target_event_id", "review_requests.id") +
 			`) = 0)) = ?`
 		args = append(args, *query.Claimable)
 	}
@@ -371,7 +379,7 @@ func batchReviewTargetStaleness(ctx context.Context, queryer Queryer, items []do
 		requests[request.ID] = request
 	}
 	rows, err := queryer.QueryContext(ctx, `WITH page(id, issue_id, target_version, event_id) AS (VALUES `+strings.Join(values, ",")+`)
-		SELECT page.id, issues.id IS NULL, `+reviewTargetStalenessSQL("page.issue_id", "page.target_version", "page.event_id")+`,
+		SELECT page.id, issues.id IS NULL, `+reviewTargetStalenessSQL("page.issue_id", "page.target_version", "page.event_id", "page.id")+`,
 			`+reviewTargetColumnsQualified+`
 		FROM page LEFT JOIN issues ON issues.id = page.issue_id
 		JOIN review_requests ON review_requests.id = page.id
@@ -413,9 +421,17 @@ func batchReviewTargetStaleness(ctx context.Context, queryer Queryer, items []do
 	return nil
 }
 
-func reviewTargetStalenessSQL(issueID, version, eventID string) string {
+func invalidReviewTargetPositionSQL(issueID, eventID, requestID string) string {
+	return `(` + eventID + ` > (SELECT COALESCE(MAX(id), 0) FROM issue_events)
+		OR EXISTS (SELECT 1 FROM issue_events AS requested WHERE requested.issue_id = ` + issueID + `
+			AND requested.event_type = 'review_requested' AND requested.id <= ` + eventID + `
+			AND json_extract(requested.payload, '$.request_id') = ` + requestID + `))`
+}
+
+func reviewTargetStalenessSQL(issueID, version, eventID, requestID string) string {
 	return `CASE
 		WHEN issues.archived_at IS NOT NULL THEN 1
+		WHEN ` + invalidReviewTargetPositionSQL(issueID, eventID, requestID) + ` THEN 1
 		WHEN EXISTS (SELECT 1 FROM issue_events AS event WHERE event.issue_id = ` + issueID + `
 			AND event.id > ` + eventID + ` AND ` + reviewedWorkEventScopeSQL + `
 			AND NOT (` + priorityOnlyIssueUpdateSQL + `)) THEN 1
@@ -610,7 +626,7 @@ func (repository *ReviewRepository) ReplaceReviewRequest(ctx context.Context, co
 		if future {
 			return staleReviewTargetError()
 		}
-		stale, err := reviewTargetStale(ctx, tx, predecessor.IssueID, command.TargetIssueVersion, command.TargetEventID)
+		stale, err := reviewTargetStale(ctx, tx, predecessor.IssueID, command.TargetIssueVersion, command.TargetEventID, "")
 		if err != nil {
 			return err
 		}
@@ -765,7 +781,7 @@ func (repository *ReviewRepository) ClaimReviewRequest(ctx context.Context, comm
 		// A stale request is not claimable (docs/09): supersede it here
 		// rather than letting a reviewer spend an attempt discovering the
 		// staleness at finish.
-		stale, err := reviewTargetStale(ctx, tx, request.IssueID, request.TargetIssueVersion, request.TargetEventID)
+		stale, err := reviewTargetStale(ctx, tx, request.IssueID, request.TargetIssueVersion, request.TargetEventID, request.ID)
 		if err != nil {
 			return err
 		}

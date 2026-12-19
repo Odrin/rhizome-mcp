@@ -147,6 +147,9 @@ func TestBoardSnapshotFiltersOverdueReservationsBeforeLimit(t *testing.T) {
 	if len(board.ActiveReservations) != 1 || board.ActiveReservations[0].DisplayValue != "live.go" {
 		t.Fatalf("active reservations = %+v, want the live holder", board.ActiveReservations)
 	}
+	if got := board.IssueDisplayIDs[liveIssueID]; got != "ISSUE-1" {
+		t.Errorf("snapshot reservation issue display ID = %q, want ISSUE-1", got)
+	}
 	composed, err := application.NewBoardService(bundle.IssueService, bundle.AttemptService, bundle.ReservationService,
 		bundle.ReviewService, bundle.GraphService, bundle.WorkflowPolicyService, fakeClock)
 	if err != nil {
@@ -158,6 +161,9 @@ func TestBoardSnapshotFiltersOverdueReservationsBeforeLimit(t *testing.T) {
 	}
 	if len(fallback.ActiveReservations) != 1 || fallback.ActiveReservations[0].DisplayValue != "live.go" || fallback.Truncation.ActiveReservations {
 		t.Fatalf("composed active reservations = %+v (truncation %+v), want the live holder without truncation", fallback.ActiveReservations, fallback.Truncation)
+	}
+	if got := fallback.IssueDisplayIDs[liveIssueID]; got != "ISSUE-1" {
+		t.Errorf("composed reservation issue display ID = %q, want ISSUE-1", got)
 	}
 }
 

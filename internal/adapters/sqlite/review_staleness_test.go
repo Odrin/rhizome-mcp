@@ -78,6 +78,145 @@ func TestArchivedReviewTargetsAreNotActionable(t *testing.T) {
 	}
 }
 
+func TestLegacyFutureReviewCursorRemainsStaleAfterLogCatchesUp(t *testing.T) {
+	fixture := newReviewFixture(t, "review-legacy-future")
+	defer fixture.close()
+	issueID := fixture.insertIssue(t, "legacy future review")
+	now := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	command := ports.CreateReviewRequestCommand{
+		RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issueID,
+		TargetIssueVersion: 1, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
+		Purposes: []string{"implementation"}, OccurredAt: now,
+	}
+	future := command
+	future.TargetEventID += 100
+	if _, err := fixture.repository.CreateReviewRequest(fixture.ctx, future); !errors.Is(err, &domain.Error{Code: domain.CodeReviewTargetStale}) {
+		t.Fatalf("new future target error = %v, want STALE_REVIEW_TARGET", err)
+	}
+	created, err := fixture.repository.CreateReviewRequest(fixture.ctx, command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	command.TargetEventID = currentEventPosition(t, fixture.ctx, fixture.db) + 10
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE review_targets SET latest_event_id = ? WHERE id = ?`, command.TargetEventID, created.Target.ID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE review_requests SET target_event_id = ? WHERE id = ?`, command.TargetEventID, created.Request.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recordReviewedIssueEvent(t, fixture.ctx, fixture.db, issueID, now)
+	for _, catchUp := range []bool{false, true} {
+		if catchUp {
+			if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+				for i := 0; i < 12; i++ {
+					if _, err := tx.ExecContext(ctx, `INSERT INTO issue_events(issue_id, event_type, payload, created_at, source) VALUES (NULL, 'project_event', '{}', ?, 'issue')`, sqlite.FormatStorageTime(now)); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := fixture.repository.GetReviewRequest(fixture.ctx, created.Request.ID)
+		if err != nil || !got.TargetStale {
+			t.Errorf("catchUp=%t: GetReviewRequest stale=%t error=%v", catchUp, got.TargetStale, err)
+		}
+		claimable := true
+		page, err := fixture.repository.ListReviewRequests(fixture.ctx, ports.ListReviewRequestsQuery{Limit: 10, Claimable: &claimable})
+		if err != nil || len(page.Items) != 0 {
+			t.Errorf("catchUp=%t: claimable list=%+v error=%v", catchUp, page.Items, err)
+		}
+		if _, err := fixture.repository.CreateReviewRequest(fixture.ctx, command); !errors.Is(err, &domain.Error{Code: domain.CodeReviewTargetStale}) {
+			t.Errorf("catchUp=%t: duplicate create error=%v", catchUp, err)
+		}
+	}
+	attemptID := fixture.insertReviewAttempt(t, issueID)
+	_, err = fixture.repository.ClaimReviewRequest(fixture.ctx, ports.ReviewMutationCommand{
+		RequestID: created.Request.ID, ExpectedVersion: created.Request.Version, ActiveAttemptID: &attemptID, OccurredAt: now,
+	})
+	if !errors.Is(err, &domain.Error{Code: domain.CodeReviewTargetStale}) {
+		t.Fatalf("claim after log catch-up error = %v, want STALE_REVIEW_TARGET", err)
+	}
+}
+
+func TestImportedReviewCreationEventPreservesCursorFreshness(t *testing.T) {
+	for _, future := range []bool{false, true} {
+		t.Run(fmt.Sprintf("future=%t", future), func(t *testing.T) {
+			db, now := openProjectDatabase(t, "cursor source", "instructions")
+			ctx := context.Background()
+			issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA0"
+			if err := seedIssue(t, db, issueID, 1, domain.StatusReady, "review", nil, nil, now); err != nil {
+				t.Fatal(err)
+			}
+			reviews, err := sqlite.NewReviewRepository(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := reviews.CreateReviewRequest(ctx, ports.CreateReviewRequestCommand{
+				RequestID: "01ARZ3NDEKTSV4RRFFQ69G5FA1", TargetID: "01ARZ3NDEKTSV4RRFFQ69G5FA2",
+				IssueID: issueID, TargetIssueVersion: 1, TargetEventID: currentEventPosition(t, ctx, db),
+				Purposes: []string{"implementation"}, OccurredAt: now,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if future {
+				if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+					if _, err := tx.ExecContext(ctx, `UPDATE review_targets SET latest_event_id = 100 WHERE id = ?`, created.Target.ID); err != nil {
+						return err
+					}
+					_, err := tx.ExecContext(ctx, `UPDATE review_requests SET target_event_id = 100 WHERE id = ?`, created.Request.ID)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			project, err := sqlite.NewProjectRepository(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			document, err := project.ExportLogicalProject(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := domain.MarshalLogicalProjectDocument(document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := domain.ParseLogicalProjectImportPlan(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			destination, _ := openProjectDatabase(t, "cursor destination", "instructions")
+			importer, err := sqlite.NewProjectRepository(destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := importer.ApplyLogicalProjectImport(ctx, assignImportDestinationIDs(t, plan)); err != nil {
+				t.Fatal(err)
+			}
+			var requestID string
+			if err := destination.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+				return query.QueryRowContext(ctx, `SELECT id FROM review_requests`).Scan(&requestID)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			importedReviews, err := sqlite.NewReviewRepository(destination)
+			if err != nil {
+				t.Fatal(err)
+			}
+			imported, err := importedReviews.GetReviewRequest(ctx, requestID)
+			if err != nil || imported.TargetStale != future {
+				t.Fatalf("imported target stale=%t, want %t; error=%v", imported.TargetStale, future, err)
+			}
+		})
+	}
+}
+
 func TestCreateReviewRequestRejectsTargetThatDoesNotMatchTheIssue(t *testing.T) {
 	fixture := newReviewFixture(t, "review-create-stale")
 	defer fixture.close()

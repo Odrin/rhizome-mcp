@@ -157,6 +157,10 @@ stale attempts first, a claim or reservation acquisition expires overdue
 overlapping holders inside its write transaction, and the server also sweeps
 expired attempts periodically. Expiry releases agent A's reservations with
 `release_reason: "expired"` and marks the attempt `expired`.
+If a corrupt claimed-review snapshot prevents one expiry, the sweep rolls
+back that attempt only, continues expiring healthy attempts, and reports a
+storage-corruption error with the committed expiry count. Other sweep errors
+roll back the whole sweep.
 
 **5. Agent B reacquires.**
 
