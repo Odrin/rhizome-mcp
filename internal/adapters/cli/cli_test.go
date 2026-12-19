@@ -23,7 +23,60 @@ import (
 	"rhizome-mcp/internal/domain"
 	"rhizome-mcp/internal/ids"
 	"rhizome-mcp/internal/migrations"
+	"rhizome-mcp/internal/pagination"
+	"rhizome-mcp/internal/querycursor"
 )
+
+func testIssueCursor(t *testing.T) string {
+	t.Helper()
+	cursor, err := pagination.NewCodec[querycursor.Issue](0).Encode(querycursor.Issue{PriorityRank: 1, SequenceNo: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cursor
+}
+
+func testSearchCursor(t *testing.T) string {
+	t.Helper()
+	cursor, err := pagination.NewCodec[querycursor.Search](0).Encode(querycursor.Search{
+		Score: -1, EntityType: "issue", EntityID: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cursor
+}
+
+func TestInvalidQueryCursorsAreRejectedBeforeServices(t *testing.T) {
+	badIssue, err := pagination.NewCodec[querycursor.Issue](0).Encode(querycursor.Issue{PriorityRank: 5, SequenceNo: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongSort, err := pagination.NewCodec[querycursor.Issue](0).Encode(querycursor.Issue{Sort: "sequence_desc", SequenceNo: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badSearch, err := pagination.NewCodec[querycursor.Search](0).Encode(querycursor.Search{Score: -1, EntityType: "issue", EntityID: "bad"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"issue", "list", "--cursor", badIssue},
+		{"issue", "list", "--cursor", wrongSort},
+		{"search", "query", "--cursor", badSearch},
+	} {
+		issue := &stubIssueService{}
+		search := &stubSearchService{}
+		adapter := New(Services{IssueService: issue, SearchService: search}, io.Discard, io.Discard, nil, nil)
+		err := adapter.Run(context.Background(), args)
+		if ExitCodeFor(err) != ExitUsage || !errors.Is(err, &domain.Error{Code: domain.CodeInvalidArgument}) {
+			t.Errorf("%v: expected invalid-argument usage error, got %v", args, err)
+		}
+		if issue.listCalls != 0 || search.calls != 0 {
+			t.Fatalf("%v: invalid cursor reached a service", args)
+		}
+	}
+}
 
 func TestFlagParsingPreservesDashValuesAndTerminator(t *testing.T) {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -924,6 +977,7 @@ func TestRunJSONOutput(t *testing.T) {
 }
 
 func TestRunMapsServiceInputs(t *testing.T) {
+	issueCursor, searchCursor := testIssueCursor(t), testSearchCursor(t)
 	tests := []struct {
 		name       string
 		args       []string
@@ -931,7 +985,7 @@ func TestRunMapsServiceInputs(t *testing.T) {
 	}{
 		{
 			name: "issue list default delegation",
-			args: []string{"issue", "list", "--type", "epic", "--status", "open", "--effective-status", "open", "--priority", "low", "--limit", "12", "--cursor", "abc", "--include-archived"},
+			args: []string{"issue", "list", "--type", "epic", "--status", "open", "--effective-status", "open", "--priority", "low", "--limit", "12", "--cursor", issueCursor, "--include-archived"},
 			assertFunc: func(t *testing.T, issueService *stubIssueService, searchService *stubSearchService, graphService *stubGraphService) {
 				if len(issueService.listInput.Types) != 1 || issueService.listInput.Types[0] != domain.TypeEpic {
 					t.Fatalf("expected type epic, got %#v", issueService.listInput.Types)
@@ -945,7 +999,7 @@ func TestRunMapsServiceInputs(t *testing.T) {
 				if len(issueService.listInput.Priorities) != 1 || issueService.listInput.Priorities[0] != domain.PriorityLow {
 					t.Fatalf("expected priority low, got %#v", issueService.listInput.Priorities)
 				}
-				if issueService.listInput.Limit != 12 || issueService.listInput.Cursor != "abc" || !issueService.listInput.IncludeArchived || issueService.listInput.Sort != "" {
+				if issueService.listInput.Limit != 12 || issueService.listInput.Cursor != issueCursor || !issueService.listInput.IncludeArchived || issueService.listInput.Sort != "" {
 					t.Fatalf("unexpected issue list input: %#v", issueService.listInput)
 				}
 			},
@@ -961,7 +1015,7 @@ func TestRunMapsServiceInputs(t *testing.T) {
 		},
 		{
 			name: "search default delegation",
-			args: []string{"search", "alpha", "--entity-type", "issue", "--issue", "ISSUE-1", "--epic", "ISSUE-2", "--status", "open", "--label", "alpha", "--include-archived", "--snippet-length", "33", "--limit", "5", "--cursor", "cursor"},
+			args: []string{"search", "alpha", "--entity-type", "issue", "--issue", "ISSUE-1", "--epic", "ISSUE-2", "--status", "open", "--label", "alpha", "--include-archived", "--snippet-length", "33", "--limit", "5", "--cursor", searchCursor},
 			assertFunc: func(t *testing.T, issueService *stubIssueService, searchService *stubSearchService, graphService *stubGraphService) {
 				if searchService.input.Query != "alpha" {
 					t.Fatalf("expected query alpha, got %q", searchService.input.Query)
@@ -975,7 +1029,7 @@ func TestRunMapsServiceInputs(t *testing.T) {
 				if searchService.input.EpicID == nil || *searchService.input.EpicID != "ISSUE-2" {
 					t.Fatalf("expected epic filter ISSUE-2, got %#v", searchService.input.EpicID)
 				}
-				if searchService.input.Limit != 5 || searchService.input.Cursor != "cursor" || searchService.input.SnippetLength != 33 || !searchService.input.IncludeArchived {
+				if searchService.input.Limit != 5 || searchService.input.Cursor != searchCursor || searchService.input.SnippetLength != 33 || !searchService.input.IncludeArchived {
 					t.Fatalf("unexpected search input: %#v", searchService.input)
 				}
 				if len(searchService.input.Statuses) != 1 || searchService.input.Statuses[0] != domain.StatusOpen {

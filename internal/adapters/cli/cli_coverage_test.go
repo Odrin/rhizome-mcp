@@ -238,13 +238,14 @@ func TestRunCommandFlowsAndParsing(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		stub := &stubIssueService{}
 		cli := New(Services{IssueService: stub}, &stdout, &stderr, nil, nil)
-		if err := cli.Run(context.Background(), []string{"issue", "list", "--format", "table", "--limit", "7", "--cursor", "abc", "--type", "task", "--status", "blocked", "--effective-status", "review", "--priority", "critical", "--include-archived"}); err != nil {
+		cursor := testIssueCursor(t)
+		if err := cli.Run(context.Background(), []string{"issue", "list", "--format", "table", "--limit", "7", "--cursor", cursor, "--type", "task", "--status", "blocked", "--effective-status", "review", "--priority", "critical", "--include-archived"}); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if stub.listCalls != 1 {
 			t.Fatalf("expected one list call, got %d", stub.listCalls)
 		}
-		if stub.listInput.Limit != 7 || stub.listInput.Cursor != "abc" || !containsType(stub.listInput.Types, domain.TypeTask) || !containsStatus(stub.listInput.Statuses, domain.StatusBlocked) || !containsEffectiveStatus(stub.listInput.EffectiveStatuses, domain.EffectiveStatusReview) || !containsPriority(stub.listInput.Priorities, domain.PriorityCritical) || !stub.listInput.IncludeArchived {
+		if stub.listInput.Limit != 7 || stub.listInput.Cursor != cursor || !containsType(stub.listInput.Types, domain.TypeTask) || !containsStatus(stub.listInput.Statuses, domain.StatusBlocked) || !containsEffectiveStatus(stub.listInput.EffectiveStatuses, domain.EffectiveStatusReview) || !containsPriority(stub.listInput.Priorities, domain.PriorityCritical) || !stub.listInput.IncludeArchived {
 			t.Fatalf("unexpected list input: %+v", stub.listInput)
 		}
 		if !strings.Contains(stdout.String(), "display_id\ttype\tstatus\tpriority\ttitle") {
@@ -268,13 +269,14 @@ func TestRunCommandFlowsAndParsing(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		stub := &stubSearchService{page: domain.SearchPage{Results: []domain.SearchResult{{EntityType: domain.SearchEntityTypeIssue, Title: "hit"}}}}
 		cli := New(Services{SearchService: stub}, &stdout, &stderr, nil, nil)
-		if err := cli.Run(context.Background(), []string{"search", "needle", "--format", "table", "--limit", "3", "--cursor", "cur", "--entity-type", "issue", "--issue", "ISSUE-4", "--epic", "ISSUE-5", "--status", "open", "--label", "alpha", "--include-archived", "--snippet-length", "11"}); err != nil {
+		cursor := testSearchCursor(t)
+		if err := cli.Run(context.Background(), []string{"search", "needle", "--format", "table", "--limit", "3", "--cursor", cursor, "--entity-type", "issue", "--issue", "ISSUE-4", "--epic", "ISSUE-5", "--status", "open", "--label", "alpha", "--include-archived", "--snippet-length", "11"}); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		if stub.calls != 1 {
 			t.Fatalf("expected one search service call, got %d", stub.calls)
 		}
-		if stub.input.Query != "needle" || stub.input.Limit != 3 || stub.input.Cursor != "cur" || stub.input.IncludeArchived != true || stub.input.SnippetLength != 11 || stub.input.IssueID == nil || *stub.input.IssueID != "ISSUE-4" || stub.input.EpicID == nil || *stub.input.EpicID != "ISSUE-5" || !containsSearchEntityType(stub.input.EntityTypes, domain.SearchEntityTypeIssue) || !containsString(stub.input.Labels, "alpha") {
+		if stub.input.Query != "needle" || stub.input.Limit != 3 || stub.input.Cursor != cursor || stub.input.IncludeArchived != true || stub.input.SnippetLength != 11 || stub.input.IssueID == nil || *stub.input.IssueID != "ISSUE-4" || stub.input.EpicID == nil || *stub.input.EpicID != "ISSUE-5" || !containsSearchEntityType(stub.input.EntityTypes, domain.SearchEntityTypeIssue) || !containsString(stub.input.Labels, "alpha") {
 			t.Fatalf("unexpected search input: %+v", stub.input)
 		}
 		if !strings.Contains(stdout.String(), "entity_type\tentity_id\tissue_id\ttitle") {
@@ -330,11 +332,12 @@ func TestRunCommandFlowsAndParsing(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		stub := &stubMaintenanceService{releaseResult: application.ForceReleaseAttemptResult{Attempt: domain.WorkAttempt{ID: "att-9"}, LatestEventID: 12}}
 		cli := New(Services{MaintenanceService: stub}, &stdout, &stderr, nil, nil)
-		if err := cli.Run(context.Background(), []string{"maintenance", "release-attempt", "ATT-9", "--format", "json"}); err != nil {
+		const attemptID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+		if err := cli.Run(context.Background(), []string{"maintenance", "release-attempt", attemptID, "--format", "json"}); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if !stub.calledRelease || stub.releaseID != "ATT-9" {
-			t.Fatalf("expected release attempt to be invoked for ATT-9, got called=%v id=%q", stub.calledRelease, stub.releaseID)
+		if !stub.calledRelease || stub.releaseID != attemptID {
+			t.Fatalf("expected release attempt to be invoked for %s, got called=%v id=%q", attemptID, stub.calledRelease, stub.releaseID)
 		}
 		var payload struct {
 			LatestEventID int64 `json:"latest_event_id"`

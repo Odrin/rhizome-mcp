@@ -1137,33 +1137,51 @@ func canExecuteCodex() bool {
 	return err == nil
 }
 
-func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, configKey string, serverKey string) (resultErr error) {
-	var existingConfig map[string]interface{}
-	var originalInfo os.FileInfo
-	var restoreSecurity func(*os.File) error
+type configSecurity struct {
+	restore func(*os.File) error
+	verify  func() error
+}
 
-	if info, err := os.Lstat(filePath); err == nil {
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("read config file: destination must be a regular file, not a symlink or special file")
-		}
-		file, err := os.OpenFile(filePath, os.O_RDWR, 0)
-		if err != nil {
-			return fmt.Errorf("write config file: %w", err)
-		}
-		openedInfo, statErr := file.Stat()
-		if statErr != nil || !os.SameFile(info, openedInfo) {
-			closeErr := file.Close()
-			if statErr == nil {
-				statErr = errors.New("config file changed before opening")
+func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, configKey string, serverKey string) (resultErr error) {
+	name := filepath.Base(filePath)
+	if name == "." || name == string(filepath.Separator) || !filepath.IsLocal(name) || strings.ContainsRune(name, 0) {
+		return errors.New("stat config file: invalid destination name")
+	}
+	dir, err := openConfigDirectory(filepath.Dir(filePath))
+	if err != nil {
+		return fmt.Errorf("stat config file or create config directory: %w", err)
+	}
+	published := false
+	defer func() {
+		if err := dir.Close(); err != nil {
+			if published {
+				err = fmt.Errorf("config published but directory close failed: %w", err)
 			}
-			return fmt.Errorf("read config file: %w", errors.Join(statErr, closeErr))
+			resultErr = errors.Join(resultErr, err)
 		}
-		data, readErr := io.ReadAll(file)
-		if err := errors.Join(readErr, file.Close()); err != nil {
+	}()
+
+	source, err := dir.openSource(name)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat config file or write config file: %w", err)
+	}
+	var existingConfig map[string]interface{}
+	var originalData []byte
+	var security configSecurity
+	if source != nil {
+		defer func() {
+			if err := source.Close(); err != nil {
+				if published {
+					err = fmt.Errorf("config published but source close failed: %w", err)
+				}
+				resultErr = errors.Join(resultErr, err)
+			}
+		}()
+		originalData, err = io.ReadAll(source)
+		if err != nil {
 			return fmt.Errorf("read config file: %w", err)
 		}
-		originalInfo = info
-		normalized, err := normalizeJSONC(data)
+		normalized, err := normalizeJSONC(originalData)
 		if err != nil {
 			return fmt.Errorf("parse config file: %w", err)
 		}
@@ -1175,8 +1193,6 @@ func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, 
 				return fmt.Errorf("parse config file: expected a JSON object")
 			}
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat config file: %w", err)
 	}
 
 	if existingConfig == nil {
@@ -1204,82 +1220,92 @@ func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, 
 		return fmt.Errorf("marshal config: %w", err)
 	}
 
-	if originalInfo != nil {
-		file, err := os.OpenFile(filePath, os.O_RDWR, 0)
+	if source != nil {
+		security, err = captureConfigSecurity(source)
 		if err != nil {
 			return fmt.Errorf("read config security: %w", err)
 		}
-		openedInfo, statErr := file.Stat()
-		if statErr != nil || !os.SameFile(originalInfo, openedInfo) {
-			if statErr == nil {
-				statErr = errors.New("config file changed before security inspection")
-			}
-			return fmt.Errorf("read config security: %w", errors.Join(statErr, file.Close()))
-		}
-		restoreSecurity, err = captureConfigSecurity(file)
-		if err := errors.Join(err, file.Close()); err != nil {
-			return fmt.Errorf("read config security: %w", err)
-		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
-		return fmt.Errorf("create config directory: %w", err)
-	}
-
-	temp, err := createPrivateConfigTemp(filepath.Dir(filePath), originalInfo != nil)
+	stage, err := dir.createStage(source != nil)
 	if err != nil {
 		return fmt.Errorf("write config file: %w", err)
 	}
-	tempPath := temp.Name()
-	closed := false
-	renamed := false
+	stageClosed := false
 	defer func() {
-		if !closed {
-			if !renamed {
-				resultErr = errors.Join(resultErr, removeOpenConfigTemp(temp))
+		if !stageClosed {
+			if err := stage.Close(); err != nil {
+				if published {
+					err = fmt.Errorf("config published but staging cleanup failed: %w", err)
+				}
+				resultErr = errors.Join(resultErr, err)
 			}
-			resultErr = errors.Join(resultErr, temp.Close())
 		}
 	}()
-	if _, err := temp.Write(data); err != nil {
+	if _, err := stage.file.Write(data); err != nil {
 		return fmt.Errorf("write config file: %w", err)
 	}
-	if restoreSecurity != nil {
-		if err := restoreSecurity(temp); err != nil {
+	if source != nil {
+		if err := security.restore(stage.file); err != nil {
 			return fmt.Errorf("preserve config security: %w", err)
 		}
-	} else if err := setNewConfigSecurity(temp); err != nil {
+	} else if err := setNewConfigSecurity(stage.file); err != nil {
 		return fmt.Errorf("set config security: %w", err)
 	}
-	if err := temp.Sync(); err != nil {
+	if err := stage.file.Sync(); err != nil {
 		return fmt.Errorf("write config file: %w", err)
 	}
-	currentInfo, err := os.Lstat(filePath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat config file: %w", err)
+	if err := stage.sync(); err != nil {
+		return fmt.Errorf("sync config staging directory: %w", err)
 	}
-	if originalInfo == nil {
+	if _, err := stage.file.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("verify staging file: %w", err)
+	}
+	staged, err := io.ReadAll(stage.file)
+	if err != nil || !bytes.Equal(staged, data) {
 		if err == nil {
-			return fmt.Errorf("write config file: destination appeared during update")
+			err = errors.New("staged config changed during update")
 		}
-	} else if err != nil || !currentInfo.Mode().IsRegular() || !os.SameFile(originalInfo, currentInfo) {
-		return fmt.Errorf("write config file: destination changed during update")
+		return fmt.Errorf("verify staging file: %w", err)
 	}
-	if err := os.Rename(tempPath, filePath); err != nil {
+	if err := verifyConfigSource(dir, name, source, security, originalData); err != nil {
+		return err
+	}
+	if err := stage.publish(name, source != nil); err != nil {
 		return fmt.Errorf("write config file: %w", err)
 	}
-	renamed = true
-	err = temp.Close()
-	closed = true
+	published = true
+	err = stage.Close()
+	stageClosed = true
 	if err != nil {
-		return fmt.Errorf("close config file: %w", err)
+		return fmt.Errorf("config published but staging cleanup failed: %w", err)
 	}
-
+	if err := dir.sync(); err != nil {
+		return fmt.Errorf("config published but directory sync failed: %w", err)
+	}
 	return nil
 }
 
-func cleanupPrivateConfigTemp(temp *os.File, cause error) error {
-	return errors.Join(cause, temp.Close(), os.Remove(temp.Name()))
+func verifyConfigSource(dir *configDirectory, name string, source *os.File, security configSecurity, originalData []byte) error {
+	if source != nil {
+		if _, err := source.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("verify original config: %w", err)
+		}
+		current, err := io.ReadAll(source)
+		if err != nil || !bytes.Equal(current, originalData) {
+			if err == nil {
+				err = errors.New("config content changed during update")
+			}
+			return fmt.Errorf("verify original config: %w", err)
+		}
+		if err := security.verify(); err != nil {
+			return fmt.Errorf("verify config security: %w", err)
+		}
+	}
+	if err := dir.sourceMatches(name, source); err != nil {
+		return fmt.Errorf("verify config destination: %w", err)
+	}
+	return nil
 }
 
 func newConfigTempPath(dir string) (string, error) {

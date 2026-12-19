@@ -15,7 +15,9 @@ import (
 
 	"rhizome-mcp/internal/application"
 	"rhizome-mcp/internal/domain"
+	"rhizome-mcp/internal/ids"
 	"rhizome-mcp/internal/inventory"
+	"rhizome-mcp/internal/querycursor"
 	projectruntime "rhizome-mcp/internal/runtime"
 )
 
@@ -863,8 +865,14 @@ func (c *CLI) runIssueList(ctx context.Context, args []string) error {
 		Cursor:            *cursor,
 		Sort:              domain.IssueSortOrder(strings.TrimSpace(*sortOrder)),
 	}
-	if _, err := input.Validate(); err != nil {
+	normalized, err := input.Validate()
+	if err != nil {
 		return wrapUsageError(err)
+	}
+	if input.Cursor != "" {
+		if _, err := querycursor.DecodeIssue(input.Cursor, normalized.Sort); err != nil {
+			return wrapUsageError(err)
+		}
 	}
 	if err := c.loadProject(ctx); err != nil {
 		return err
@@ -956,6 +964,11 @@ func (c *CLI) runSearch(ctx context.Context, args []string) error {
 	}
 	if _, err := input.Validate(); err != nil {
 		return wrapUsageError(err)
+	}
+	if input.Cursor != "" {
+		if _, err := querycursor.DecodeSearch(input.Cursor); err != nil {
+			return wrapUsageError(err)
+		}
 	}
 	if err := c.loadProject(ctx); err != nil {
 		return err
@@ -1159,6 +1172,9 @@ func (c *CLI) runMaintenanceReleaseAttempt(ctx context.Context, args []string) e
 	}
 	if *format != "table" && *format != "json" {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
+	}
+	if _, err := ids.ParseStrict(positionals[0]); err != nil {
+		return wrapUsageError(domain.NewError(domain.CodeInvalidArgument, "attempt release command is invalid", false))
 	}
 	if err := c.loadProject(ctx); err != nil {
 		return err

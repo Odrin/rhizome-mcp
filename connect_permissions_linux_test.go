@@ -99,19 +99,21 @@ func TestLinuxStagingCannotBeOpenedBeforeSecurityIsApplied(t *testing.T) {
 	if err := unix.Setxattr(dir, "system.posix_acl_default", linuxTestACL(), 0); err != nil {
 		t.Fatal(err)
 	}
-	temp, err := createPrivateConfigTemp(dir, false)
+	parent, err := openConfigDirectory(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	stage, err := parent.createStage(false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
-		if err := temp.Close(); err != nil {
-			t.Error(err)
-		}
-		if err := os.Remove(temp.Name()); err != nil {
+		if err := stage.Close(); err != nil {
 			t.Error(err)
 		}
 	}()
-	probe, err := os.Open(temp.Name())
+	probe, err := os.Open(filepath.Join(dir, stage.dirName, stage.fileName))
 	if err == nil {
 		if err := probe.Close(); err != nil {
 			t.Error(err)

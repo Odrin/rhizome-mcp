@@ -16,58 +16,106 @@ import (
 
 const linuxAccessACL = "system.posix_acl_access"
 
-func createPrivateConfigTemp(dir string, _ bool) (*os.File, error) {
-	for range 10 {
-		path, err := newConfigTempPath(dir)
-		if err != nil {
-			return nil, err
-		}
-		fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0)
-		if errors.Is(err, unix.EEXIST) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		temp := os.NewFile(uintptr(fd), path)
-		if err := clearLinuxACL(temp); err != nil {
-			return nil, cleanupPrivateConfigTemp(temp, err)
-		}
-		return temp, nil
+func verifyConfigDirectory(dir *os.File) error {
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(dir.Fd()), &stat); err != nil {
+		return err
 	}
-	return nil, errors.New("could not create a unique config staging file")
-}
-
-func removeOpenConfigTemp(temp *os.File) error {
-	if err := os.Remove(temp.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove temporary config file: %w", err)
+	if stat.Mode&0o022 != 0 || stat.Uid != uint32(os.Geteuid()) {
+		return errors.New("config directory must be owned by the current user and not writable by others")
+	}
+	var fs unix.Statfs_t
+	if err := unix.Fstatfs(int(dir.Fd()), &fs); err != nil {
+		return err
+	}
+	switch uint64(fs.Type) {
+	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC, unix.TMPFS_MAGIC, unix.OVERLAYFS_SUPER_MAGIC:
+	default:
+		return errors.New("config directory filesystem does not support verified security semantics")
+	}
+	attributes, err := readLinuxSecurityAttributes(dir)
+	if err != nil {
+		return err
+	}
+	if _, ok := attributes["system.nfs4_acl"]; ok {
+		return errors.New("config directory uses unsupported NFSv4 access controls")
 	}
 	return nil
+}
+
+func makePrivateConfigDirectory(parent int, name string) (*os.File, error) {
+	if err := unix.Mkdirat(parent, name, 0o700); err != nil {
+		return nil, err
+	}
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, errors.Join(err, errors.New("created config staging directory may remain"))
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+func verifyPrivateConfigDirectory(dir *os.File) error {
+	var stat unix.Stat_t
+	if err := unix.Fstat(int(dir.Fd()), &stat); err != nil {
+		return err
+	}
+	if stat.Uid != uint32(os.Geteuid()) || stat.Mode&0o777 != 0o700 {
+		return errors.New("config staging directory is not private")
+	}
+	if err := clearLinuxACL(dir); err != nil {
+		return err
+	}
+	if err := unix.Fremovexattr(int(dir.Fd()), "system.posix_acl_default"); err != nil && !errors.Is(err, unix.ENODATA) {
+		return err
+	}
+	return nil
+}
+
+func createPrivateConfigFile(dir int, name string) (*os.File, error) {
+	fd, err := unix.Openat(dir, name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	file := os.NewFile(uintptr(fd), name)
+	if err := clearLinuxACL(file); err != nil {
+		return nil, errors.Join(err, unlinkOpenedConfigEntry(dir, name, fd, 0), file.Close())
+	}
+	return file, nil
+}
+
+func publishConfigFile(stageDir int, stageName string, parent int, name string, existing bool) error {
+	if existing {
+		return unix.Renameat(stageDir, stageName, parent, name)
+	}
+	return unix.Renameat2(stageDir, stageName, parent, name, unix.RENAME_NOREPLACE)
 }
 
 func setNewConfigSecurity(temp *os.File) error {
 	return temp.Chmod(0o600)
 }
 
-func captureConfigSecurity(file *os.File) (func(*os.File) error, error) {
+func captureConfigSecurity(file *os.File) (configSecurity, error) {
 	info, err := file.Stat()
 	if err != nil {
-		return nil, err
+		return configSecurity{}, err
+	}
+	if info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
+		return configSecurity{}, errors.New("cannot preserve special config permission bits")
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return nil, fmt.Errorf("file ownership is unavailable")
+		return configSecurity{}, fmt.Errorf("file ownership is unavailable")
 	}
 	acl, err := readLinuxACL(file)
 	if err != nil {
-		return nil, err
+		return configSecurity{}, err
 	}
 	policy, err := readLinuxSecurityAttributes(file)
 	if err != nil {
-		return nil, err
+		return configSecurity{}, err
 	}
 	uid, gid := int(stat.Uid), int(stat.Gid)
-	return func(temp *os.File) error {
+	restore := func(temp *os.File) error {
 		current, err := temp.Stat()
 		if err != nil {
 			return err
@@ -80,6 +128,9 @@ func captureConfigSecurity(file *os.File) (func(*os.File) error, error) {
 			if err := temp.Chown(uid, gid); err != nil {
 				return err
 			}
+		}
+		if err := temp.Chmod(0o600); err != nil {
+			return err
 		}
 		currentPolicy, err := readLinuxSecurityAttributes(temp)
 		if err != nil {
@@ -111,7 +162,30 @@ func captureConfigSecurity(file *os.File) (func(*os.File) error, error) {
 			return fmt.Errorf("cannot preserve config permissions")
 		}
 		return nil
-	}, nil
+	}
+	verify := func() error {
+		current, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		currentStat, ok := current.Sys().(*syscall.Stat_t)
+		if !ok || int(currentStat.Uid) != uid || int(currentStat.Gid) != gid || current.Mode() != info.Mode() {
+			return errors.New("config ownership or permissions changed during update")
+		}
+		currentACL, err := readLinuxACL(file)
+		if err != nil {
+			return err
+		}
+		currentPolicy, err := readLinuxSecurityAttributes(file)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(acl, currentACL) || !maps.EqualFunc(policy, currentPolicy, bytes.Equal) {
+			return errors.New("config security changed during update")
+		}
+		return nil
+	}
+	return configSecurity{restore: restore, verify: verify}, nil
 }
 
 func readLinuxACL(file *os.File) ([]byte, error) {
@@ -142,46 +216,7 @@ func clearLinuxACL(file *os.File) error {
 }
 
 func readLinuxSecurityAttributes(file *os.File) (map[string][]byte, error) {
-	fd := int(file.Fd())
-	size, err := unix.Flistxattr(fd, nil)
-	if err != nil {
-		return nil, err
-	}
-	if size > 1<<20 {
-		return nil, fmt.Errorf("security attribute list exceeds maximum size")
-	}
-	list := make([]byte, size)
-	if size > 0 {
-		n, err := unix.Flistxattr(fd, list)
-		if err != nil {
-			return nil, err
-		}
-		list = list[:n]
-	}
-	names := make(map[string]bool)
-	for _, name := range strings.Split(string(list), "\x00") {
-		if strings.HasPrefix(name, "security.") || name == "system.nfs4_acl" {
-			names[name] = true
-		}
-	}
-	result := make(map[string][]byte, len(names))
-	for name := range names {
-		size, err := unix.Fgetxattr(fd, name, nil)
-		if err != nil {
-			return nil, err
-		}
-		if size > 1<<20 {
-			return nil, fmt.Errorf("security attribute %q exceeds maximum size", name)
-		}
-		value := make([]byte, size)
-		if size > 0 {
-			n, err := unix.Fgetxattr(fd, name, value)
-			if err != nil {
-				return nil, err
-			}
-			value = value[:n]
-		}
-		result[name] = value
-	}
-	return result, nil
+	return readUnixSecurityAttributes(file, func(name string) bool {
+		return strings.HasPrefix(name, "security.") || name == "system.nfs4_acl"
+	})
 }

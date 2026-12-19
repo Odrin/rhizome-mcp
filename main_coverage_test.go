@@ -37,7 +37,7 @@ type testBoardServeService struct{}
 func skipUnavailableWindowsAudit(t *testing.T, err error) {
 	t.Helper()
 	if goruntime.GOOS == "windows" &&
-		(strings.Contains(err.Error(), "cannot inspect config audit ACL; security privilege is required") ||
+		(strings.Contains(err.Error(), "cannot inspect config audit ACL; security privilege or access is required") ||
 			strings.Contains(err.Error(), "cannot safely preserve config audit ACL")) {
 		t.Skipf("Windows audit security is unavailable: %v", err)
 	}
@@ -176,6 +176,9 @@ func TestProjectCommandUsageErrorsBeforeOpeningProject(t *testing.T) {
 		{"issue", "list", "--format", "invalid"},
 		{"--data-root", "/dev/null", "issue", "list", "--sort", "invalid"},
 		{"issue", "list", "--limit", "-1"},
+		{"issue", "list", "--cursor", "!"},
+		{"search", "probe", "--cursor", "!"},
+		{"maintenance", "release-attempt", "not-an-id"},
 		{"board", "--serve", "--output", "board.html"},
 		{"serve", "--http-address", "not-an-address"},
 		{"serve", "--project-root", "/dev/null", "--profile", "invalid"},

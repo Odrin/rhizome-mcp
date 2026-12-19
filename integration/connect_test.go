@@ -96,7 +96,13 @@ func TestIntegrationConnectClaudeIdempotent(t *testing.T) {
 		t.Fatalf("read .mcp.json first time: %v", err)
 	}
 
-	runIntegrationCommand(t, env, "--data-root", env.dataRoot, "connect", "claude")
+	_, stderr, err := runIntegrationCommandWithEnv(t, env.repository, nil, "--data-root", env.dataRoot, "connect", "claude")
+	if err != nil {
+		if expectedWindowsAuditRefusal(t, mcpJSONPath, firstData, stderr) {
+			return
+		}
+		t.Fatalf("second connect failed: %v\nstderr:\n%s", err, stderr)
+	}
 
 	secondData, err := os.ReadFile(mcpJSONPath)
 	if err != nil {
@@ -128,7 +134,13 @@ func TestIntegrationConnectClaudePreservesOtherEntries(t *testing.T) {
 		t.Fatalf("write initial config: %v", err)
 	}
 
-	runIntegrationCommand(t, env, "--data-root", env.dataRoot, "connect", "claude")
+	_, stderr, err := runIntegrationCommandWithEnv(t, env.repository, nil, "--data-root", env.dataRoot, "connect", "claude")
+	if err != nil {
+		if expectedWindowsAuditRefusal(t, mcpJSONPath, initialData, stderr) {
+			return
+		}
+		t.Fatalf("connect failed: %v\nstderr:\n%s", err, stderr)
+	}
 
 	data, err := os.ReadFile(mcpJSONPath)
 	if err != nil {
@@ -213,7 +225,13 @@ func TestIntegrationConnectVSCodeIdempotent(t *testing.T) {
 		t.Fatalf("read .vscode/mcp.json first time: %v", err)
 	}
 
-	runIntegrationCommand(t, env, "--data-root", env.dataRoot, "connect", "vscode")
+	_, stderr, err := runIntegrationCommandWithEnv(t, env.repository, nil, "--data-root", env.dataRoot, "connect", "vscode")
+	if err != nil {
+		if expectedWindowsAuditRefusal(t, mcpJSONPath, firstData, stderr) {
+			return
+		}
+		t.Fatalf("second connect failed: %v\nstderr:\n%s", err, stderr)
+	}
 
 	secondData, err := os.ReadFile(mcpJSONPath)
 	if err != nil {
@@ -583,6 +601,20 @@ func TestIntegrationConnectCustomDataRootRegistrationsLaunch(t *testing.T) {
 	}
 }
 
+func expectedWindowsAuditRefusal(t *testing.T, path string, original []byte, stderr string) bool {
+	t.Helper()
+	if runtime.GOOS != "windows" ||
+		(!strings.Contains(stderr, "cannot inspect config audit ACL; security privilege or access is required") &&
+			!strings.Contains(stderr, "cannot safely preserve config audit ACL")) {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(data, original) {
+		t.Fatalf("Windows audit refusal changed config: %v", err)
+	}
+	return true
+}
+
 func runIntegrationCommandWithHome(t *testing.T, dir, home string, args ...string) (string, string, error) {
 	return runIntegrationCommandWithEnv(t, dir, map[string]string{
 		"HOME":            home,
@@ -705,6 +737,9 @@ func TestIntegrationConnectNewTargetsCreateAndMergeConfigs(t *testing.T) {
 			}
 
 			if _, stderr, err := runIntegrationCommandWithHome(t, env.repository, home, "--data-root", env.dataRoot, "connect", tc.name); err != nil {
+				if expectedWindowsAuditRefusal(t, configPath, firstData, stderr) {
+					return
+				}
 				t.Fatalf("second connect %s failed: %v\nstderr:\n%s", tc.name, err, stderr)
 			}
 			secondData, err := os.ReadFile(configPath)
@@ -742,6 +777,9 @@ func TestIntegrationConnectNewTargetsCreateAndMergeConfigs(t *testing.T) {
 			}
 
 			if _, stderr, err := runIntegrationCommandWithHome(t, env.repository, home, "--data-root", env.dataRoot, "connect", tc.name); err != nil {
+				if expectedWindowsAuditRefusal(t, configPath, seedData, stderr) {
+					return
+				}
 				t.Fatalf("connect %s failed: %v\nstderr:\n%s", tc.name, err, stderr)
 			}
 			data, err := os.ReadFile(configPath)

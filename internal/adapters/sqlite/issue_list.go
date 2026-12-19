@@ -4,23 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
 	"rhizome-mcp/internal/domain"
 	"rhizome-mcp/internal/pagination"
 	"rhizome-mcp/internal/ports"
+	"rhizome-mcp/internal/querycursor"
 )
 
-type issueCursor struct {
-	Sort         string `json:"sort,omitempty"`
-	PriorityRank int    `json:"priority_rank,omitempty"`
-	IsClaimable  bool   `json:"is_claimable,omitempty"`
-	SequenceNo   int64  `json:"sequence_no"`
-	CreatedAt    string `json:"created_at,omitempty"`
-	UpdatedAt    string `json:"updated_at,omitempty"`
-}
+type issueCursor = querycursor.Issue
 
 type issueListRow struct {
 	projection   domain.IssueProjection
@@ -457,45 +450,9 @@ func issuePriorityRank(priority domain.Priority) int {
 }
 
 func decodeAndValidateIssueCursor(encoded string, effectiveSort domain.IssueSortOrder) (*issueCursor, error) {
-	decoded, err := issueCursorCodec.Decode(encoded)
+	decoded, err := querycursor.DecodeIssue(encoded, effectiveSort)
 	if err != nil {
-		return nil, issueCursorError(err)
-	}
-	cursorSort := domain.IssueSortOrder(decoded.Sort)
-	if cursorSort == "" {
-		cursorSort = domain.IssueSortPriority
-	}
-	if !cursorSort.Valid() {
-		return nil, issueCursorError(errors.New("invalid issue cursor sort"))
-	}
-	if cursorSort != effectiveSort {
-		message := fmt.Sprintf("issue cursor sort %q does not match requested sort %q", cursorSort, effectiveSort)
-		return nil, domain.NewError(domain.CodeInvalidArgument, message, false,
-			domain.Detail{Field: "cursor", Code: "INVALID_CURSOR", Message: message})
-	}
-	if decoded.SequenceNo < 1 {
-		return nil, issueCursorError(errors.New("invalid issue cursor payload"))
-	}
-	switch effectiveSort {
-	case domain.IssueSortPriority:
-		if decoded.PriorityRank < 1 || decoded.PriorityRank > 4 {
-			return nil, issueCursorError(errors.New("invalid issue cursor payload"))
-		}
-	case domain.IssueSortCreatedDesc:
-		if decoded.CreatedAt == "" {
-			return nil, issueCursorError(errors.New("invalid issue cursor payload"))
-		}
-		if _, err := parseStorageTime(decoded.CreatedAt); err != nil {
-			return nil, issueCursorError(errors.New("invalid issue cursor payload"))
-		}
-	case domain.IssueSortUpdatedDesc:
-		if decoded.UpdatedAt == "" {
-			return nil, issueCursorError(errors.New("invalid issue cursor payload"))
-		}
-		if _, err := parseStorageTime(decoded.UpdatedAt); err != nil {
-			return nil, issueCursorError(errors.New("invalid issue cursor payload"))
-		}
-	case domain.IssueSortSequenceDesc:
+		return nil, err
 	}
 	return &decoded, nil
 }
@@ -530,15 +487,4 @@ func issueListOrderAndCursorClause(sortOrder domain.IssueSortOrder, claimableSQL
 		}
 		return " ORDER BY priority_rank DESC, is_claimable DESC, sequence_no ASC LIMIT ?", predicate, args
 	}
-}
-
-func issueCursorError(err error) error {
-	code := "MALFORMED_CURSOR"
-	if errors.Is(err, pagination.ErrCursorTooLarge) {
-		code = "CURSOR_TOO_LARGE"
-	} else if errors.Is(err, pagination.ErrUnsupportedVersion) {
-		code = "UNSUPPORTED_CURSOR_VERSION"
-	}
-	return domain.NewError(domain.CodeInvalidArgument, "issue cursor is invalid", false,
-		domain.Detail{Field: "cursor", Code: code})
 }

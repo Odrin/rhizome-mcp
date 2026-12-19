@@ -380,16 +380,36 @@ Normal SIGINT or SIGTERM shutdown exits successfully; a separate cleanup
 failure remains an error. Option values may begin with `-`, and `--` ends
 option processing.
 
-`connect` rejects symlink and non-regular configuration destinations, stages
-updates in the destination directory, and atomically replaces the file.
-Existing permissions are preserved; newly created files use private
-permissions. On Linux, macOS, and Windows, staging files are private and
-existing access-control lists and ownership are preserved; the operation
-fails if it cannot preserve the relevant security metadata. Config writes
-on other platforms are unsupported. On Windows, updates to existing files
-require an enabled security privilege to inspect audit ACLs; encrypted files
-and files with audit entries are rejected. Failed parsing or staging leaves
-the original unchanged.
+`connect` resolves a trusted parent directory without following symlinks or
+reparse points, except for root-owned macOS system aliases, and pins that
+directory for the entire update. The parent must not grant untrusted users
+write authority. Only supported local filesystems with verifiable security
+semantics are accepted; use `--print` otherwise. Config destinations must
+be regular files without symlinks or additional hard links.
+
+Staging is private from creation through publication. Existing ownership,
+permissions and access-control lists are preserved, and new files are
+private. Observed source identity, content and security changes abort the
+update. Publication is atomic and refuses to replace a newly appearing
+destination. Replacing an already existing file is not an expected-inode
+compare-and-swap: concurrent writers must coordinate. If the parent is
+renamed during the transaction, publication remains in the pinned
+directory.
+
+On Windows, updates to existing files require an enabled security privilege
+to inspect audit ACLs; encrypted files, files with audit entries, and
+encrypted staging for an unencrypted source are rejected. Files with named
+data streams are rejected. Windows ancestor directories must also have
+trusted owners and must not grant untrusted security or deletion rights.
+Windows CI must provide `SeSecurityPrivilege` to the privileged test process
+so both successful updates and fail-closed behavior are exercised.
+On macOS, updates are rejected when extended
+attributes cannot be preserved. Windows directory durability is not
+guaranteed by a directory flush, and readers may briefly receive a sharing
+violation while publication closes. Config writes on other platforms are
+unsupported. A post-publication close or sync failure reports that
+publication occurred; failed pre-publication work leaves the original
+unchanged. A crash can leave private staging artifacts.
 Project import reads at most the logical-document limit plus one detection
 byte from files or stdin.
 

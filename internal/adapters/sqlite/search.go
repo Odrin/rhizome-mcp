@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"math"
 	"strings"
 
@@ -12,17 +11,14 @@ import (
 	"rhizome-mcp/internal/ids"
 	"rhizome-mcp/internal/pagination"
 	"rhizome-mcp/internal/ports"
+	"rhizome-mcp/internal/querycursor"
 )
 
 type SearchRepository struct {
 	db *DB
 }
 
-type searchCursor struct {
-	Score      float64 `json:"score"`
-	EntityType string  `json:"entity_type"`
-	EntityID   string  `json:"entity_id"`
-}
+type searchCursor = querycursor.Search
 
 var searchCursorCodec = pagination.NewCodec[searchCursor](0)
 
@@ -40,12 +36,9 @@ func (repository *SearchRepository) Search(ctx context.Context, command ports.Se
 	}
 	var after *searchCursor
 	if input.Cursor != "" {
-		decoded, err := searchCursorCodec.Decode(input.Cursor)
-		if err != nil || !validSearchCursor(decoded) {
-			if err == nil {
-				err = errors.New("search cursor payload is invalid")
-			}
-			return domain.SearchPage{}, searchCursorError(err)
+		decoded, err := querycursor.DecodeSearch(input.Cursor)
+		if err != nil {
+			return domain.SearchPage{}, err
 		}
 		after = &decoded
 	}
@@ -221,17 +214,6 @@ func (repository *SearchRepository) GetChanges(ctx context.Context, command port
 	return domain.CloneChangesPage(result), nil
 }
 
-func validSearchCursor(cursor searchCursor) bool {
-	if math.IsNaN(cursor.Score) || math.IsInf(cursor.Score, 0) {
-		return false
-	}
-	if !domain.SearchEntityType(cursor.EntityType).Valid() {
-		return false
-	}
-	_, err := ids.ParseStrict(cursor.EntityID)
-	return err == nil
-}
-
 func resolveSearchIssueID(ctx context.Context, query Queryer, raw string) (string, error) {
 	identifier, err := domain.ParseIssueIdentifier(raw)
 	if err != nil {
@@ -346,17 +328,6 @@ func isFTSQueryError(err error) bool {
 		strings.Contains(message, "unterminated string") ||
 		strings.Contains(message, "unknown special query") ||
 		strings.Contains(message, "no such column:")
-}
-
-func searchCursorError(err error) error {
-	code := "MALFORMED_CURSOR"
-	if errors.Is(err, pagination.ErrCursorTooLarge) {
-		code = "CURSOR_TOO_LARGE"
-	} else if errors.Is(err, pagination.ErrUnsupportedVersion) {
-		code = "UNSUPPORTED_CURSOR_VERSION"
-	}
-	return domain.NewError(domain.CodeInvalidArgument, "search cursor is invalid", false,
-		domain.Detail{Field: "cursor", Code: code})
 }
 
 func searchCorrupt(cause error) error {
