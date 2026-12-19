@@ -1814,6 +1814,16 @@ func loadActiveReviewRequestForAttempt(ctx context.Context, tx Queryer, attemptI
 	if err != nil {
 		return nil, err
 	}
+	var issueID string
+	if err := tx.QueryRowContext(ctx, `SELECT issue_id FROM work_attempts WHERE id = ?`, attemptID).Scan(&issueID); err != nil {
+		if isNoRowsError(err) {
+			return nil, domain.NewError(domain.CodeStorageCorrupt, "review request attempt is missing", false)
+		}
+		return nil, err
+	}
+	if request.IssueID != issueID {
+		return nil, domain.NewError(domain.CodeStorageCorrupt, "review request is bound to an attempt for another issue", false)
+	}
 	return &request, nil
 }
 

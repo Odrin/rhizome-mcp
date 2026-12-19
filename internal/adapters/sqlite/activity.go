@@ -126,7 +126,7 @@ func loadIssueActivityFromQuery(ctx context.Context, query Queryer, canonicalIss
 	}
 	var reviews []domain.ReviewRequest
 	for _, item := range items {
-		if item.Review != nil && item.Review.Status == domain.ReviewRequestStatusOpen {
+		if item.Review != nil {
 			reviews = append(reviews, *item.Review)
 		}
 	}

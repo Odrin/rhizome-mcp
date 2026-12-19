@@ -638,7 +638,7 @@ func TestReviewAttemptRejectsCorruptTargetWithoutCompleting(t *testing.T) {
 }
 
 func TestReviewAttemptRejectsMismatchedTarget(t *testing.T) {
-	for _, field := range []string{"issue_id", "issue_version", "latest_event_id", "artifact_ids_json"} {
+	for _, field := range []string{"issue_id", "issue_version", "latest_event_id", "artifact_ids_json", "artifact_null_element"} {
 		t.Run(field, func(t *testing.T) {
 			fixture := newAttemptTestFixture(t, "review-target-mismatch")
 			defer fixture.close()
@@ -652,10 +652,14 @@ func TestReviewAttemptRejectsMismatchedTarget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			artifacts := []string{"artifact"}
+			if field == "artifact_null_element" {
+				artifacts = []string{""}
+			}
 			created, err := repository.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
 				RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issue.ID,
 				TargetIssueVersion: issue.Issue.Version, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
-				ArtifactIDs: []string{"artifact"}, Purposes: []string{"implementation"}, OccurredAt: fixture.clock.Now(),
+				ArtifactIDs: artifacts, Purposes: []string{"implementation"}, OccurredAt: fixture.clock.Now(),
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -676,6 +680,8 @@ func TestReviewAttemptRejectsMismatchedTarget(t *testing.T) {
 				value = created.Target.LatestEventID + 1
 			case "artifact_ids_json":
 				value = "null"
+			case "artifact_null_element":
+				field, value = "artifact_ids_json", "[null]"
 			}
 			if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
 				_, err := tx.ExecContext(ctx, `UPDATE review_targets SET `+field+` = ? WHERE id = ?`, value, created.Target.ID)
@@ -698,6 +704,51 @@ func TestReviewAttemptRejectsMismatchedTarget(t *testing.T) {
 				t.Fatalf("mismatched target wrote outcomes=%d approvals=%d", outcomes, approvals)
 			}
 		})
+	}
+}
+
+func TestReviewAttemptRejectsRequestBoundToAnotherIssue(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "review-cross-issue-binding")
+	defer fixture.close()
+	first := createAttemptIssue(t, fixture, "first issue", domain.StatusReview)
+	second := createAttemptIssue(t, fixture, "second issue", domain.StatusReview)
+	claim, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: first.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository, err := sqlite.NewReviewRepository(fixture.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := repository.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+		RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: second.ID,
+		TargetIssueVersion: second.Issue.Version, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
+		Purposes: []string{"implementation"}, OccurredAt: fixture.clock.Now(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE review_requests SET status = 'claimed', active_attempt_id = ? WHERE id = ?`, claim.Attempt.ID, created.Request.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	input := finishInput(claim, domain.AttemptOutcomeCompleted)
+	input.ReviewOutcome = reviewPointer(domain.ReviewOutcomeApproved)
+	if _, err := fixture.attempts.FinishAttempt(fixture.ctx, input); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+		t.Fatalf("FinishAttempt() error = %v, want STORAGE_CORRUPT", err)
+	}
+	interrupted := finishInput(claim, domain.AttemptOutcomeInterrupted)
+	interrupted.InterruptionReasonCode = interruptionPointer(domain.InterruptionReasonCodeHandoff)
+	if _, err := fixture.attempts.FinishAttempt(fixture.ctx, interrupted); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+		t.Fatalf("interrupted FinishAttempt() error = %v, want STORAGE_CORRUPT", err)
+	}
+	var approvals int
+	if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		return query.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_approvals WHERE request_id = ?`, created.Request.ID).Scan(&approvals)
+	}); err != nil || approvals != 0 {
+		t.Fatalf("approvals = %d, error = %v", approvals, err)
 	}
 }
 

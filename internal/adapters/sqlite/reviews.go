@@ -1102,6 +1102,8 @@ func validateReviewTarget(request domain.ReviewRequest, target domain.ReviewTarg
 func scanReviewRequestAndTargetRow(row scanner) (domain.ReviewRequest, domain.ReviewTarget, error) {
 	var request domain.ReviewRequest
 	var target reviewTargetRow
+	var targetID, targetIssueID, targetCreatedAt sql.NullString
+	var targetIssueVersion, targetEventID, targetVersion sql.NullInt64
 	var artifactIDsJSON, purposesJSON []byte
 	var status string
 	var supersedesID, activeAttemptID sql.NullString
@@ -1109,10 +1111,15 @@ func scanReviewRequestAndTargetRow(row scanner) (domain.ReviewRequest, domain.Re
 	var resolvedAtText sql.NullString
 	if err := row.Scan(&request.ID, &request.TargetID, &request.IssueID, &request.TargetIssueVersion, &request.TargetEventID,
 		&artifactIDsJSON, &purposesJSON, &status, &supersedesID, &activeAttemptID, &request.Version, &createdAtText, &resolvedAtText,
-		&target.ID, &target.IssueID, &target.IssueVersion, &target.LatestEventID, &target.ArtifactIDsJSON, &target.PurposesJSON, &target.Version, &target.CreatedAtText,
+		&targetID, &targetIssueID, &targetIssueVersion, &targetEventID, &target.ArtifactIDsJSON, &target.PurposesJSON, &targetVersion, &targetCreatedAt,
 	); err != nil {
 		return domain.ReviewRequest{}, domain.ReviewTarget{}, err
 	}
+	if !targetID.Valid || !targetIssueID.Valid || !targetIssueVersion.Valid || !targetEventID.Valid || !targetVersion.Valid || !targetCreatedAt.Valid {
+		return domain.ReviewRequest{}, domain.ReviewTarget{}, domain.NewError(domain.CodeStorageCorrupt, "review target is missing or incomplete", false)
+	}
+	target.ID, target.IssueID, target.CreatedAtText = targetID.String, targetIssueID.String, targetCreatedAt.String
+	target.IssueVersion, target.LatestEventID, target.Version = targetIssueVersion.Int64, targetEventID.Int64, targetVersion.Int64
 	if err := populateReviewRequest(&request, artifactIDsJSON, purposesJSON, status, supersedesID, activeAttemptID, createdAtText, resolvedAtText); err != nil {
 		return domain.ReviewRequest{}, domain.ReviewTarget{}, err
 	}
@@ -1369,9 +1376,19 @@ func unmarshalArtifactIDs(data []byte) ([]string, error) {
 	if len(data) == 0 {
 		return []string{}, nil
 	}
-	var values []string
-	if err := json.Unmarshal(data, &values); err != nil {
+	var nullableValues []*string
+	if err := json.Unmarshal(data, &nullableValues); err != nil {
 		return nil, domain.WrapError(err, domain.CodeStorageCorrupt, "stored artifact identifiers are invalid", false)
+	}
+	if nullableValues == nil {
+		return nil, nil
+	}
+	values := make([]string, len(nullableValues))
+	for i, value := range nullableValues {
+		if value == nil {
+			return nil, domain.NewError(domain.CodeStorageCorrupt, "stored artifact identifiers contain null", false)
+		}
+		values[i] = *value
 	}
 	return values, nil
 }

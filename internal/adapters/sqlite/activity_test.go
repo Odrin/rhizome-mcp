@@ -93,6 +93,41 @@ func TestActivityRepositoryLoadsReviewRequestEntry(t *testing.T) {
 	}
 }
 
+func TestActivityRejectsCorruptResolvedReviewTarget(t *testing.T) {
+	db, _, issue, now := newActivityTestFixture(t)
+	reviews, err := sqlite.NewReviewRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := reviews.CreateReviewRequest(context.Background(), ports.CreateReviewRequestCommand{
+		RequestID: "01ARZ3NDEKTSV4RRFFQ69G5FA1", TargetID: "01ARZ3NDEKTSV4RRFFQ69G5FA2",
+		IssueID: issue.ID, TargetIssueVersion: issue.Version, TargetEventID: currentEventPosition(t, context.Background(), db),
+		ArtifactIDs: []string{"artifact"}, Purposes: []string{"implementation"}, OccurredAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(context.Background(), func(ctx context.Context, tx sqlite.Executor) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE review_requests SET status = 'approved', resolved_at = ? WHERE id = ?`, sqlite.FormatStorageTime(now), created.Request.ID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE review_targets SET artifact_ids_json = 'null' WHERE id = ?`, created.Target.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	activity, err := sqlite.NewActivityRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = activity.GetIssueActivity(context.Background(), ports.GetIssueActivityCommand{
+		Input: domain.GetIssueActivityInput{IssueID: issue.ID, Types: []domain.ActivityCategory{domain.ActivityCategoryReviews}, Limit: 20},
+	})
+	if !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+		t.Fatalf("GetIssueActivity() error = %v, want STORAGE_CORRUPT", err)
+	}
+}
+
 // TestActivityRepositoryUnfilteredFeedIncludesReviews proves the documented
 // default (docs/03 10.4: "when omitted or empty, all categories are
 // returned... reviews" among them) actually matches domain.AllActivityCategories
