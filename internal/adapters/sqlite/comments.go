@@ -1,7 +1,6 @@
 package sqlite
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -36,30 +35,7 @@ func NewCommentRepository(database *DB) (*CommentRepository, error) {
 // AddComment still repeats this check in its writer transaction to close the
 // lookup/write race.
 func (repository *CommentRepository) LookupAddComment(ctx context.Context, key string, hash []byte) (domain.Comment, bool, error) {
-	var result domain.Comment
-	var found bool
-	err := repository.db.Read(ctx, func(ctx context.Context, query Queryer) error {
-		var savedHash []byte
-		var savedResponse string
-		err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-			WHERE operation = ? AND idempotency_key = ?`, addCommentOperation, key).Scan(&savedHash, &savedResponse)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(savedHash, hash) {
-			return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-				domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-		}
-		if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-			return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-		}
-		found = true
-		return nil
-	})
-	return result, found, err
+	return readIdempotencyJSON[domain.Comment](ctx, repository.db, addCommentOperation, key, hash)
 }
 
 // AddComment atomically inserts one comment and its compact issue event.
@@ -84,18 +60,12 @@ func (repository *CommentRepository) AddComment(ctx context.Context, command por
 	err = repository.transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
 		comment = domain.Comment{}
 		if command.IdempotencyKey != "" {
-			requestHash, responseJSON, found, err := uow.LookupIdempotency(ctx, addCommentOperation, command.IdempotencyKey)
+			saved, found, err := lookupUOWIdempotencyJSON[domain.Comment](ctx, uow, addCommentOperation, command.IdempotencyKey, command.RequestHash)
 			if err != nil {
 				return err
 			}
 			if found {
-				if !bytes.Equal(requestHash, command.RequestHash) {
-					return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-						domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-				}
-				if err := json.Unmarshal([]byte(responseJSON), &comment); err != nil {
-					return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-				}
+				comment = saved
 				return nil
 			}
 		}
@@ -131,12 +101,7 @@ func (repository *CommentRepository) AddComment(ctx context.Context, command por
 			return err
 		}
 		if command.IdempotencyKey != "" {
-			response, err := json.Marshal(comment)
-			if err != nil {
-				return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode comment response", false)
-			}
-			err = uow.StoreIdempotency(ctx, addCommentOperation, command.IdempotencyKey, command.RequestHash, response, now)
-			if err != nil {
+			if err := storeUOWIdempotencyJSON(ctx, uow, addCommentOperation, command.IdempotencyKey, command.RequestHash, comment, now, "cannot encode comment response"); err != nil {
 				return err
 			}
 		}

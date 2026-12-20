@@ -1489,3 +1489,82 @@ func (fixture *reviewRepositoryFixture) newID(t *testing.T) string {
 	}
 	return id
 }
+
+func TestReplaceReviewRequestIdempotencyCorruptConflictAndRollback(t *testing.T) {
+	fixture := newReviewFixture(t, "replace-idempotency-r1")
+	defer fixture.close()
+	issueID := fixture.insertIssue(t, "replace idempotency")
+	now := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	predecessor, err := fixture.repository.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+		RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issueID,
+		TargetIssueVersion: 1, TargetEventID: currentEventPosition(t, fixture.ctx, fixture.db),
+		Purposes: []string{"implementation"}, OccurredAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextVersion, nextEventID := advanceReviewedIssue(t, fixture.ctx, fixture.db, issueID, now)
+
+	// 1. Corrupt stored response_json returns CodeStorageCorrupt in both preflight and in-tx paths.
+	corruptKey := "replace-corrupt"
+	hashA := []byte("0123456789abcdef0123456789abcdef")
+	hashB := []byte("fedcba9876543210fedcba9876543210")
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO idempotency_records(idempotency_key, operation, request_hash, response_json, created_at)
+			VALUES (?, 'replace_review_request', ?, '[]', ?)`, corruptKey, hashA, sqlite.FormatStorageTime(now))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fixture.repository.LookupReplaceReviewRequest(fixture.ctx, corruptKey, hashA); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+		t.Fatalf("preflight corrupt error = %v, want CodeStorageCorrupt", err)
+	}
+	if _, err := fixture.repository.ReplaceReviewRequest(fixture.ctx, ports.ReplaceReviewRequestCommand{
+		PredecessorRequestID: predecessor.Request.ID, PredecessorExpectedVersion: predecessor.Request.Version,
+		SuccessorID: fixture.newID(t), SuccessorTargetID: fixture.newID(t),
+		TargetIssueVersion: nextVersion, TargetEventID: nextEventID,
+		OccurredAt: now, IdempotencyKey: corruptKey, RequestHash: hashA,
+	}); !errors.Is(err, &domain.Error{Code: domain.CodeStorageCorrupt}) {
+		t.Fatalf("in-tx corrupt error = %v, want CodeStorageCorrupt", err)
+	}
+
+	// 2. Conflicting hash returns CodeIdempotencyConflict.
+	if _, err := fixture.repository.ReplaceReviewRequest(fixture.ctx, ports.ReplaceReviewRequestCommand{
+		PredecessorRequestID: predecessor.Request.ID, PredecessorExpectedVersion: predecessor.Request.Version,
+		SuccessorID: fixture.newID(t), SuccessorTargetID: fixture.newID(t),
+		TargetIssueVersion: nextVersion, TargetEventID: nextEventID,
+		OccurredAt: now, IdempotencyKey: corruptKey, RequestHash: hashB,
+	}); !errors.Is(err, &domain.Error{Code: domain.CodeIdempotencyConflict}) {
+		t.Fatalf("in-tx conflict error = %v, want CodeIdempotencyConflict", err)
+	}
+
+	// 3. Failed idempotency insert rolls back the replacement.
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `CREATE TRIGGER fail_replace_idempotency
+			BEFORE INSERT ON idempotency_records
+			WHEN NEW.operation = 'replace_review_request'
+			BEGIN SELECT RAISE(ABORT, 'injected idempotency failure'); END`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	successorID := fixture.newID(t)
+	if _, err := fixture.repository.ReplaceReviewRequest(fixture.ctx, ports.ReplaceReviewRequestCommand{
+		PredecessorRequestID: predecessor.Request.ID, PredecessorExpectedVersion: predecessor.Request.Version,
+		SuccessorID: successorID, SuccessorTargetID: fixture.newID(t),
+		TargetIssueVersion: nextVersion, TargetEventID: nextEventID,
+		OccurredAt: now, IdempotencyKey: "replace-rollback", RequestHash: hashB,
+	}); err == nil {
+		t.Fatal("ReplaceReviewRequest succeeded despite failing idempotency insert")
+	}
+	gotPred, err := fixture.repository.GetReviewRequest(fixture.ctx, predecessor.Request.ID)
+	if err != nil || gotPred.Request.Status != domain.ReviewRequestStatusOpen {
+		t.Fatalf("predecessor after rollback = %+v, err=%v; want open", gotPred.Request, err)
+	}
+	var successorCount int
+	if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		return query.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_requests WHERE id = ?`, successorID).Scan(&successorCount)
+	}); err != nil || successorCount != 0 {
+		t.Fatalf("successor count after rollback = %d, err=%v; want 0", successorCount, err)
+	}
+}

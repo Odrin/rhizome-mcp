@@ -2,8 +2,6 @@ package sqlite
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"time"
 
 	"rhizome-mcp/internal/domain"
@@ -14,24 +12,11 @@ import (
 type unitOfWork struct{ tx Executor }
 
 func (uow unitOfWork) LookupIdempotency(ctx context.Context, operation, key string) ([]byte, string, bool, error) {
-	var hash []byte
-	var response string
-	err := uow.tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-		WHERE operation = ? AND idempotency_key = ?`, operation, key).Scan(&hash, &response)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, "", false, nil
-	}
-	if err != nil {
-		return nil, "", false, err
-	}
-	return hash, response, true, nil
+	return lookupIdempotencyRecord(ctx, uow.tx, operation, key)
 }
 
 func (uow unitOfWork) StoreIdempotency(ctx context.Context, operation, key string, requestHash []byte, responseJSON []byte, occurredAt time.Time) error {
-	_, err := uow.tx.ExecContext(ctx, `INSERT INTO idempotency_records(
-		idempotency_key, operation, request_hash, response_json, created_at
-	) VALUES (?, ?, ?, ?, ?)`, key, operation, requestHash, string(responseJSON), formatStorageTime(occurredAt))
-	return err
+	return storeIdempotencyRecord(ctx, uow.tx, operation, key, requestHash, responseJSON, occurredAt)
 }
 
 func (uow unitOfWork) AppendIssueEvent(ctx context.Context, issueID *string, eventType string, sessionID, attemptID *string, payload []byte, occurredAt time.Time) (int64, error) {

@@ -1,7 +1,6 @@
 package sqlite
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -18,30 +17,7 @@ const submitGateEvidenceOperation = "submit_gate_evidence"
 // transaction to close the lookup/write race, matching every other
 // idempotent mutation in this package.
 func (repository *AttemptRepository) LookupSubmitGateEvidence(ctx context.Context, key string, hash []byte) (ports.SubmitGateEvidenceResult, bool, error) {
-	var result ports.SubmitGateEvidenceResult
-	var found bool
-	err := repository.db.Read(ctx, func(ctx context.Context, query Queryer) error {
-		var savedHash []byte
-		var savedResponse string
-		err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-			WHERE operation = ? AND idempotency_key = ?`, submitGateEvidenceOperation, key).Scan(&savedHash, &savedResponse)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(savedHash, hash) {
-			return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-				domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-		}
-		if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-			return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-		}
-		found = true
-		return nil
-	})
-	return result, found, err
+	return readIdempotencyJSON[ports.SubmitGateEvidenceResult](ctx, repository.db, submitGateEvidenceOperation, key, hash)
 }
 
 // SubmitGateEvidence authenticates the caller's lease against the owning
@@ -64,23 +40,13 @@ func (repository *AttemptRepository) SubmitGateEvidence(ctx context.Context, com
 		result = ports.SubmitGateEvidenceResult{}
 		leaseExpired = false
 		if command.IdempotencyKey != "" {
-			var savedHash []byte
-			var savedResponse string
-			err := tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-				WHERE operation = ? AND idempotency_key = ?`, submitGateEvidenceOperation, command.IdempotencyKey).Scan(&savedHash, &savedResponse)
-			switch {
-			case err == nil:
-				if !bytes.Equal(savedHash, command.RequestHash) {
-					return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-						domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-				}
-				if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-					return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-				}
-				return nil
-			case err == sql.ErrNoRows:
-			default:
+			saved, found, err := lookupIdempotencyJSON[ports.SubmitGateEvidenceResult](ctx, tx, submitGateEvidenceOperation, command.IdempotencyKey, command.RequestHash)
+			if err != nil {
 				return err
+			}
+			if found {
+				result = saved
+				return nil
 			}
 		}
 
@@ -149,13 +115,7 @@ func (repository *AttemptRepository) SubmitGateEvidence(ctx context.Context, com
 		}
 		result.Evidence = evidence
 		if command.IdempotencyKey != "" {
-			response, err := json.Marshal(result)
-			if err != nil {
-				return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode evidence idempotency response", false)
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO idempotency_records(
-				idempotency_key, operation, request_hash, response_json, created_at
-			) VALUES (?, ?, ?, ?, ?)`, command.IdempotencyKey, submitGateEvidenceOperation, command.RequestHash, string(response), timestamp); err != nil {
+			if err := storeIdempotencyJSON(ctx, tx, submitGateEvidenceOperation, command.IdempotencyKey, command.RequestHash, result, now, "cannot encode evidence idempotency response"); err != nil {
 				return err
 			}
 		}

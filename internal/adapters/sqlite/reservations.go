@@ -1,7 +1,6 @@
 package sqlite
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -87,30 +86,7 @@ func (row reservationRow) toDomain() domain.Reservation {
 // transaction starts. AcquireReservations still repeats this check in its
 // writer transaction to close the lookup/write race.
 func (repository *ReservationRepository) LookupAcquireReservations(ctx context.Context, key string, hash []byte) ([]domain.Reservation, bool, error) {
-	var result []domain.Reservation
-	var found bool
-	err := repository.db.Read(ctx, func(ctx context.Context, query Queryer) error {
-		var savedHash []byte
-		var savedResponse string
-		err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-			WHERE operation = ? AND idempotency_key = ?`, acquireReservationsOperation, key).Scan(&savedHash, &savedResponse)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(savedHash, hash) {
-			return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-				domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-		}
-		if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-			return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-		}
-		found = true
-		return nil
-	})
-	return result, found, err
+	return readIdempotencyJSON[[]domain.Reservation](ctx, repository.db, acquireReservationsOperation, key, hash)
 }
 
 // AcquireReservations normalizes and validates command's resources, then --
@@ -151,18 +127,12 @@ func (repository *ReservationRepository) AcquireReservations(ctx context.Context
 	err = repository.transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
 		reservations = nil
 		if command.IdempotencyKey != "" {
-			requestHash, responseJSON, found, err := uow.LookupIdempotency(ctx, acquireReservationsOperation, command.IdempotencyKey)
+			saved, found, err := lookupUOWIdempotencyJSON[[]domain.Reservation](ctx, uow, acquireReservationsOperation, command.IdempotencyKey, command.RequestHash)
 			if err != nil {
 				return err
 			}
 			if found {
-				if !bytes.Equal(requestHash, command.RequestHash) {
-					return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-						domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-				}
-				if err := json.Unmarshal([]byte(responseJSON), &reservations); err != nil {
-					return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-				}
+				reservations = saved
 				return nil
 			}
 		}
@@ -175,11 +145,7 @@ func (repository *ReservationRepository) AcquireReservations(ctx context.Context
 		reservations = acquired
 
 		if command.IdempotencyKey != "" {
-			response, err := json.Marshal(reservations)
-			if err != nil {
-				return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode reservation response", false)
-			}
-			if err := uow.StoreIdempotency(ctx, acquireReservationsOperation, command.IdempotencyKey, command.RequestHash, response, now); err != nil {
+			if err := storeUOWIdempotencyJSON(ctx, uow, acquireReservationsOperation, command.IdempotencyKey, command.RequestHash, reservations, now, "cannot encode reservation response"); err != nil {
 				return err
 			}
 		}

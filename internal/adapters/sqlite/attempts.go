@@ -263,25 +263,25 @@ func (repository *AttemptRepository) ClaimIssue(ctx context.Context, command por
 			return err
 		}
 		if command.IdempotencyKey != "" {
-			var savedHash []byte
-			var savedResponse string
-			err := tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-				WHERE operation = ? AND idempotency_key = ?`, claimIssueOperation, command.IdempotencyKey).Scan(&savedHash, &savedResponse)
-			switch {
-			case err == nil:
+			savedHash, savedResponse, found, err := lookupIdempotencyRecord(ctx, tx, claimIssueOperation, command.IdempotencyKey)
+			if err != nil {
+				return err
+			}
+			if found {
 				if !bytes.Equal(savedHash, command.RequestHash) {
 					if len(command.LegacyHash) != 32 || !bytes.Equal(savedHash, command.LegacyHash) {
-						return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-							domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
+						return idempotencyConflictError()
 					}
 					if _, err := tx.ExecContext(ctx, `UPDATE idempotency_records SET request_hash = ? WHERE operation = ? AND idempotency_key = ?`,
 						command.RequestHash, claimIssueOperation, command.IdempotencyKey); err != nil {
 						return err
 					}
 				}
-				if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-					return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
+				replayed, err := decodeIdempotencyResponse[ports.ClaimIssueResult](savedResponse)
+				if err != nil {
+					return err
 				}
+				result = replayed
 				// The persisted response never carries a lease token (see
 				// ports.ClaimIssueResult.LeaseToken), so replay cannot serve
 				// the original secret. If the attempt is still active,
@@ -329,9 +329,6 @@ func (repository *AttemptRepository) ClaimIssue(ctx context.Context, command por
 				result.Attempt.LeaseExpiresAt = expires
 				result.LeaseToken = command.LeaseToken
 				return nil
-			case err == sql.ErrNoRows:
-			default:
-				return err
 			}
 		}
 		issue, err := loadIssueForMutation(ctx, tx, command.Identifier)
@@ -436,14 +433,7 @@ func (repository *AttemptRepository) ClaimIssue(ctx context.Context, command por
 		}
 		result.Projection = projection
 		if command.IdempotencyKey != "" {
-			response, err := json.Marshal(result)
-			if err != nil {
-				return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode claim response", false)
-			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO idempotency_records(
-				idempotency_key, operation, request_hash, response_json, created_at
-			) VALUES (?, ?, ?, ?, ?)`, command.IdempotencyKey, claimIssueOperation, command.RequestHash, string(response), timestamp)
-			if err != nil {
+			if err := storeIdempotencyJSON(ctx, tx, claimIssueOperation, command.IdempotencyKey, command.RequestHash, result, now, "cannot encode claim response"); err != nil {
 				return err
 			}
 		}
@@ -668,30 +658,7 @@ func listActiveAttemptsSnapshot(ctx context.Context, query Queryer, now time.Tim
 // are allocated. SaveAttemptNote still repeats this check in its writer
 // transaction to close the lookup/write race.
 func (repository *AttemptRepository) LookupSaveAttemptNote(ctx context.Context, key string, hash []byte) (ports.SaveAttemptNoteResult, bool, error) {
-	var result ports.SaveAttemptNoteResult
-	var found bool
-	err := repository.db.Read(ctx, func(ctx context.Context, query Queryer) error {
-		var savedHash []byte
-		var savedResponse string
-		err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-			WHERE operation = ? AND idempotency_key = ?`, saveAttemptNoteOperation, key).Scan(&savedHash, &savedResponse)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(savedHash, hash) {
-			return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-				domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-		}
-		if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-			return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-		}
-		found = true
-		return nil
-	})
-	return result, found, err
+	return readIdempotencyJSON[ports.SaveAttemptNoteResult](ctx, repository.db, saveAttemptNoteOperation, key, hash)
 }
 
 func (repository *AttemptRepository) SaveAttemptNote(ctx context.Context, command ports.SaveAttemptNoteCommand) (ports.SaveAttemptNoteResult, error) {
@@ -717,23 +684,13 @@ func (repository *AttemptRepository) SaveAttemptNote(ctx context.Context, comman
 		result = ports.SaveAttemptNoteResult{}
 		leaseExpired = false
 		if command.IdempotencyKey != "" {
-			var savedHash []byte
-			var savedResponse string
-			err := tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-				WHERE operation = ? AND idempotency_key = ?`, saveAttemptNoteOperation, command.IdempotencyKey).Scan(&savedHash, &savedResponse)
-			switch {
-			case err == nil:
-				if !bytes.Equal(savedHash, command.RequestHash) {
-					return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-						domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-				}
-				if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-					return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-				}
-				return nil
-			case err == sql.ErrNoRows:
-			default:
+			saved, found, err := lookupIdempotencyJSON[ports.SaveAttemptNoteResult](ctx, tx, saveAttemptNoteOperation, command.IdempotencyKey, command.RequestHash)
+			if err != nil {
 				return err
+			}
+			if found {
+				result = saved
+				return nil
 			}
 		}
 		issueID, _, expired, err := authenticateActiveAttempt(ctx, tx, command.AttemptID, command.TokenHash, now, nil)
@@ -803,14 +760,7 @@ func (repository *AttemptRepository) SaveAttemptNote(ctx context.Context, comman
 			NextSteps: append([]string(nil), command.NextSteps...), Important: command.Important, CreatedAt: now,
 		}
 		if command.IdempotencyKey != "" {
-			response, err := json.Marshal(result)
-			if err != nil {
-				return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode attempt note response", false)
-			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO idempotency_records(
-				idempotency_key, operation, request_hash, response_json, created_at
-			) VALUES (?, ?, ?, ?, ?)`, command.IdempotencyKey, saveAttemptNoteOperation, command.RequestHash, string(response), timestamp)
-			if err != nil {
+			if err := storeIdempotencyJSON(ctx, tx, saveAttemptNoteOperation, command.IdempotencyKey, command.RequestHash, result, now, "cannot encode attempt note response"); err != nil {
 				return err
 			}
 		}
@@ -826,30 +776,7 @@ func (repository *AttemptRepository) SaveAttemptNote(ctx context.Context, comman
 }
 
 func (repository *AttemptRepository) LookupReserveResources(ctx context.Context, key string, hash []byte) (ports.ReserveResourcesResult, bool, error) {
-	var result ports.ReserveResourcesResult
-	var found bool
-	err := repository.db.Read(ctx, func(ctx context.Context, query Queryer) error {
-		var savedHash []byte
-		var savedResponse string
-		err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-			WHERE operation = ? AND idempotency_key = ?`, reserveResourcesOperation, key).Scan(&savedHash, &savedResponse)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(savedHash, hash) {
-			return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-				domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-		}
-		if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-			return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-		}
-		found = true
-		return nil
-	})
-	return result, found, err
+	return readIdempotencyJSON[ports.ReserveResourcesResult](ctx, repository.db, reserveResourcesOperation, key, hash)
 }
 
 // ReserveResources authenticates AttemptID's lease, requiring a work-kind
@@ -877,7 +804,6 @@ func (repository *AttemptRepository) ReserveResources(ctx context.Context, comma
 		return ports.ReserveResourcesResult{}, err
 	}
 	now := command.OccurredAt.UTC()
-	timestamp := formatStorageTime(now)
 	var result ports.ReserveResourcesResult
 	var leaseExpired bool
 	writeErr := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
@@ -888,23 +814,13 @@ func (repository *AttemptRepository) ReserveResources(ctx context.Context, comma
 			return err
 		}
 		if command.IdempotencyKey != "" {
-			var savedHash []byte
-			var savedResponse string
-			err := tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-				WHERE operation = ? AND idempotency_key = ?`, reserveResourcesOperation, command.IdempotencyKey).Scan(&savedHash, &savedResponse)
-			switch {
-			case err == nil:
-				if !bytes.Equal(savedHash, command.RequestHash) {
-					return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-						domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-				}
-				if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-					return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-				}
-				return nil
-			case err == sql.ErrNoRows:
-			default:
+			saved, found, err := lookupIdempotencyJSON[ports.ReserveResourcesResult](ctx, tx, reserveResourcesOperation, command.IdempotencyKey, command.RequestHash)
+			if err != nil {
 				return err
+			}
+			if found {
+				result = saved
+				return nil
 			}
 		}
 		workKind := domain.AttemptKindWork
@@ -922,13 +838,7 @@ func (repository *AttemptRepository) ReserveResources(ctx context.Context, comma
 		}
 		result.Reservations = reservations
 		if command.IdempotencyKey != "" {
-			response, err := json.Marshal(result)
-			if err != nil {
-				return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode reserve resources response", false)
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO idempotency_records(
-				idempotency_key, operation, request_hash, response_json, created_at
-			) VALUES (?, ?, ?, ?, ?)`, command.IdempotencyKey, reserveResourcesOperation, command.RequestHash, string(response), timestamp); err != nil {
+			if err := storeIdempotencyJSON(ctx, tx, reserveResourcesOperation, command.IdempotencyKey, command.RequestHash, result, now, "cannot encode reserve resources response"); err != nil {
 				return err
 			}
 		}
@@ -944,30 +854,7 @@ func (repository *AttemptRepository) ReserveResources(ctx context.Context, comma
 }
 
 func (repository *AttemptRepository) LookupReleaseResources(ctx context.Context, key string, hash []byte) (ports.ReleaseResourcesResult, bool, error) {
-	var result ports.ReleaseResourcesResult
-	var found bool
-	err := repository.db.Read(ctx, func(ctx context.Context, query Queryer) error {
-		var savedHash []byte
-		var savedResponse string
-		err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-			WHERE operation = ? AND idempotency_key = ?`, releaseResourcesOperation, key).Scan(&savedHash, &savedResponse)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(savedHash, hash) {
-			return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-				domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-		}
-		if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-			return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-		}
-		found = true
-		return nil
-	})
-	return result, found, err
+	return readIdempotencyJSON[ports.ReleaseResourcesResult](ctx, repository.db, releaseResourcesOperation, key, hash)
 }
 
 // ReleaseResources authenticates AttemptID's lease, requiring a work-kind
@@ -984,30 +871,19 @@ func (repository *AttemptRepository) ReleaseResources(ctx context.Context, comma
 		return ports.ReleaseResourcesResult{}, domain.NewError(domain.CodeInvalidArgument, "release resources command is invalid", false)
 	}
 	now := command.OccurredAt.UTC()
-	timestamp := formatStorageTime(now)
 	var result ports.ReleaseResourcesResult
 	var leaseExpired bool
 	writeErr := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.ReleaseResourcesResult{}
 		leaseExpired = false
 		if command.IdempotencyKey != "" {
-			var savedHash []byte
-			var savedResponse string
-			err := tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-				WHERE operation = ? AND idempotency_key = ?`, releaseResourcesOperation, command.IdempotencyKey).Scan(&savedHash, &savedResponse)
-			switch {
-			case err == nil:
-				if !bytes.Equal(savedHash, command.RequestHash) {
-					return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-						domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-				}
-				if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-					return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-				}
-				return nil
-			case err == sql.ErrNoRows:
-			default:
+			saved, found, err := lookupIdempotencyJSON[ports.ReleaseResourcesResult](ctx, tx, releaseResourcesOperation, command.IdempotencyKey, command.RequestHash)
+			if err != nil {
 				return err
+			}
+			if found {
+				result = saved
+				return nil
 			}
 		}
 		workKind := domain.AttemptKindWork
@@ -1025,13 +901,7 @@ func (repository *AttemptRepository) ReleaseResources(ctx context.Context, comma
 		}
 		result.Reservations = released
 		if command.IdempotencyKey != "" {
-			response, err := json.Marshal(result)
-			if err != nil {
-				return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode release resources response", false)
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO idempotency_records(
-				idempotency_key, operation, request_hash, response_json, created_at
-			) VALUES (?, ?, ?, ?, ?)`, command.IdempotencyKey, releaseResourcesOperation, command.RequestHash, string(response), timestamp); err != nil {
+			if err := storeIdempotencyJSON(ctx, tx, releaseResourcesOperation, command.IdempotencyKey, command.RequestHash, result, now, "cannot encode release resources response"); err != nil {
 				return err
 			}
 		}
@@ -1104,25 +974,9 @@ func validateFinishIdempotency(key string, hash []byte) error {
 }
 
 func lookupFinishedAttempt(ctx context.Context, query Queryer, key string, hash []byte) (ports.FinishAttemptResult, bool, error) {
-	var savedHash []byte
-	var savedResponse string
-	err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-		WHERE operation = ? AND idempotency_key = ?`, finishAttemptOperation, key).Scan(&savedHash, &savedResponse)
-	if err == sql.ErrNoRows {
-		return ports.FinishAttemptResult{}, false, nil
-	}
-	if err != nil {
+	result, found, err := lookupIdempotencyJSON[ports.FinishAttemptResult](ctx, query, finishAttemptOperation, key, hash)
+	if err != nil || !found {
 		return ports.FinishAttemptResult{}, false, err
-	}
-	if !bytes.Equal(savedHash, hash) {
-		return ports.FinishAttemptResult{}, false, domain.NewError(domain.CodeIdempotencyConflict,
-			"idempotency key was used with a different request", false,
-			domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-	}
-	var result ports.FinishAttemptResult
-	if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-		return ports.FinishAttemptResult{}, false, domain.WrapError(err, domain.CodeStorageCorrupt,
-			"stored idempotency response is invalid", false)
 	}
 	for index := range result.Artifacts {
 		if bytes.Equal(result.Artifacts[index].Metadata, []byte("null")) {
@@ -1625,14 +1479,7 @@ func (repository *AttemptRepository) FinishAttempt(ctx context.Context, command 
 		}
 		result = ports.FinishAttemptResult{Attempt: attempt, Issue: issue, Warnings: warnings, LatestEventID: latestEventID, Artifacts: result.Artifacts}
 		if command.IdempotencyKey != "" {
-			response, err := json.Marshal(result)
-			if err != nil {
-				return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode finish response", false)
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO idempotency_records(
-				idempotency_key, operation, request_hash, response_json, created_at
-			) VALUES (?, ?, ?, ?, ?)`, command.IdempotencyKey, finishAttemptOperation, command.RequestHash,
-				string(response), timestamp); err != nil {
+			if err := storeIdempotencyJSON(ctx, tx, finishAttemptOperation, command.IdempotencyKey, command.RequestHash, result, now, "cannot encode finish response"); err != nil {
 				return err
 			}
 		}

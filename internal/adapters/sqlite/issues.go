@@ -1,7 +1,6 @@
 package sqlite
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -37,30 +36,7 @@ func NewIssueRepository(database *DB) (*IssueRepository, error) {
 // LookupCreateIssue serves a replay before IDs are allocated. Create still
 // repeats this check in its writer transaction to close the lookup/write race.
 func (repository *IssueRepository) LookupCreateIssue(ctx context.Context, key string, hash []byte) (domain.Issue, bool, error) {
-	var result domain.Issue
-	var found bool
-	err := repository.db.Read(ctx, func(ctx context.Context, query Queryer) error {
-		var savedHash []byte
-		var savedResponse string
-		err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-			WHERE operation = ? AND idempotency_key = ?`, createIssueOperation, key).Scan(&savedHash, &savedResponse)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(savedHash, hash) {
-			return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-				domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-		}
-		if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-			return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-		}
-		found = true
-		return nil
-	})
-	return result, found, err
+	return readIdempotencyJSON[domain.Issue](ctx, repository.db, createIssueOperation, key, hash)
 }
 
 // CreateIssue atomically allocates a project-local sequence number, inserts the
@@ -80,23 +56,13 @@ func (repository *IssueRepository) CreateIssue(ctx context.Context, command port
 	err = repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		issue = domain.Issue{}
 		if command.IdempotencyKey != "" {
-			var savedHash []byte
-			var savedResponse string
-			err := tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-				WHERE operation = ? AND idempotency_key = ?`, createIssueOperation, command.IdempotencyKey).Scan(&savedHash, &savedResponse)
-			switch {
-			case err == nil:
-				if !bytes.Equal(savedHash, command.RequestHash) {
-					return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-						domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-				}
-				if err := json.Unmarshal([]byte(savedResponse), &issue); err != nil {
-					return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-				}
-				return nil
-			case err == sql.ErrNoRows:
-			default:
+			saved, found, err := lookupIdempotencyJSON[domain.Issue](ctx, tx, createIssueOperation, command.IdempotencyKey, command.RequestHash)
+			if err != nil {
 				return err
+			}
+			if found {
+				issue = saved
+				return nil
 			}
 		}
 		if point, gated := enforcementPointForCreateStatus(input.Status); gated {
@@ -180,14 +146,7 @@ func (repository *IssueRepository) CreateIssue(ctx context.Context, command port
 			Labels:             labels,
 		}
 		if command.IdempotencyKey != "" {
-			response, err := json.Marshal(issue)
-			if err != nil {
-				return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode issue create response", false)
-			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO idempotency_records(
-				idempotency_key, operation, request_hash, response_json, created_at
-			) VALUES (?, ?, ?, ?, ?)`, command.IdempotencyKey, createIssueOperation, command.RequestHash, string(response), timestamp)
-			if err != nil {
+			if err := storeIdempotencyJSON(ctx, tx, createIssueOperation, command.IdempotencyKey, command.RequestHash, issue, now, "cannot encode issue create response"); err != nil {
 				return err
 			}
 		}
@@ -254,30 +213,7 @@ func loadIssueByIdentifier(ctx context.Context, query Queryer, identifier domain
 // LookupUpdateIssue serves a replay before label IDs are allocated. Update
 // still repeats this check in its writer transaction to close the lookup/write race.
 func (repository *IssueRepository) LookupUpdateIssue(ctx context.Context, key string, hash []byte) (ports.UpdateIssueResult, bool, error) {
-	var result ports.UpdateIssueResult
-	var found bool
-	err := repository.db.Read(ctx, func(ctx context.Context, query Queryer) error {
-		var savedHash []byte
-		var savedResponse string
-		err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-			WHERE operation = ? AND idempotency_key = ?`, updateIssueOperation, key).Scan(&savedHash, &savedResponse)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(savedHash, hash) {
-			return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-				domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-		}
-		if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-			return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-		}
-		found = true
-		return nil
-	})
-	return result, found, err
+	return readIdempotencyJSON[ports.UpdateIssueResult](ctx, repository.db, updateIssueOperation, key, hash)
 }
 
 // UpdateIssue atomically validates the current projection, conditionally
@@ -289,23 +225,13 @@ func (repository *IssueRepository) UpdateIssue(ctx context.Context, command port
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.UpdateIssueResult{}
 		if command.IdempotencyKey != "" {
-			var savedHash []byte
-			var savedResponse string
-			err := tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-				WHERE operation = ? AND idempotency_key = ?`, updateIssueOperation, command.IdempotencyKey).Scan(&savedHash, &savedResponse)
-			switch {
-			case err == nil:
-				if !bytes.Equal(savedHash, command.RequestHash) {
-					return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-						domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-				}
-				if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-					return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-				}
-				return nil
-			case err == sql.ErrNoRows:
-			default:
+			saved, found, err := lookupIdempotencyJSON[ports.UpdateIssueResult](ctx, tx, updateIssueOperation, command.IdempotencyKey, command.RequestHash)
+			if err != nil {
 				return err
+			}
+			if found {
+				result = saved
+				return nil
 			}
 		}
 		current, err := loadIssueForMutation(ctx, tx, command.Identifier)
@@ -417,14 +343,7 @@ func (repository *IssueRepository) UpdateIssue(ctx context.Context, command port
 		}
 		result = ports.UpdateIssueResult{Issue: next, ChangedFields: append([]string(nil), changedFields...)}
 		if command.IdempotencyKey != "" {
-			response, err := json.Marshal(result)
-			if err != nil {
-				return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode issue update response", false)
-			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO idempotency_records(
-				idempotency_key, operation, request_hash, response_json, created_at
-			) VALUES (?, ?, ?, ?, ?)`, command.IdempotencyKey, updateIssueOperation, command.RequestHash, string(response), timestamp)
-			if err != nil {
+			if err := storeIdempotencyJSON(ctx, tx, updateIssueOperation, command.IdempotencyKey, command.RequestHash, result, now, "cannot encode issue update response"); err != nil {
 				return err
 			}
 		}
@@ -440,30 +359,7 @@ func (repository *IssueRepository) UpdateIssue(ctx context.Context, command port
 // Archive still repeats this check in its writer transaction to close the
 // lookup/write race.
 func (repository *IssueRepository) LookupArchiveIssue(ctx context.Context, key string, hash []byte) (ports.ArchiveIssueResult, bool, error) {
-	var result ports.ArchiveIssueResult
-	var found bool
-	err := repository.db.Read(ctx, func(ctx context.Context, query Queryer) error {
-		var savedHash []byte
-		var savedResponse string
-		err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-			WHERE operation = ? AND idempotency_key = ?`, archiveIssueOperation, key).Scan(&savedHash, &savedResponse)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(savedHash, hash) {
-			return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-				domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-		}
-		if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-			return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-		}
-		found = true
-		return nil
-	})
-	return result, found, err
+	return readIdempotencyJSON[ports.ArchiveIssueResult](ctx, repository.db, archiveIssueOperation, key, hash)
 }
 
 // ArchiveIssue atomically protects against active attempts, conditionally
@@ -475,23 +371,13 @@ func (repository *IssueRepository) ArchiveIssue(ctx context.Context, command por
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.ArchiveIssueResult{}
 		if command.IdempotencyKey != "" {
-			var savedHash []byte
-			var savedResponse string
-			err := tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-				WHERE operation = ? AND idempotency_key = ?`, archiveIssueOperation, command.IdempotencyKey).Scan(&savedHash, &savedResponse)
-			switch {
-			case err == nil:
-				if !bytes.Equal(savedHash, command.RequestHash) {
-					return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-						domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-				}
-				if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-					return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-				}
-				return nil
-			case err == sql.ErrNoRows:
-			default:
+			saved, found, err := lookupIdempotencyJSON[ports.ArchiveIssueResult](ctx, tx, archiveIssueOperation, command.IdempotencyKey, command.RequestHash)
+			if err != nil {
 				return err
+			}
+			if found {
+				result = saved
+				return nil
 			}
 		}
 		current, err := loadIssueForMutation(ctx, tx, command.Identifier)
@@ -568,14 +454,7 @@ func (repository *IssueRepository) ArchiveIssue(ctx context.Context, command por
 			return err
 		}
 		if command.IdempotencyKey != "" {
-			response, err := json.Marshal(result)
-			if err != nil {
-				return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode issue archive response", false)
-			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO idempotency_records(
-				idempotency_key, operation, request_hash, response_json, created_at
-			) VALUES (?, ?, ?, ?, ?)`, command.IdempotencyKey, archiveIssueOperation, command.RequestHash, string(response), timestamp)
-			if err != nil {
+			if err := storeIdempotencyJSON(ctx, tx, archiveIssueOperation, command.IdempotencyKey, command.RequestHash, result, now, "cannot encode issue archive response"); err != nil {
 				return err
 			}
 		}
@@ -589,30 +468,7 @@ func (repository *IssueRepository) ArchiveIssue(ctx context.Context, command por
 
 // LookupUnarchiveIssue serves a replay before the writer transaction begins.
 func (repository *IssueRepository) LookupUnarchiveIssue(ctx context.Context, key string, hash []byte) (ports.UnarchiveIssueResult, bool, error) {
-	var result ports.UnarchiveIssueResult
-	var found bool
-	err := repository.db.Read(ctx, func(ctx context.Context, query Queryer) error {
-		var savedHash []byte
-		var savedResponse string
-		err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-			WHERE operation = ? AND idempotency_key = ?`, unarchiveIssueOperation, key).Scan(&savedHash, &savedResponse)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(savedHash, hash) {
-			return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-				domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-		}
-		if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-			return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-		}
-		found = true
-		return nil
-	})
-	return result, found, err
+	return readIdempotencyJSON[ports.UnarchiveIssueResult](ctx, repository.db, unarchiveIssueOperation, key, hash)
 }
 
 // UnarchiveIssue atomically validates the current projection, conditionally restores visibility, and appends its one corresponding event.
@@ -623,23 +479,13 @@ func (repository *IssueRepository) UnarchiveIssue(ctx context.Context, command p
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.UnarchiveIssueResult{}
 		if command.IdempotencyKey != "" {
-			var savedHash []byte
-			var savedResponse string
-			err := tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-				WHERE operation = ? AND idempotency_key = ?`, unarchiveIssueOperation, command.IdempotencyKey).Scan(&savedHash, &savedResponse)
-			switch {
-			case err == nil:
-				if !bytes.Equal(savedHash, command.RequestHash) {
-					return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-						domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-				}
-				if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-					return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-				}
-				return nil
-			case err == sql.ErrNoRows:
-			default:
+			saved, found, err := lookupIdempotencyJSON[ports.UnarchiveIssueResult](ctx, tx, unarchiveIssueOperation, command.IdempotencyKey, command.RequestHash)
+			if err != nil {
 				return err
+			}
+			if found {
+				result = saved
+				return nil
 			}
 		}
 		current, err := loadIssueForMutation(ctx, tx, command.Identifier)
@@ -711,14 +557,7 @@ func (repository *IssueRepository) UnarchiveIssue(ctx context.Context, command p
 			return err
 		}
 		if command.IdempotencyKey != "" {
-			response, err := json.Marshal(result)
-			if err != nil {
-				return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode issue unarchive response", false)
-			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO idempotency_records(
-				idempotency_key, operation, request_hash, response_json, created_at
-			) VALUES (?, ?, ?, ?, ?)`, command.IdempotencyKey, unarchiveIssueOperation, command.RequestHash, string(response), timestamp)
-			if err != nil {
+			if err := storeIdempotencyJSON(ctx, tx, unarchiveIssueOperation, command.IdempotencyKey, command.RequestHash, result, now, "cannot encode issue unarchive response"); err != nil {
 				return err
 			}
 		}

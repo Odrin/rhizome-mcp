@@ -1,7 +1,6 @@
 package sqlite
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -36,30 +35,7 @@ func NewRelationRepository(database *DB) (*RelationRepository, error) {
 // allocated. ManageIssueRelation still repeats this check in its writer
 // transaction to close the lookup/write race.
 func (repository *RelationRepository) LookupManageIssueRelation(ctx context.Context, key string, hash []byte) (ports.ManageIssueRelationResult, bool, error) {
-	var result ports.ManageIssueRelationResult
-	var found bool
-	err := repository.db.Read(ctx, func(ctx context.Context, query Queryer) error {
-		var savedHash []byte
-		var savedResponse string
-		err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-			WHERE operation = ? AND idempotency_key = ?`, manageIssueRelationOperation, key).Scan(&savedHash, &savedResponse)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(savedHash, hash) {
-			return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-				domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-		}
-		if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-			return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-		}
-		found = true
-		return nil
-	})
-	return result, found, err
+	return readIdempotencyJSON[ports.ManageIssueRelationResult](ctx, repository.db, manageIssueRelationOperation, key, hash)
 }
 
 // ManageIssueRelation atomically resolves endpoints, canonicalizes related_to,
@@ -83,18 +59,12 @@ func (repository *RelationRepository) ManageIssueRelation(ctx context.Context, c
 	err := repository.transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
 		result = ports.ManageIssueRelationResult{}
 		if command.IdempotencyKey != "" {
-			requestHash, responseJSON, found, err := uow.LookupIdempotency(ctx, manageIssueRelationOperation, command.IdempotencyKey)
+			saved, found, err := lookupUOWIdempotencyJSON[ports.ManageIssueRelationResult](ctx, uow, manageIssueRelationOperation, command.IdempotencyKey, command.RequestHash)
 			if err != nil {
 				return err
 			}
 			if found {
-				if !bytes.Equal(requestHash, command.RequestHash) {
-					return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-						domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-				}
-				if err := json.Unmarshal([]byte(responseJSON), &result); err != nil {
-					return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-				}
+				result = saved
 				return nil
 			}
 		}
@@ -177,12 +147,7 @@ func (repository *RelationRepository) ManageIssueRelation(ctx context.Context, c
 			return err
 		}
 		if command.IdempotencyKey != "" {
-			response, err := json.Marshal(result)
-			if err != nil {
-				return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode relation response", false)
-			}
-			err = uow.StoreIdempotency(ctx, manageIssueRelationOperation, command.IdempotencyKey, command.RequestHash, response, now)
-			if err != nil {
+			if err := storeUOWIdempotencyJSON(ctx, uow, manageIssueRelationOperation, command.IdempotencyKey, command.RequestHash, result, now, "cannot encode relation response"); err != nil {
 				return err
 			}
 		}

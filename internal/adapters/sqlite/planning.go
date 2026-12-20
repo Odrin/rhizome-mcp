@@ -1,7 +1,6 @@
 package sqlite
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -33,33 +32,12 @@ func (repository *PlanningRepository) ValidateIssuePlan(ctx context.Context, pla
 	return details, err
 }
 
+const applyIssuePlanOperation = "apply_issue_plan"
+
 // LookupAppliedIssuePlan serves a replay before IDs are allocated. Apply still
 // repeats this check in its writer transaction to close the lookup/write race.
 func (repository *PlanningRepository) LookupAppliedIssuePlan(ctx context.Context, key string, hash []byte) (ports.ApplyIssuePlanResult, bool, error) {
-	var result ports.ApplyIssuePlanResult
-	var found bool
-	err := repository.db.Read(ctx, func(ctx context.Context, query Queryer) error {
-		var savedHash []byte
-		var savedResponse string
-		err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-			WHERE operation = 'apply_issue_plan' AND idempotency_key = ?`, key).Scan(&savedHash, &savedResponse)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(savedHash, hash) {
-			return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-				domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-		}
-		if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-			return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-		}
-		found = true
-		return nil
-	})
-	return result, found, err
+	return readIdempotencyJSON[ports.ApplyIssuePlanResult](ctx, repository.db, applyIssuePlanOperation, key, hash)
 }
 
 func (repository *PlanningRepository) ApplyIssuePlan(ctx context.Context, command ports.ApplyIssuePlanCommand) (ports.ApplyIssuePlanResult, error) {
@@ -69,22 +47,13 @@ func (repository *PlanningRepository) ApplyIssuePlan(ctx context.Context, comman
 	var result ports.ApplyIssuePlanResult
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.ApplyIssuePlanResult{}
-		var savedHash []byte
-		var savedResponse string
-		err := tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-			WHERE operation = 'apply_issue_plan' AND idempotency_key = ?`, command.IdempotencyKey).Scan(&savedHash, &savedResponse)
-		switch {
-		case err == nil:
-			if !bytes.Equal(savedHash, command.RequestHash) {
-				return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-					domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-			}
-			if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-				return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-			}
-			return nil
-		case err != sql.ErrNoRows:
+		saved, found, err := lookupIdempotencyJSON[ports.ApplyIssuePlanResult](ctx, tx, applyIssuePlanOperation, command.IdempotencyKey, command.RequestHash)
+		if err != nil {
 			return err
+		}
+		if found {
+			result = saved
+			return nil
 		}
 		details, err := validatePlanAgainstStore(ctx, tx, command.Plan)
 		if err != nil {
@@ -97,15 +66,7 @@ func (repository *PlanningRepository) ApplyIssuePlan(ctx context.Context, comman
 		if err != nil {
 			return err
 		}
-		response, err := json.Marshal(result)
-		if err != nil {
-			return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode plan response", false)
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO idempotency_records(
-			idempotency_key, operation, request_hash, response_json, created_at
-		) VALUES (?, 'apply_issue_plan', ?, ?, ?)`,
-			command.IdempotencyKey, command.RequestHash, string(response), formatStorageTime(command.OccurredAt))
-		return err
+		return storeIdempotencyJSON(ctx, tx, applyIssuePlanOperation, command.IdempotencyKey, command.RequestHash, result, command.OccurredAt, "cannot encode plan response")
 	})
 	if err != nil {
 		return ports.ApplyIssuePlanResult{}, err

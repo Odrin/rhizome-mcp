@@ -1,7 +1,6 @@
 package sqlite
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -634,30 +633,7 @@ func (repository *ReviewRepository) CancelReviewRequest(ctx context.Context, com
 // ReplaceReviewRequest still repeats this check in its writer transaction to
 // close the lookup/write race.
 func (repository *ReviewRepository) LookupReplaceReviewRequest(ctx context.Context, key string, hash []byte) (ports.ReplaceReviewRequestResult, bool, error) {
-	var result ports.ReplaceReviewRequestResult
-	var found bool
-	err := repository.db.Read(ctx, func(ctx context.Context, query Queryer) error {
-		var savedHash []byte
-		var savedResponse string
-		err := query.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-			WHERE operation = ? AND idempotency_key = ?`, replaceReviewRequestOperation, key).Scan(&savedHash, &savedResponse)
-		if err == sql.ErrNoRows {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(savedHash, hash) {
-			return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-				domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-		}
-		if err := json.Unmarshal([]byte(savedResponse), &result); err != nil {
-			return domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-		}
-		found = true
-		return nil
-	})
-	return result, found, err
+	return readIdempotencyJSON[ports.ReplaceReviewRequestResult](ctx, repository.db, replaceReviewRequestOperation, key, hash)
 }
 
 // ReplaceReviewRequest atomically supersedes a predecessor review request and
@@ -689,20 +665,13 @@ func (repository *ReviewRepository) ReplaceReviewRequest(ctx context.Context, co
 			return err
 		}
 		if command.IdempotencyKey != "" {
-			var savedHash []byte
-			var savedResponse string
-			err := tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-				WHERE operation = ? AND idempotency_key = ?`, replaceReviewRequestOperation, command.IdempotencyKey).Scan(&savedHash, &savedResponse)
-			switch {
-			case err == nil:
-				if !bytes.Equal(savedHash, command.RequestHash) {
-					return domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-						domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-				}
-				return json.Unmarshal([]byte(savedResponse), &result)
-			case err == sql.ErrNoRows:
-			default:
+			saved, found, err := lookupIdempotencyJSON[ports.ReplaceReviewRequestResult](ctx, tx, replaceReviewRequestOperation, command.IdempotencyKey, command.RequestHash)
+			if err != nil {
 				return err
+			}
+			if found {
+				result = saved
+				return nil
 			}
 		}
 
@@ -836,13 +805,7 @@ func (repository *ReviewRepository) ReplaceReviewRequest(ctx context.Context, co
 		}
 
 		if command.IdempotencyKey != "" {
-			response, err := json.Marshal(result)
-			if err != nil {
-				return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode replace review request response", false)
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO idempotency_records(
-				idempotency_key, operation, request_hash, response_json, created_at
-			) VALUES (?, ?, ?, ?, ?)`, command.IdempotencyKey, replaceReviewRequestOperation, command.RequestHash, string(response), occurredAt); err != nil {
+			if err := storeIdempotencyJSON(ctx, tx, replaceReviewRequestOperation, command.IdempotencyKey, command.RequestHash, result, command.OccurredAt, "cannot encode replace review request response"); err != nil {
 				return err
 			}
 		}

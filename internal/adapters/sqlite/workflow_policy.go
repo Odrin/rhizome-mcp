@@ -1,12 +1,12 @@
 package sqlite
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"rhizome-mcp/internal/domain"
 	"rhizome-mcp/internal/ids"
@@ -192,7 +192,7 @@ func (repository *WorkflowPolicyRepository) CreatePolicy(ctx context.Context, co
 			return err
 		}
 		if command.IdempotencyKey != "" {
-			if err := storeWorkflowPolicyIdempotency(ctx, tx, createWorkflowPolicyOperation, command.IdempotencyKey, command.RequestHash, policy, timestamp); err != nil {
+			if err := storeWorkflowPolicyIdempotency(ctx, tx, createWorkflowPolicyOperation, command.IdempotencyKey, command.RequestHash, policy, now); err != nil {
 				return err
 			}
 		}
@@ -370,7 +370,7 @@ func (repository *WorkflowPolicyRepository) UpdatePolicy(ctx context.Context, co
 			return err
 		}
 		if command.IdempotencyKey != "" {
-			if err := storeWorkflowPolicyIdempotency(ctx, tx, updateWorkflowPolicyOperation, command.IdempotencyKey, command.RequestHash, policy, timestamp); err != nil {
+			if err := storeWorkflowPolicyIdempotency(ctx, tx, updateWorkflowPolicyOperation, command.IdempotencyKey, command.RequestHash, policy, now); err != nil {
 				return err
 			}
 		}
@@ -446,7 +446,7 @@ func (repository *WorkflowPolicyRepository) ArchivePolicy(ctx context.Context, c
 			return err
 		}
 		if command.IdempotencyKey != "" {
-			if err := storeWorkflowPolicyIdempotency(ctx, tx, archiveWorkflowPolicyOperation, command.IdempotencyKey, command.RequestHash, policy, timestamp); err != nil {
+			if err := storeWorkflowPolicyIdempotency(ctx, tx, archiveWorkflowPolicyOperation, command.IdempotencyKey, command.RequestHash, policy, now); err != nil {
 				return err
 			}
 		}
@@ -563,36 +563,11 @@ func nullableInt64Pointer(value *int64) any {
 }
 
 func lookupWorkflowPolicyIdempotency(ctx context.Context, tx Executor, operation, key string, requestHash []byte) (domain.WorkflowPolicy, bool, error) {
-	var savedHash []byte
-	var savedResponse string
-	err := tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records
-		WHERE operation = ? AND idempotency_key = ?`, operation, key).Scan(&savedHash, &savedResponse)
-	if err == sql.ErrNoRows {
-		return domain.WorkflowPolicy{}, false, nil
-	}
-	if err != nil {
-		return domain.WorkflowPolicy{}, false, err
-	}
-	if !bytes.Equal(savedHash, requestHash) {
-		return domain.WorkflowPolicy{}, false, domain.NewError(domain.CodeIdempotencyConflict, "idempotency key was used with a different request", false,
-			domain.Detail{Field: "idempotency_key", Code: domain.CodeIdempotencyConflict})
-	}
-	var policy domain.WorkflowPolicy
-	if err := json.Unmarshal([]byte(savedResponse), &policy); err != nil {
-		return domain.WorkflowPolicy{}, false, domain.WrapError(err, domain.CodeStorageCorrupt, "stored idempotency response is invalid", false)
-	}
-	return policy, true, nil
+	return lookupIdempotencyJSON[domain.WorkflowPolicy](ctx, tx, operation, key, requestHash)
 }
 
-func storeWorkflowPolicyIdempotency(ctx context.Context, tx Executor, operation, key string, requestHash []byte, policy domain.WorkflowPolicy, timestamp string) error {
-	response, err := json.Marshal(policy)
-	if err != nil {
-		return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode workflow policy idempotency response", false)
-	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO idempotency_records(
-		idempotency_key, operation, request_hash, response_json, created_at
-	) VALUES (?, ?, ?, ?, ?)`, key, operation, requestHash, string(response), timestamp)
-	return err
+func storeWorkflowPolicyIdempotency(ctx context.Context, tx Executor, operation, key string, requestHash []byte, policy domain.WorkflowPolicy, now time.Time) error {
+	return storeIdempotencyJSON(ctx, tx, operation, key, requestHash, policy, now, "cannot encode workflow policy idempotency response")
 }
 
 // GetAttemptGateSnapshot reads and validates one work attempt's immutable
