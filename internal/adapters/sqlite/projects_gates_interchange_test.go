@@ -1231,3 +1231,105 @@ func TestProjectImportRejectsInconsistentReviewApprovals(t *testing.T) {
 		})
 	}
 }
+
+func TestExportLogicalProjectVersionMatchesDomainSerializer(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		artifactMeta   bool
+		approvalStale  bool
+		approvalFuture bool
+		wantVersion    int
+	}{
+		{name: "plain v2", wantVersion: 2},
+		{name: "artifact metadata only v3", artifactMeta: true, wantVersion: 3},
+		{name: "approval known_stale only v4", approvalStale: true, wantVersion: 4},
+		{name: "approval future_cursor_offset only v4", approvalFuture: true, wantVersion: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, now := openProjectDatabase(t, "Version parity", "Instructions")
+			ctx := context.Background()
+			const (
+				issueID    = "01ARZ3NDEKTSV4RRFFQ69G5HB0"
+				attemptID  = "01ARZ3NDEKTSV4RRFFQ69G5HB1"
+				artifactID = "01ARZ3NDEKTSV4RRFFQ69G5HB2"
+				targetID   = "01ARZ3NDEKTSV4RRFFQ69G5HB3"
+				requestID  = "01ARZ3NDEKTSV4RRFFQ69G5HB4"
+				approvalID = "01ARZ3NDEKTSV4RRFFQ69G5HB5"
+			)
+			if err := seedIssue(t, db, issueID, 1, domain.StatusReady, "review", nil, nil, now); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+				timestamp := sqlite.FormatStorageTime(now)
+				if tc.artifactMeta {
+					if _, err := tx.ExecContext(ctx, `INSERT INTO artifacts(id, issue_id, type, uri, metadata, created_at)
+						VALUES (?, ?, 'file', 'note.txt', '{"a":1}', ?)`, artifactID, issueID, timestamp); err != nil {
+						return err
+					}
+				}
+				if tc.approvalStale || tc.approvalFuture {
+					if _, err := tx.ExecContext(ctx, `INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at, finished_at)
+						VALUES (?, ?, 'work', 'completed', 1, 0, X'01', ?, ?, ?, ?)`, attemptID, issueID, timestamp, timestamp, timestamp, timestamp); err != nil {
+						return err
+					}
+					if _, err := tx.ExecContext(ctx, `INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at)
+						VALUES (?, ?, 1, 0, '[]', '["implementation"]', 1, ?)`, targetID, issueID, timestamp); err != nil {
+						return err
+					}
+					if _, err := tx.ExecContext(ctx, `INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, version, created_at, resolved_at)
+						VALUES (?, ?, ?, 1, 0, '[]', '["implementation"]', 'approved', 1, ?, ?)`, requestID, targetID, issueID, timestamp, timestamp); err != nil {
+						return err
+					}
+					cursor := 0
+					if tc.approvalFuture {
+						cursor = 2
+					}
+					if _, err := tx.ExecContext(ctx, `INSERT INTO review_approvals(id, issue_id, target_id, request_id, attempt_id, purpose, target_issue_version, target_event_id, version, created_at)
+						VALUES (?, ?, ?, ?, ?, 'implementation', 1, ?, 1, ?)`, approvalID, issueID, targetID, requestID, attemptID, cursor, timestamp); err != nil {
+						return err
+					}
+					if tc.approvalStale {
+						if _, err := tx.ExecContext(ctx, `INSERT INTO review_approval_staleness(approval_id) VALUES (?)`, approvalID); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			repo, err := sqlite.NewProjectRepository(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exported, err := repo.ExportLogicalProject(ctx)
+			if err != nil {
+				t.Fatalf("ExportLogicalProject() error = %v", err)
+			}
+			if exported.Version != tc.wantVersion {
+				t.Fatalf("SQLite exported version = %d, want %d", exported.Version, tc.wantVersion)
+			}
+			// Lower version to 2 and verify domain serializer promotes to the same version.
+			exported.Version = 2
+			resolved, err := domain.ResolveLogicalProjectExportVersion(exported)
+			if err != nil {
+				t.Fatalf("ResolveLogicalProjectExportVersion() error = %v", err)
+			}
+			if resolved != tc.wantVersion {
+				t.Fatalf("domain resolved version = %d, want %d", resolved, tc.wantVersion)
+			}
+			wire, err := domain.MarshalLogicalProjectDocument(exported)
+			if err != nil {
+				t.Fatalf("MarshalLogicalProjectDocument() error = %v", err)
+			}
+			plan, err := domain.ParseLogicalProjectImportPlan(wire)
+			if err != nil {
+				t.Fatalf("ParseLogicalProjectImportPlan() error = %v", err)
+			}
+			if plan.Document.Version != tc.wantVersion {
+				t.Fatalf("wire parsed version = %d, want %d", plan.Document.Version, tc.wantVersion)
+			}
+		})
+	}
+}

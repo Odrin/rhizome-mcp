@@ -388,17 +388,11 @@ func MarshalLogicalProjectDocument(document LogicalProjectDocument) ([]byte, err
 	if normalized.Events == nil {
 		normalized.Events = []LogicalEvent{}
 	}
-	if normalized.Version == 2 && hasLogicalProjectArtifactMetadata(normalized.Artifacts) {
-		normalized.Version = 3
+	version, err := ResolveLogicalProjectExportVersion(normalized)
+	if err != nil {
+		return nil, err
 	}
-	if normalized.Version == 2 || normalized.Version == 3 {
-		for _, request := range normalized.ReviewRequests {
-			if request.KnownStale || request.ApprovalStale {
-				normalized.Version = 4
-				break
-			}
-		}
-	}
+	normalized.Version = version
 	if normalized.Version == 3 || normalized.Version == 4 {
 		wireArtifacts := make([]logicalArtifactV3Wire, len(normalized.Artifacts))
 		for index, artifact := range normalized.Artifacts {
@@ -734,6 +728,43 @@ func resolveLogicalTypedJSONField(fields []logicalTypedJSONField, key string) (l
 	return logicalTypedJSONField{}, false
 }
 
+// ResolveLogicalProjectExportVersion returns the minimum logical wire version
+// required to serialize document without losing metadata or review-staleness
+// evidence. Version 1 is never promoted. Known extensions["gates"] payloads
+// are validated strictly for malformed fields and v4-only approval markers;
+// unknown extension namespaces are left untouched.
+func ResolveLogicalProjectExportVersion(document LogicalProjectDocument) (int, error) {
+	if document.Version == 1 {
+		return 1, nil
+	}
+	version := document.Version
+	if version == 2 && hasLogicalProjectArtifactMetadata(document.Artifacts) {
+		version = 3
+	}
+	if version >= 2 {
+		needsV4 := false
+		for _, request := range document.ReviewRequests {
+			if request.KnownStale || request.ApprovalStale {
+				needsV4 = true
+				break
+			}
+		}
+		if raw, present := document.Extensions[LogicalGatesExtensionKey]; present && len(bytes.TrimSpace(raw)) > 0 {
+			_, hasApprovalV4, err := decodeGatesExtension(raw, true)
+			if err != nil {
+				return 0, err
+			}
+			if hasApprovalV4 {
+				needsV4 = true
+			}
+		}
+		if needsV4 && version < 4 {
+			version = 4
+		}
+	}
+	return version, nil
+}
+
 // DecodeGatesExtension returns the workflow-gate state carried in
 // Extensions["gates"], or the zero extension when the namespace is absent.
 // Strict like DecodeReservationsExtension: unknown keys and an unsupported
@@ -744,22 +775,37 @@ func (document LogicalProjectDocument) DecodeGatesExtension() (LogicalGatesExten
 	if !present || len(bytes.TrimSpace(raw)) == 0 {
 		return LogicalGatesExtension{}, nil
 	}
+	extension, _, err := decodeGatesExtension(raw, document.Version >= 4)
+	return extension, err
+}
+
+func decodeGatesExtension(raw json.RawMessage, allowV4Fields bool) (LogicalGatesExtension, bool, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return LogicalGatesExtension{}, false, nil
+	}
 	path := "$.extensions." + LogicalGatesExtensionKey
 	if err := validateTypedJSONAliases(raw, reflect.TypeOf(LogicalGatesExtension{}), path); err != nil {
-		return LogicalGatesExtension{}, err
+		return LogicalGatesExtension{}, false, err
 	}
 	var extension LogicalGatesExtension
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&extension); err != nil {
-		return LogicalGatesExtension{}, decodeError(err, path)
+		return LogicalGatesExtension{}, false, decodeError(err, path)
 	}
 	if extension.Version != LogicalGatesExtensionVersion {
-		return LogicalGatesExtension{}, unsupportedFormatVersionError(path + ".version")
+		return LogicalGatesExtension{}, false, unsupportedFormatVersionError(path + ".version")
+	}
+	hasV4ApprovalField := false
+	for _, approval := range extension.ReviewApprovals {
+		if approval.KnownStale || approval.FutureCursorOffset > 0 {
+			hasV4ApprovalField = true
+			break
+		}
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
-		return LogicalGatesExtension{}, decodeError(err, path)
+		return LogicalGatesExtension{}, false, decodeError(err, path)
 	}
 	for key, value := range fields {
 		if !strings.EqualFold(key, "review_approvals") {
@@ -767,7 +813,7 @@ func (document LogicalProjectDocument) DecodeGatesExtension() (LogicalGatesExten
 		}
 		var approvals []map[string]json.RawMessage
 		if err := json.Unmarshal(value, &approvals); err != nil {
-			return LogicalGatesExtension{}, decodeError(err, path+".review_approvals")
+			return LogicalGatesExtension{}, false, decodeError(err, path+".review_approvals")
 		}
 		for index, approval := range approvals {
 			for field, marker := range approval {
@@ -777,24 +823,25 @@ func (document LogicalProjectDocument) DecodeGatesExtension() (LogicalGatesExten
 					continue
 				}
 				markerPath := fmt.Sprintf("%s.review_approvals[%d].%s", path, index, field)
-				if document.Version < 4 || (field != "known_stale" && field != "future_cursor_offset") {
-					return LogicalGatesExtension{}, invalidArgumentPath(markerPath, "UNKNOWN_KEY", "unsupported field")
+				if !allowV4Fields || (field != "known_stale" && field != "future_cursor_offset") {
+					return LogicalGatesExtension{}, false, invalidArgumentPath(markerPath, "UNKNOWN_KEY", "unsupported field")
 				}
 				if knownStale {
 					marker = bytes.TrimSpace(marker)
 					if !bytes.Equal(marker, []byte("true")) && !bytes.Equal(marker, []byte("false")) {
-						return LogicalGatesExtension{}, invalidArgumentPath(markerPath, "INVALID_JSON_TYPE", "expected a boolean")
+						return LogicalGatesExtension{}, false, invalidArgumentPath(markerPath, "INVALID_JSON_TYPE", "expected a boolean")
 					}
 				} else {
 					var offset int64
 					if err := json.Unmarshal(marker, &offset); err != nil || offset <= 0 {
-						return LogicalGatesExtension{}, invalidArgumentPath(markerPath, "INVALID", "expected a positive integer")
+						return LogicalGatesExtension{}, false, invalidArgumentPath(markerPath, "INVALID", "expected a positive integer")
 					}
 				}
+				hasV4ApprovalField = true
 			}
 		}
 	}
-	return extension, nil
+	return extension, hasV4ApprovalField, nil
 }
 
 // IsEmpty reports whether the extension carries no records at all, so the

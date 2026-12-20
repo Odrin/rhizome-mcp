@@ -1,6 +1,7 @@
 package domain_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -527,4 +528,198 @@ func TestLogicalProjectGatesApprovalConsistency(t *testing.T) {
 			t.Fatalf("omitted default request purposes with implementation approval rejected: %v", err)
 		}
 	})
+}
+
+func TestMarshalLogicalProjectDocumentApprovalVersionSelection(t *testing.T) {
+	decodeGatesDoc := func(t *testing.T, version int, mutate func(namespace map[string]any)) domain.LogicalProjectDocument {
+		t.Helper()
+		payload := buildGatesDocument(mutate)
+		var doc domain.LogicalProjectDocument
+		if err := json.Unmarshal(payload, &doc); err != nil {
+			t.Fatal(err)
+		}
+		doc.Version = version
+		return doc
+	}
+
+	for _, startVersion := range []int{2, 3} {
+		t.Run(fmt.Sprintf("v%d approval known_stale promotes to v4 and round-trips", startVersion), func(t *testing.T) {
+			doc := decodeGatesDoc(t, startVersion, func(namespace map[string]any) {
+				namespace["review_approvals"].([]any)[0].(map[string]any)["known_stale"] = true
+			})
+			wire, err := domain.MarshalLogicalProjectDocument(doc)
+			if err != nil {
+				t.Fatalf("MarshalLogicalProjectDocument() error = %v", err)
+			}
+			plan, err := domain.ParseLogicalProjectImportPlan(wire)
+			if err != nil {
+				t.Fatalf("ParseLogicalProjectImportPlan() error = %v", err)
+			}
+			if plan.Document.Version != 4 {
+				t.Fatalf("parsed version = %d, want 4", plan.Document.Version)
+			}
+			gates, err := plan.Document.DecodeGatesExtension()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !gates.ReviewApprovals[0].KnownStale {
+				t.Fatal("known_stale marker was lost during v4 promotion")
+			}
+		})
+
+		t.Run(fmt.Sprintf("v%d approval future_cursor_offset promotes to v4 and round-trips", startVersion), func(t *testing.T) {
+			doc := decodeGatesDoc(t, startVersion, func(namespace map[string]any) {
+				approval := namespace["review_approvals"].([]any)[0].(map[string]any)
+				approval["target_event_id"] = 3
+				approval["future_cursor_offset"] = 2
+			})
+			wire, err := domain.MarshalLogicalProjectDocument(doc)
+			if err != nil {
+				t.Fatalf("MarshalLogicalProjectDocument() error = %v", err)
+			}
+			plan, err := domain.ParseLogicalProjectImportPlan(wire)
+			if err != nil {
+				t.Fatalf("ParseLogicalProjectImportPlan() error = %v", err)
+			}
+			if plan.Document.Version != 4 {
+				t.Fatalf("parsed version = %d, want 4", plan.Document.Version)
+			}
+			gates, err := plan.Document.DecodeGatesExtension()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gates.ReviewApprovals[0].FutureCursorOffset != 2 {
+				t.Fatalf("future_cursor_offset = %d, want 2", gates.ReviewApprovals[0].FutureCursorOffset)
+			}
+		})
+	}
+
+	t.Run("metadata alone retains v3", func(t *testing.T) {
+		doc := decodeGatesDoc(t, 2, nil)
+		doc.Artifacts = []domain.LogicalArtifact{{Metadata: json.RawMessage(`{"k":"v"}`)}}
+		version, err := domain.ResolveLogicalProjectExportVersion(doc)
+		if err != nil || version != 3 {
+			t.Fatalf("ResolveLogicalProjectExportVersion() = (%d, %v), want (3, nil)", version, err)
+		}
+	})
+
+	t.Run("request staleness alone selects v4", func(t *testing.T) {
+		doc := decodeGatesDoc(t, 2, nil)
+		doc.ReviewRequests[0].KnownStale = true
+		version, err := domain.ResolveLogicalProjectExportVersion(doc)
+		if err != nil || version != 4 {
+			t.Fatalf("ResolveLogicalProjectExportVersion() = (%d, %v), want (4, nil)", version, err)
+		}
+	})
+
+	t.Run("opaque custom extension preserved without version bump", func(t *testing.T) {
+		doc := decodeGatesDoc(t, 2, nil)
+		rawCustom := json.RawMessage(`{"known_stale":true,"Nested":{"a":1}}`)
+		doc.Extensions["custom"] = rawCustom
+		version, err := domain.ResolveLogicalProjectExportVersion(doc)
+		if err != nil || version != 2 {
+			t.Fatalf("ResolveLogicalProjectExportVersion() = (%d, %v), want (2, nil)", version, err)
+		}
+		wire, err := domain.MarshalLogicalProjectDocument(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed map[string]json.RawMessage
+		if err := json.Unmarshal(wire, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		var extensions map[string]json.RawMessage
+		if err := json.Unmarshal(parsed["extensions"], &extensions); err != nil {
+			t.Fatal(err)
+		}
+		var compacted bytes.Buffer
+		if err := json.Compact(&compacted, extensions["custom"]); err != nil {
+			t.Fatal(err)
+		}
+		if compacted.String() != string(rawCustom) {
+			t.Fatalf("custom extension changed: got %s, want %s", compacted.String(), rawCustom)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		rawGates  string
+		wantErr   string
+		wantCode  string
+		wantField string
+	}{
+		{
+			name:      "known_stale null",
+			rawGates:  `{"version":1,"review_approvals":[{"known_stale":null}]}`,
+			wantErr:   domain.CodeInvalidArgument,
+			wantCode:  "INVALID_JSON_TYPE",
+			wantField: "$.extensions.gates.review_approvals[0].known_stale",
+		},
+		{
+			name:      "future_cursor_offset zero",
+			rawGates:  `{"version":1,"review_approvals":[{"future_cursor_offset":0}]}`,
+			wantErr:   domain.CodeInvalidArgument,
+			wantCode:  "INVALID",
+			wantField: "$.extensions.gates.review_approvals[0].future_cursor_offset",
+		},
+		{
+			name:      "case variant Known_Stale",
+			rawGates:  `{"version":1,"review_approvals":[{"Known_Stale":true}]}`,
+			wantErr:   domain.CodeInvalidArgument,
+			wantCode:  "UNKNOWN_KEY",
+			wantField: "$.extensions.gates.review_approvals[0].Known_Stale",
+		},
+		{
+			name:      "unsupported gates version",
+			rawGates:  `{"version":2}`,
+			wantErr:   domain.CodeUnsupportedFormatVersion,
+			wantCode:  domain.CodeUnsupportedFormatVersion,
+			wantField: "$.extensions.gates.version",
+		},
+		{
+			name:     "invalid JSON",
+			rawGates: `{not-json`,
+		},
+	} {
+		t.Run("malformed gates fails marshal: "+tc.name, func(t *testing.T) {
+			doc := domain.LogicalProjectDocument{
+				Format:     "rhizome-logical-project",
+				Version:    2,
+				Extensions: map[string]json.RawMessage{domain.LogicalGatesExtensionKey: json.RawMessage(tc.rawGates)},
+			}
+			_, err := domain.MarshalLogicalProjectDocument(doc)
+			if err == nil {
+				t.Fatal("MarshalLogicalProjectDocument() succeeded, want validation error")
+			}
+			if tc.wantCode != "" {
+				assertDomainErrorDetail(t, err, tc.wantErr, tc.wantCode, tc.wantField)
+			}
+		})
+	}
+
+	for _, version := range []int{2, 3} {
+		for _, field := range []string{"known_stale", "future_cursor_offset"} {
+			t.Run(fmt.Sprintf("strict import rejects v4 approval field %s on v%d", field, version), func(t *testing.T) {
+				payload := buildGatesDocument(func(namespace map[string]any) {
+					approval := namespace["review_approvals"].([]any)[0].(map[string]any)
+					if field == "known_stale" {
+						approval[field] = true
+					} else {
+						approval[field] = 1
+					}
+				})
+				var raw map[string]any
+				if err := json.Unmarshal(payload, &raw); err != nil {
+					t.Fatal(err)
+				}
+				raw["version"] = version
+				wire, err := json.Marshal(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = domain.ParseLogicalProjectImportPlan(wire)
+				assertDetail(t, err, "UNKNOWN_KEY", "$.extensions.gates.review_approvals[0]."+field)
+			})
+		}
+	}
 }

@@ -167,15 +167,6 @@ func (repository *ProjectRepository) ExportLogicalProject(ctx context.Context) (
 			return err
 		}
 		document.Artifacts = artifacts
-		for _, artifact := range artifacts {
-			if artifact.Metadata != nil {
-				trimmed := strings.TrimSpace(string(artifact.Metadata))
-				if trimmed != "" && trimmed != "null" {
-					document.Version = 3
-					break
-				}
-			}
-		}
 		if latest.After(exportedAt) {
 			exportedAt = latest
 		}
@@ -262,9 +253,6 @@ func (repository *ProjectRepository) ExportLogicalProject(ctx context.Context) (
 		for index := range reviewRequests {
 			reviewRequests[index].KnownStale = staleRequests[reviewRequests[index].ID]
 			reviewRequests[index].ApprovalStale = staleApprovals[reviewRequests[index].ID]
-			if reviewRequests[index].KnownStale || reviewRequests[index].ApprovalStale {
-				document.Version = 4
-			}
 		}
 		if latest.After(exportedAt) {
 			exportedAt = latest
@@ -307,12 +295,6 @@ func (repository *ProjectRepository) ExportLogicalProject(ctx context.Context) (
 		if err != nil {
 			return err
 		}
-		for _, approval := range gatesExtension.ReviewApprovals {
-			if approval.KnownStale || approval.FutureCursorOffset > 0 {
-				document.Version = 4
-				break
-			}
-		}
 		if !gatesExtension.IsEmpty() {
 			payload, err := json.Marshal(gatesExtension)
 			if err != nil {
@@ -328,6 +310,11 @@ func (repository *ProjectRepository) ExportLogicalProject(ctx context.Context) (
 		}
 
 		document.ExportedAt = formatLogicalProjectTimestamp(exportedAt)
+		version, err := domain.ResolveLogicalProjectExportVersion(document)
+		if err != nil {
+			return err
+		}
+		document.Version = version
 		return nil
 	})
 	if err != nil {
