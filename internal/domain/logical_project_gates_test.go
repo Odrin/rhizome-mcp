@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -592,6 +593,101 @@ func TestMarshalLogicalProjectDocumentApprovalVersionSelection(t *testing.T) {
 				t.Fatalf("future_cursor_offset = %d, want 2", gates.ReviewApprovals[0].FutureCursorOffset)
 			}
 		})
+
+		for _, tc := range []struct {
+			name      string
+			mutate    func(doc *domain.LogicalProjectDocument, namespace map[string]any)
+			wantErr   string
+			wantCode  string
+			wantField string
+		}{
+			{
+				name: "negative implied source head (offset > target_event_id)",
+				mutate: func(_ *domain.LogicalProjectDocument, namespace map[string]any) {
+					approval := namespace["review_approvals"].([]any)[0].(map[string]any)
+					approval["target_event_id"] = 1
+					approval["future_cursor_offset"] = 2
+				},
+				wantErr:   domain.CodeInvalidArgument,
+				wantCode:  "INVALID",
+				wantField: "$.extensions.gates.review_approvals[0].future_cursor_offset",
+			},
+			{
+				name: "implied source head behind retained event",
+				mutate: func(_ *domain.LogicalProjectDocument, namespace map[string]any) {
+					approval := namespace["review_approvals"].([]any)[0].(map[string]any)
+					approval["target_event_id"] = 1
+					approval["future_cursor_offset"] = 1
+				},
+				wantErr:   domain.CodeInvalidArgument,
+				wantCode:  "INVALID",
+				wantField: "$.extensions.gates.review_approvals[0].future_cursor_offset",
+			},
+			{
+				name: "guaranteed destination overflow",
+				mutate: func(doc *domain.LogicalProjectDocument, namespace map[string]any) {
+					doc.Events[0].SourceID = 0
+					approval := namespace["review_approvals"].([]any)[0].(map[string]any)
+					approval["target_event_id"] = math.MaxInt64
+					approval["future_cursor_offset"] = math.MaxInt64
+				},
+				wantErr:   domain.CodeLimitExceeded,
+				wantCode:  "MAX_CURSOR",
+				wantField: "$.extensions.gates.review_approvals[0].future_cursor_offset",
+			},
+			{
+				name: "unmarked future approval beyond inferred head",
+				mutate: func(_ *domain.LogicalProjectDocument, namespace map[string]any) {
+					approvals := namespace["review_approvals"].([]any)
+					first := approvals[0].(map[string]any)
+					first["target_event_id"] = 3
+					first["future_cursor_offset"] = 2
+					second := map[string]any{}
+					for key, value := range first {
+						second[key] = value
+					}
+					second["id"] = ulid.Make().String()
+					second["purpose"] = "implementation"
+					delete(second, "future_cursor_offset")
+					namespace["review_approvals"] = append(approvals, second)
+				},
+				wantErr:   domain.CodeInvalidArgument,
+				wantCode:  "INCONSISTENT_VALUE",
+				wantField: "$.extensions.gates.review_approvals[1].target_event_id",
+			},
+			{
+				name: "request beyond inferred head without stale markers",
+				mutate: func(doc *domain.LogicalProjectDocument, namespace map[string]any) {
+					approval := namespace["review_approvals"].([]any)[0].(map[string]any)
+					approval["target_event_id"] = 3
+					approval["future_cursor_offset"] = 2
+					doc.ReviewRequests[0].TargetEventID = 2
+				},
+				wantErr:   domain.CodeInvalidArgument,
+				wantCode:  "INCONSISTENT_VALUE",
+				wantField: "$.review_requests[0].target_event_id",
+			},
+		} {
+			t.Run(fmt.Sprintf("v%d rejects invalid future cursor: %s", startVersion, tc.name), func(t *testing.T) {
+				doc := decodeGatesDoc(t, startVersion, nil)
+				var namespace map[string]any
+				if err := json.Unmarshal(doc.Extensions[domain.LogicalGatesExtensionKey], &namespace); err != nil {
+					t.Fatal(err)
+				}
+				tc.mutate(&doc, namespace)
+				rawGates, err := json.Marshal(namespace)
+				if err != nil {
+					t.Fatal(err)
+				}
+				doc.Extensions[domain.LogicalGatesExtensionKey] = rawGates
+
+				_, err = domain.ResolveLogicalProjectExportVersion(doc)
+				assertDomainErrorDetail(t, err, tc.wantErr, tc.wantCode, tc.wantField)
+
+				_, err = domain.MarshalLogicalProjectDocument(doc)
+				assertDomainErrorDetail(t, err, tc.wantErr, tc.wantCode, tc.wantField)
+			})
+		}
 	}
 
 	t.Run("metadata alone retains v3", func(t *testing.T) {

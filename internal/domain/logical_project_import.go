@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -2334,19 +2333,6 @@ func validateLogicalGates(
 		}
 	}
 
-	var maxSourceEventID int64
-	for _, event := range document.Events {
-		if event.SourceID > maxSourceEventID {
-			maxSourceEventID = event.SourceID
-		}
-	}
-	for _, event := range document.ReviewEvents {
-		if event.SourceID > maxSourceEventID {
-			maxSourceEventID = event.SourceID
-		}
-	}
-	var futureSourceHead int64
-	hasFutureSourceHead := false
 	approvalPurposes := make(map[string]struct{}, len(gates.ReviewApprovals))
 	for index, approval := range gates.ReviewApprovals {
 		path := fmt.Sprintf("%s.review_approvals[%d]", base, index)
@@ -2404,22 +2390,6 @@ func validateLogicalGates(
 		if approval.TargetEventID < 0 {
 			return invalidArgumentPath(path+".target_event_id", "INVALID", "must be >= 0")
 		}
-		if approval.FutureCursorOffset > 0 {
-			offsetPath := path + ".future_cursor_offset"
-			if approval.FutureCursorOffset > approval.TargetEventID {
-				return invalidArgumentPath(offsetPath, "INVALID", "implied source event head must be nonnegative")
-			}
-			sourceHead := approval.TargetEventID - approval.FutureCursorOffset
-			if sourceHead < maxSourceEventID || (hasFutureSourceHead && sourceHead != futureSourceHead) {
-				return invalidArgumentPath(offsetPath, "INVALID", "implied source event head must agree with retained events and other future offsets")
-			}
-			if approval.FutureCursorOffset > math.MaxInt64-int64(len(document.Events)) {
-				return NewError(CodeLimitExceeded, "approval future cursor exceeds the destination event range", false,
-					Detail{Field: offsetPath, Code: "MAX_CURSOR", Message: "offset cannot fit after replaying events"})
-			}
-			futureSourceHead = sourceHead
-			hasFutureSourceHead = true
-		}
 		if approval.Version < 1 {
 			return invalidArgumentPath(path+".version", "INVALID", "must be >= 1")
 		}
@@ -2427,19 +2397,7 @@ func validateLogicalGates(
 			return err
 		}
 	}
-	if hasFutureSourceHead {
-		for index, approval := range gates.ReviewApprovals {
-			if approval.TargetEventID > futureSourceHead && approval.FutureCursorOffset == 0 {
-				return invalidArgumentPath(fmt.Sprintf("%s.review_approvals[%d].target_event_id", base, index), "INCONSISTENT_VALUE", "an approval beyond the source event head must preserve its future cursor offset")
-			}
-		}
-		for index, request := range document.ReviewRequests {
-			if request.TargetEventID > futureSourceHead && (!request.KnownStale || !request.ApprovalStale) {
-				return invalidArgumentPath(fmt.Sprintf("$.review_requests[%d].target_event_id", index), "INCONSISTENT_VALUE", "a request beyond the source event head must preserve both stale markers")
-			}
-		}
-	}
-	return nil
+	return validateLogicalApprovalFutureCursors(*document, gates.ReviewApprovals)
 }
 
 type logicalWorkflowRequirementJSON struct {

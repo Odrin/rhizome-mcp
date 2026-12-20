@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"strings"
@@ -750,8 +751,11 @@ func ResolveLogicalProjectExportVersion(document LogicalProjectDocument) (int, e
 			}
 		}
 		if raw, present := document.Extensions[LogicalGatesExtensionKey]; present && len(bytes.TrimSpace(raw)) > 0 {
-			_, hasApprovalV4, err := decodeGatesExtension(raw, true)
+			gates, hasApprovalV4, err := decodeGatesExtension(raw, true)
 			if err != nil {
+				return 0, err
+			}
+			if err := validateLogicalApprovalFutureCursors(document, gates.ReviewApprovals); err != nil {
 				return 0, err
 			}
 			if hasApprovalV4 {
@@ -763,6 +767,55 @@ func ResolveLogicalProjectExportVersion(document LogicalProjectDocument) (int, e
 		}
 	}
 	return version, nil
+}
+
+func validateLogicalApprovalFutureCursors(document LogicalProjectDocument, approvals []LogicalReviewApproval) error {
+	var maxSourceEventID int64
+	for _, event := range document.Events {
+		if event.SourceID > maxSourceEventID {
+			maxSourceEventID = event.SourceID
+		}
+	}
+	for _, event := range document.ReviewEvents {
+		if event.SourceID > maxSourceEventID {
+			maxSourceEventID = event.SourceID
+		}
+	}
+	var futureSourceHead int64
+	hasFutureSourceHead := false
+	base := "$.extensions." + LogicalGatesExtensionKey
+	for index, approval := range approvals {
+		if approval.FutureCursorOffset <= 0 {
+			continue
+		}
+		offsetPath := fmt.Sprintf("%s.review_approvals[%d].future_cursor_offset", base, index)
+		if approval.FutureCursorOffset > approval.TargetEventID {
+			return invalidArgumentPath(offsetPath, "INVALID", "implied source event head must be nonnegative")
+		}
+		sourceHead := approval.TargetEventID - approval.FutureCursorOffset
+		if sourceHead < maxSourceEventID || (hasFutureSourceHead && sourceHead != futureSourceHead) {
+			return invalidArgumentPath(offsetPath, "INVALID", "implied source event head must agree with retained events and other future offsets")
+		}
+		if approval.FutureCursorOffset > math.MaxInt64-int64(len(document.Events)) {
+			return NewError(CodeLimitExceeded, "approval future cursor exceeds the destination event range", false,
+				Detail{Field: offsetPath, Code: "MAX_CURSOR", Message: "offset cannot fit after replaying events"})
+		}
+		futureSourceHead = sourceHead
+		hasFutureSourceHead = true
+	}
+	if hasFutureSourceHead {
+		for index, approval := range approvals {
+			if approval.TargetEventID > futureSourceHead && approval.FutureCursorOffset == 0 {
+				return invalidArgumentPath(fmt.Sprintf("%s.review_approvals[%d].target_event_id", base, index), "INCONSISTENT_VALUE", "an approval beyond the source event head must preserve its future cursor offset")
+			}
+		}
+		for index, request := range document.ReviewRequests {
+			if request.TargetEventID > futureSourceHead && (!request.KnownStale || !request.ApprovalStale) {
+				return invalidArgumentPath(fmt.Sprintf("$.review_requests[%d].target_event_id", index), "INCONSISTENT_VALUE", "a request beyond the source event head must preserve both stale markers")
+			}
+		}
+	}
+	return nil
 }
 
 // DecodeGatesExtension returns the workflow-gate state carried in
