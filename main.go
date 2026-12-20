@@ -1188,7 +1188,16 @@ func mergeAndWriteJSONConfig(filePath string, newConfig map[string]interface{}, 
 			return fmt.Errorf("parse config file: %w", err)
 		}
 		if len(bytes.TrimSpace(normalized)) > 0 {
-			if err := json.Unmarshal(normalized, &existingConfig); err != nil {
+			decoder := json.NewDecoder(bytes.NewReader(normalized))
+			decoder.UseNumber()
+			if err := decoder.Decode(&existingConfig); err != nil {
+				return fmt.Errorf("parse config file: %w", err)
+			}
+			var trailing any
+			if err := decoder.Decode(&trailing); err != io.EOF {
+				if err == nil {
+					return errors.New("parse config file: unexpected trailing JSON data")
+				}
 				return fmt.Errorf("parse config file: %w", err)
 			}
 			if existingConfig == nil {

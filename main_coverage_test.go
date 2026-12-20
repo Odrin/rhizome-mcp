@@ -1049,6 +1049,120 @@ func TestMergeAndWriteJSONConfigReportsParseAndWriteErrors(t *testing.T) {
 	}
 }
 
+func TestConnectConfigMergePreservesLargeNumbersAndRejectsTrailingJSON(t *testing.T) {
+	newServerConfig := func() map[string]interface{} {
+		return map[string]interface{}{
+			"mcpServers": map[string]interface{}{
+				"rhizome-mcp": map[string]interface{}{
+					"command": "/tmp/rhizome",
+				},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "plain json preserves large integer in top-level, nested object, and array",
+			content: `{"external":9007199254740993,"nested":{"id":9007199254740993},"list":[9007199254740993,1]}`,
+		},
+		{
+			name: "jsonc preserves large integer with comments and trailing comma",
+			content: "\xEF\xBB\xBF" + `{
+  // unrelated large integer
+  "external": 9007199254740993,
+  "nested": {
+    "id": 9007199254740993, /* block comment */
+  },
+  "list": [9007199254740993,],
+}
+// trailing comment
+`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(tc.content), 0o644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			setTestConfigPrivate(t, path)
+			if err := mergeAndWriteJSONConfig(path, newServerConfig(), "mcpServers", "rhizome-mcp"); err != nil {
+				skipUnavailableWindowsAudit(t, err)
+				t.Fatalf("mergeAndWriteJSONConfig() error = %v", err)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read merged config: %v", err)
+			}
+			text := string(got)
+			if count := strings.Count(text, "9007199254740993"); count != 3 {
+				t.Fatalf("merged config has %d occurrences of 9007199254740993, want 3:\n%s", count, text)
+			}
+			if strings.Contains(text, "9007199254740992") {
+				t.Fatalf("merged config rounded large integer to 9007199254740992:\n%s", text)
+			}
+			if !strings.Contains(text, `"rhizome-mcp"`) {
+				t.Fatalf("merged config missing added server entry:\n%s", text)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{name: "second json object", content: `{"external":1}{"extra":2}`},
+		{name: "trailing number", content: `{"external":1} 123`},
+		{name: "trailing null", content: `{"external":1} null`},
+		{name: "trailing token", content: `{"external":1} trailing`},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "trailing.json")
+			if err := os.WriteFile(path, []byte(tc.content), 0o644); err != nil {
+				t.Fatalf("write trailing config: %v", err)
+			}
+			err := mergeAndWriteJSONConfig(path, newServerConfig(), "mcpServers", "rhizome-mcp")
+			if err == nil || !strings.Contains(err.Error(), "parse config file") {
+				t.Fatalf("mergeAndWriteJSONConfig(%q) error = %v, want parse config file error", tc.content, err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read config after rejected merge: %v", err)
+			}
+			if string(after) != tc.content {
+				t.Fatalf("original bytes changed: got %q, want %q", after, tc.content)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{name: "empty file", content: ``},
+		{name: "whitespace only", content: "  \n\t\n"},
+		{name: "comment only jsonc", content: "// just a comment\n/* nothing else */\n"},
+	} {
+		t.Run("allows "+tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "blank.json")
+			if err := os.WriteFile(path, []byte(tc.content), 0o644); err != nil {
+				t.Fatalf("write blank config: %v", err)
+			}
+			setTestConfigPrivate(t, path)
+			if err := mergeAndWriteJSONConfig(path, newServerConfig(), "mcpServers", "rhizome-mcp"); err != nil {
+				skipUnavailableWindowsAudit(t, err)
+				t.Fatalf("mergeAndWriteJSONConfig(%q) error = %v", tc.name, err)
+			}
+			cfg := readJSONMap(t, path)
+			if _, ok := cfg["mcpServers"].(map[string]interface{})["rhizome-mcp"]; !ok {
+				t.Fatalf("missing rhizome-mcp in merged blank config: %#v", cfg)
+			}
+		})
+	}
+}
+
 func initTestProjectDir(t *testing.T, dir string) string {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
