@@ -139,6 +139,8 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 						changedGates.ReviewApprovals[0].TargetEventID = tc.target
 						changedGates.ReviewApprovals[0].FutureCursorOffset = tc.offset
 						if tc.second {
+							mutated.ReviewRequests = append([]domain.LogicalReviewRequest(nil), plan.Document.ReviewRequests...)
+							mutated.ReviewRequests[0].Purposes = []string{"other", "security"}
 							approval := changedGates.ReviewApprovals[0]
 							approval.ID = "01ARZ3NDEKTSV4RRFFQ69G5FA6"
 							approval.Purpose = "other"
@@ -237,6 +239,8 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 				} {
 					t.Run(tc.name, func(t *testing.T) {
 						mutated := plan.Document
+						mutated.ReviewRequests = append([]domain.LogicalReviewRequest(nil), plan.Document.ReviewRequests...)
+						mutated.ReviewRequests[0].Purposes = []string{"other", "security"}
 						changedGates, err := plan.Document.DecodeGatesExtension()
 						if err != nil {
 							t.Fatal(err)
@@ -970,8 +974,8 @@ func TestProjectRepositoryRemapsEventCursorsOnImport(t *testing.T) {
 				[]any{secondSourceEventID, issueID, sqlite.FormatStorageTime(later)}},
 			{`INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at) VALUES (?, ?, 2, ?, '[]', '["implementation"]', 1, ?)`,
 				[]any{targetID, issueID, secondSourceEventID, sqlite.FormatStorageTime(later)}},
-			{`INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, supersedes_id, active_attempt_id, version, created_at, resolved_at) VALUES (?, ?, ?, 2, ?, '[]', '["implementation"]', 'open', NULL, NULL, 1, ?, NULL)`,
-				[]any{requestID, targetID, issueID, secondSourceEventID, sqlite.FormatStorageTime(later)}},
+			{`INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, supersedes_id, active_attempt_id, version, created_at, resolved_at) VALUES (?, ?, ?, 2, ?, '[]', '["implementation"]', 'approved', NULL, NULL, 1, ?, ?)`,
+				[]any{requestID, targetID, issueID, secondSourceEventID, sqlite.FormatStorageTime(later), sqlite.FormatStorageTime(later)}},
 			{`INSERT INTO review_approvals(id, issue_id, target_id, request_id, attempt_id, purpose, target_issue_version, target_event_id, version, created_at) VALUES (?, ?, ?, ?, ?, 'implementation', 2, ?, 1, ?)`,
 				[]any{approvalID, issueID, targetID, requestID, attemptID, secondSourceEventID, sqlite.FormatStorageTime(later)}},
 		}
@@ -1090,5 +1094,140 @@ func TestProjectRepositoryRemapsEventCursorsOnImport(t *testing.T) {
 	}
 	if !afterActivity.TargetStale {
 		t.Fatalf("imported review request survived post-import implementation activity; its cursor is still unreachable")
+	}
+}
+
+func TestProjectImportRejectsInconsistentReviewApprovals(t *testing.T) {
+	sourceDB, now := openProjectDatabase(t, "Inconsistent approvals", "Instructions")
+	ctx := context.Background()
+
+	const (
+		issueID        = "01ARZ3NDEKTSV4RRFFQ69G5HA0"
+		otherIssueID   = "01ARZ3NDEKTSV4RRFFQ69G5HA1"
+		attemptID      = "01ARZ3NDEKTSV4RRFFQ69G5HA2"
+		otherAttemptID = "01ARZ3NDEKTSV4RRFFQ69G5HA3"
+		targetID       = "01ARZ3NDEKTSV4RRFFQ69G5HA4"
+		requestID      = "01ARZ3NDEKTSV4RRFFQ69G5HA5"
+		approvalID     = "01ARZ3NDEKTSV4RRFFQ69G5HA6"
+	)
+	if err := seedIssue(t, sourceDB, issueID, 1, domain.StatusReady, "review", nil, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedIssue(t, sourceDB, otherIssueID, 2, domain.StatusReady, "ready", nil, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := sourceDB.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		timestamp := sqlite.FormatStorageTime(now)
+		for _, stmt := range []struct {
+			query string
+			args  []any
+		}{
+			{`INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at, finished_at)
+				VALUES (?, ?, 'work', 'completed', 1, 0, X'01', ?, ?, ?, ?)`, []any{attemptID, issueID, timestamp, timestamp, timestamp, timestamp}},
+			{`INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at, finished_at)
+				VALUES (?, ?, 'work', 'completed', 1, 0, X'02', ?, ?, ?, ?)`, []any{otherAttemptID, otherIssueID, timestamp, timestamp, timestamp, timestamp}},
+			{`INSERT INTO issue_events(id, issue_id, event_type, payload, created_at, source)
+				VALUES (1, ?, 'issue_updated', '{"changed_fields":["title"]}', ?, 'issue')`, []any{issueID, timestamp}},
+			{`INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at)
+				VALUES (?, ?, 1, 0, '[]', '["security"]', 1, ?)`, []any{targetID, issueID, timestamp}},
+			{`INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, version, created_at, resolved_at)
+				VALUES (?, ?, ?, 1, 0, '[]', '["security"]', 'approved', 1, ?, ?)`, []any{requestID, targetID, issueID, timestamp, timestamp}},
+			{`INSERT INTO review_approvals(id, issue_id, target_id, request_id, attempt_id, purpose, target_issue_version, target_event_id, version, created_at)
+				VALUES (?, ?, ?, ?, ?, 'security', 1, 1, 1, ?)`, []any{approvalID, issueID, targetID, requestID, attemptID, timestamp}},
+		} {
+			if _, err := tx.ExecContext(ctx, stmt.query, stmt.args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sourceRepo, err := sqlite.NewProjectRepository(sourceDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseDoc, err := sourceRepo.ExportLogicalProject(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseGates, err := baseDoc.DecodeGatesExtension()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	generator, err := ids.NewGenerator(clock.NewFakeClock(now), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		mutate    func(doc *domain.LogicalProjectDocument, gates *domain.LogicalGatesExtension)
+		wantField string
+	}{
+		{
+			name: "cancelled request",
+			mutate: func(doc *domain.LogicalProjectDocument, _ *domain.LogicalGatesExtension) {
+				doc.ReviewRequests[0].Status = "cancelled"
+			},
+			wantField: "$.extensions.gates.review_approvals[0].request_id",
+		},
+		{
+			name: "purpose outside request purposes",
+			mutate: func(_ *domain.LogicalProjectDocument, gates *domain.LogicalGatesExtension) {
+				gates.ReviewApprovals[0].Purpose = "design"
+			},
+			wantField: "$.extensions.gates.review_approvals[0].purpose",
+		},
+		{
+			name: "cross-issue approving attempt",
+			mutate: func(_ *domain.LogicalProjectDocument, gates *domain.LogicalGatesExtension) {
+				gates.ReviewApprovals[0].AttemptID = otherAttemptID
+			},
+			wantField: "$.extensions.gates.review_approvals[0].attempt_id",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := baseDoc
+			doc.ReviewRequests = append([]domain.LogicalReviewRequest(nil), baseDoc.ReviewRequests...)
+			gates := baseGates
+			gates.ReviewApprovals = append([]domain.LogicalReviewApproval(nil), baseGates.ReviewApprovals...)
+			tc.mutate(&doc, &gates)
+			rawGates, err := json.Marshal(gates)
+			if err != nil {
+				t.Fatal(err)
+			}
+			doc.Extensions = map[string]json.RawMessage{domain.LogicalGatesExtensionKey: rawGates}
+			payload, err := domain.MarshalLogicalProjectDocument(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			destDB, _ := openProjectDatabase(t, "Dest "+tc.name, "Instructions")
+			destRepo, err := sqlite.NewProjectRepository(destDB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			service, err := application.NewProjectService(destRepo, generator)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = service.ValidateLogicalProjectImport(ctx, payload)
+			assertReservationImportDetail(t, err, domain.CodeInvalidArgument, "INCONSISTENT_REFERENCE", tc.wantField)
+
+			_, err = service.ApplyLogicalProjectImport(ctx, payload)
+			assertReservationImportDetail(t, err, domain.CodeInvalidArgument, "INCONSISTENT_REFERENCE", tc.wantField)
+
+			hasContent, err := destRepo.HasLogicalProjectImportDestinationContent(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hasContent {
+				t.Fatal("failed apply left content in destination project")
+			}
+		})
 	}
 }

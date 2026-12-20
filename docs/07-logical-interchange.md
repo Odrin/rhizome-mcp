@@ -385,7 +385,13 @@ exported before.
 Attempt-owned records (attempt snapshots, evidence, evidence events) follow
 the reservations rule: only rows whose owning attempt itself crosses the
 boundary are exported. Approvals additionally require their approving
-attempt to be exported. Policy selectors, requirements and frozen
+attempt to be exported. Each `gates.review_approvals` record must reference
+an included `approved` `review_requests` record with matching `target_id`
+and `issue_id`, an included `attempts` record belonging to the same issue,
+and a `purpose` present in that request's normalized `purposes` list
+(defaulting to `["implementation"]` when omitted). Sparse legacy history
+without `review_outcomes`, with a completed work attempt on the same issue,
+or with mismatched request and approval event cursors remains valid. Policy selectors, requirements and frozen
 requirement/source-policy arrays preserve their JSON values, array order,
 gate behavior and snapshot fingerprints. Whitespace and equivalent escape
 spellings may change. A snapshot's fingerprint is computed over its

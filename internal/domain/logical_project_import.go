@@ -2092,9 +2092,21 @@ func validateLogicalGates(
 	}
 	reviewRequestIDs := make(map[string]struct{}, len(document.ReviewRequests))
 	reviewRequestTargetIDs := make(map[string]string, len(document.ReviewRequests))
+	reviewRequests := make(map[string]LogicalReviewRequest, len(document.ReviewRequests))
+	reviewRequestPurposes := make(map[string]map[string]struct{}, len(document.ReviewRequests))
 	for _, request := range document.ReviewRequests {
 		reviewRequestIDs[request.ID] = struct{}{}
 		reviewRequestTargetIDs[request.ID] = request.TargetID
+		reviewRequests[request.ID] = request
+		purposes := request.Purposes
+		if purposes == nil {
+			purposes = DefaultReviewPurposes()
+		}
+		purposeSet := make(map[string]struct{}, len(purposes))
+		for _, purpose := range purposes {
+			purposeSet[strings.TrimSpace(purpose)] = struct{}{}
+		}
+		reviewRequestPurposes[request.ID] = purposeSet
 	}
 
 	policyIDs := make(map[string]struct{}, len(gates.Policies))
@@ -2366,8 +2378,17 @@ func validateLogicalGates(
 		if reviewTargetIssueIDs[approval.TargetID] != approval.IssueID {
 			return invalidArgumentPath(path+".issue_id", "INCONSISTENT_REFERENCE", "must match the review target's issue")
 		}
+		if reviewRequests[approval.RequestID].Status != string(ReviewRequestStatusApproved) {
+			return invalidArgumentPath(path+".request_id", "INCONSISTENT_REFERENCE", "must reference an approved review request")
+		}
+		if attemptIssueIDs[approval.AttemptID] != approval.IssueID {
+			return invalidArgumentPath(path+".attempt_id", "INCONSISTENT_REFERENCE", "must belong to the approval's issue")
+		}
 		if err := requireNonEmptyString(path+".purpose", approval.Purpose); err != nil {
 			return err
+		}
+		if _, ok := reviewRequestPurposes[approval.RequestID][approval.Purpose]; !ok {
+			return invalidArgumentPath(path+".purpose", "INCONSISTENT_REFERENCE", "must be included in the request's purposes")
 		}
 		requestPurpose := approval.RequestID + "\x00" + approval.Purpose
 		if _, exists := approvalPurposes[requestPurpose]; exists {

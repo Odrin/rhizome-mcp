@@ -417,3 +417,114 @@ func TestLogicalProjectAttemptListEntryValidation(t *testing.T) {
 		assertDetail(t, err, "REQUIRED", "$.attempt_notes[0].next_steps[0]")
 	})
 }
+
+func TestLogicalProjectGatesApprovalConsistency(t *testing.T) {
+	buildWithDoc := func(mutate func(document map[string]any)) []byte {
+		payload := buildGatesDocument(nil)
+		var document map[string]any
+		if err := json.Unmarshal(payload, &document); err != nil {
+			t.Fatal(err)
+		}
+		mutate(document)
+		encoded, err := json.Marshal(document)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return encoded
+	}
+
+	for _, status := range []string{"cancelled", "open", "changes_requested", "blocked", "superseded"} {
+		t.Run("rejects non-approved request status "+status, func(t *testing.T) {
+			payload := buildWithDoc(func(document map[string]any) {
+				document["review_requests"].([]any)[0].(map[string]any)["status"] = status
+			})
+			_, err := domain.ParseLogicalProjectImportPlan(payload)
+			assertDetail(t, err, "INCONSISTENT_REFERENCE", "$.extensions.gates.review_approvals[0].request_id")
+		})
+	}
+
+	t.Run("rejects purpose outside request purposes", func(t *testing.T) {
+		payload := buildWithDoc(func(document map[string]any) {
+			gates := document["extensions"].(map[string]any)["gates"].(map[string]any)
+			gates["review_approvals"].([]any)[0].(map[string]any)["purpose"] = "design"
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "INCONSISTENT_REFERENCE", "$.extensions.gates.review_approvals[0].purpose")
+	})
+
+	t.Run("rejects purpose outside omitted default purposes", func(t *testing.T) {
+		payload := buildWithDoc(func(document map[string]any) {
+			delete(document["review_requests"].([]any)[0].(map[string]any), "purposes")
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "INCONSISTENT_REFERENCE", "$.extensions.gates.review_approvals[0].purpose")
+	})
+
+	t.Run("rejects noncanonical padded approval purpose", func(t *testing.T) {
+		payload := buildWithDoc(func(document map[string]any) {
+			gates := document["extensions"].(map[string]any)["gates"].(map[string]any)
+			gates["review_approvals"].([]any)[0].(map[string]any)["purpose"] = " security "
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "INCONSISTENT_REFERENCE", "$.extensions.gates.review_approvals[0].purpose")
+	})
+
+	t.Run("rejects approving attempt from another issue", func(t *testing.T) {
+		otherIssueID := ulid.Make().String()
+		otherAttemptID := ulid.Make().String()
+		payload := buildWithDoc(func(document map[string]any) {
+			otherIssue := map[string]any{
+				"id": otherIssueID, "type": "task", "title": "Other issue",
+				"description": nil, "acceptance_criteria": nil, "status": "ready",
+				"priority": "medium", "parent_id": nil, "blocked_reason": nil,
+				"created_by_session_id": nil, "created_at": "2026-07-17T18:24:06Z",
+				"updated_at": "2026-07-17T18:24:06Z", "closed_at": nil,
+			}
+			otherAttempt := map[string]any{
+				"id": otherAttemptID, "issue_id": otherIssueID, "session_id": nil, "agent_label": nil,
+				"kind": "work", "status": "completed", "issue_version_at_start": 1, "context_event_id_at_start": 0,
+				"lease_expires_at": "2026-07-17T18:24:07Z", "started_at": "2026-07-17T18:24:07Z",
+				"last_heartbeat_at": "2026-07-17T18:24:07Z", "finished_at": "2026-07-17T18:24:08Z",
+				"result_summary": nil, "next_steps": []any{}, "verification": []any{},
+				"failure_reason_code": nil, "interruption_reason_code": nil, "reason_details": nil,
+			}
+			document["issues"] = append(document["issues"].([]any), otherIssue)
+			document["attempts"] = append(document["attempts"].([]any), otherAttempt)
+			gates := document["extensions"].(map[string]any)["gates"].(map[string]any)
+			gates["review_approvals"].([]any)[0].(map[string]any)["attempt_id"] = otherAttemptID
+		})
+		_, err := domain.ParseLogicalProjectImportPlan(payload)
+		assertDetail(t, err, "INCONSISTENT_REFERENCE", "$.extensions.gates.review_approvals[0].attempt_id")
+	})
+
+	t.Run("accepts sparse legacy history with mismatched cursors and padded request purposes", func(t *testing.T) {
+		payload := buildWithDoc(func(document map[string]any) {
+			document["events"] = []any{
+				map[string]any{
+					"source_id": 1, "issue_id": document["issues"].([]any)[0].(map[string]any)["id"],
+					"event_type": "issue_updated", "session_id": nil, "attempt_id": nil,
+					"payload": map[string]any{}, "created_at": "2026-07-17T18:24:07Z", "source": "issue",
+				},
+			}
+			document["review_outcomes"] = []any{}
+			document["review_requests"].([]any)[0].(map[string]any)["purposes"] = []any{" security ", "implementation"}
+			gates := document["extensions"].(map[string]any)["gates"].(map[string]any)
+			gates["review_approvals"].([]any)[0].(map[string]any)["target_event_id"] = 1
+		})
+		if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+			t.Fatalf("valid sparse legacy history rejected: %v", err)
+		}
+	})
+
+	t.Run("accepts omitted request purposes with implementation approval", func(t *testing.T) {
+		payload := buildWithDoc(func(document map[string]any) {
+			delete(document["review_targets"].([]any)[0].(map[string]any), "purposes")
+			delete(document["review_requests"].([]any)[0].(map[string]any), "purposes")
+			gates := document["extensions"].(map[string]any)["gates"].(map[string]any)
+			gates["review_approvals"].([]any)[0].(map[string]any)["purpose"] = "implementation"
+		})
+		if _, err := domain.ParseLogicalProjectImportPlan(payload); err != nil {
+			t.Fatalf("omitted default request purposes with implementation approval rejected: %v", err)
+		}
+	})
+}

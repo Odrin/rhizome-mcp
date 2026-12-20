@@ -300,3 +300,116 @@ func TestReplaceReviewRequestPurposeInheritanceAndCoverage(t *testing.T) {
 		t.Fatalf("error = %v, want CodeReviewPurposeRequired", err)
 	}
 }
+
+func TestInconsistentPersistedReviewApprovalsFailClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		requestStatus     string
+		requestPurposes   string
+		approvalPurpose   string
+		crossIssueAttempt bool
+		mismatchTarget    bool
+	}{
+		{name: "cancelled request", requestStatus: "cancelled", requestPurposes: `["security"]`, approvalPurpose: "security"},
+		{name: "open request", requestStatus: "open", requestPurposes: `["security"]`, approvalPurpose: "security"},
+		{name: "purpose outside request purposes", requestStatus: "approved", requestPurposes: `["implementation"]`, approvalPurpose: "security"},
+		{name: "cross-issue approving attempt", requestStatus: "approved", requestPurposes: `["security"]`, approvalPurpose: "security", crossIssueAttempt: true},
+		{name: "mismatched approval target_id", requestStatus: "approved", requestPurposes: `["security"]`, approvalPurpose: "security", mismatchTarget: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newAttemptTestFixture(t, "inconsistent-approval-"+tc.name)
+			defer fixture.close()
+			createWorkflowPolicy(t, fixture, allTasksSelector(), []domain.PolicyRequirementInput{
+				{Key: "security", Kind: domain.RequirementKindReviewApproval, Purpose: "security"},
+			})
+			issue := createAttemptIssue(t, fixture, "needs security approval", domain.StatusReady)
+			otherIssue := createAttemptIssue(t, fixture, "other issue", domain.StatusReady)
+
+			workAttemptID := fixture.newID(t)
+			otherAttemptID := fixture.newID(t)
+			targetID := fixture.newID(t)
+			otherTargetID := fixture.newID(t)
+			requestID := fixture.newID(t)
+			approvalID := fixture.newID(t)
+			timestamp := sqlite.FormatStorageTime(fixture.clock.Now())
+
+			approvingAttemptID := workAttemptID
+			if tc.crossIssueAttempt {
+				approvingAttemptID = otherAttemptID
+			}
+			approvalTargetID := targetID
+			if tc.mismatchTarget {
+				approvalTargetID = otherTargetID
+			}
+			var resolvedAt any
+			if tc.requestStatus != "open" {
+				resolvedAt = timestamp
+			}
+
+			if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+				for _, stmt := range []struct {
+					query string
+					args  []any
+				}{
+					{`INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at, finished_at)
+						VALUES (?, ?, 'review', 'completed', 1, 0, X'01', ?, ?, ?, ?)`, []any{workAttemptID, issue.ID, timestamp, timestamp, timestamp, timestamp}},
+					{`INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at, finished_at)
+						VALUES (?, ?, 'review', 'completed', 1, 0, X'02', ?, ?, ?, ?)`, []any{otherAttemptID, otherIssue.ID, timestamp, timestamp, timestamp, timestamp}},
+					{`INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at)
+						VALUES (?, ?, 1, 0, '[]', ?, 1, ?)`, []any{targetID, issue.ID, tc.requestPurposes, timestamp}},
+					{`INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at)
+						VALUES (?, ?, 1, 0, '[]', ?, 1, ?)`, []any{otherTargetID, issue.ID, tc.requestPurposes, timestamp}},
+					{`INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, version, created_at, resolved_at)
+						VALUES (?, ?, ?, 1, 0, '[]', ?, ?, 1, ?, ?)`, []any{requestID, targetID, issue.ID, tc.requestPurposes, tc.requestStatus, timestamp, resolvedAt}},
+					{`INSERT INTO review_approvals(id, issue_id, target_id, request_id, attempt_id, purpose, target_issue_version, target_event_id, version, created_at)
+						VALUES (?, ?, ?, ?, ?, ?, 1, 0, 1, ?)`, []any{approvalID, issue.ID, approvalTargetID, requestID, approvingAttemptID, tc.approvalPurpose, timestamp}},
+				} {
+					if _, err := tx.ExecContext(ctx, stmt.query, stmt.args...); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("seed inconsistent approval: %v", err)
+			}
+
+			policyRepo, err := sqlite.NewWorkflowPolicyRepository(fixture.db)
+			if err != nil {
+				t.Fatal(err)
+			}
+			identifier, err := domain.ParseIssueIdentifier(issue.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			diagnostic, err := policyRepo.LoadGateDiagnostic(fixture.ctx, ports.GateDiagnosticCommand{
+				Identifier: identifier, Point: domain.EnforcementPointCompleteWorkToDone,
+			})
+			if err != nil {
+				t.Fatalf("LoadGateDiagnostic: %v", err)
+			}
+			if diagnostic.Evidence.ReviewApprovalPurposes["security"] {
+				t.Fatalf("inconsistent approval satisfied diagnostic: %#v", diagnostic.Evidence.ReviewApprovalPurposes)
+			}
+
+			claim, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			toDone := finishInput(claim, domain.AttemptOutcomeCompleted)
+			toDone.TargetIssueStatus = statusPointer(domain.StatusDone)
+			_, err = fixture.attempts.FinishAttempt(fixture.ctx, toDone)
+			assertWorkflowGateUnsatisfied(t, err)
+
+			// Persisted row must remain untouched (no rewrite/deletion).
+			var count int
+			if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+				return query.QueryRowContext(ctx, `SELECT COUNT(*) FROM review_approvals WHERE id = ?`, approvalID).Scan(&count)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if count != 1 {
+				t.Fatalf("review_approvals row count = %d, want 1", count)
+			}
+		})
+	}
+}

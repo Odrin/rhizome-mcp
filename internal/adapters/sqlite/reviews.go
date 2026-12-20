@@ -1284,10 +1284,18 @@ func insertReviewApprovals(ctx context.Context, tx Executor, request domain.Revi
 // first fresh one makes every later position fresh too, bounding the probes
 // to the number of distinct approval positions -- in practice one.
 func loadIssueReviewApprovalPurposes(ctx context.Context, tx Executor, issueID string) (map[string]bool, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT approval.target_event_id, approval.purpose
+	rows, err := tx.QueryContext(ctx, `SELECT approval.target_event_id, approval.purpose, request.purposes_json
 		FROM review_approvals AS approval
 		JOIN review_requests AS request ON request.id = approval.request_id
-		WHERE approval.issue_id = ? AND request.approval_stale = 0
+		JOIN review_targets AS target ON target.id = approval.target_id
+		JOIN work_attempts AS attempt ON attempt.id = approval.attempt_id
+		WHERE approval.issue_id = ?
+		AND request.status = 'approved'
+		AND request.issue_id = approval.issue_id
+		AND request.target_id = approval.target_id
+		AND target.issue_id = approval.issue_id
+		AND attempt.issue_id = approval.issue_id
+		AND request.approval_stale = 0
 		AND NOT EXISTS (SELECT 1 FROM review_approval_staleness WHERE approval_id = approval.id)
 		AND NOT `+
 		invalidReviewTargetPositionSQL("request.issue_id", "request.target_event_id", "request.id")+
@@ -1301,8 +1309,16 @@ func loadIssueReviewApprovalPurposes(ctx context.Context, tx Executor, issueID s
 	for rows.Next() {
 		var targetEventID int64
 		var purpose string
-		if err := rows.Scan(&targetEventID, &purpose); err != nil {
+		var purposesJSON []byte
+		if err := rows.Scan(&targetEventID, &purpose, &purposesJSON); err != nil {
 			return nil, err
+		}
+		requestPurposes, err := unmarshalReviewPurposes(purposesJSON)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(requestPurposes, purpose) {
+			continue
 		}
 		if _, seen := purposesAt[targetEventID]; !seen {
 			positions = append(positions, targetEventID)
