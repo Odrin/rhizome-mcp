@@ -107,17 +107,19 @@ Operations that must be atomic:
 
 Use `BEGIN IMMEDIATE` for operations that are known to write and require early writer acquisition.
 
-`internal/ports.Transactor`/`UnitOfWork` expose this same primitive at the
-port level: `RunWrite` (backed by `sqlite.Transactor`, itself a thin wrapper
-over `DB.Write`) hands the caller's callback a `UnitOfWork` scoped to one
-transaction, exposing the idempotency lookup/store, issue-event append, and
-optimistic conditional-update primitives every write repository already
-hand-rolls. It exists so an application service can compose operations that
-would otherwise live in different repositories' own independent
-transactions into one atomic write, not to replace a repository's own
-command methods -- a repository method that needs a transaction still calls
-`RunWrite` (or `DB.Write` directly) and drives its own domain logic against
-those primitives.
+`DB.Write` is the sole SQLite write-transaction owner (begin, lock-contention
+retry, commit, rollback, and nested-write rejection). SQLite-only repository
+write methods call `DB.Write` directly with its `Executor` and package-private
+helpers.
+
+`internal/ports.Transactor`/`UnitOfWork` expose this same transaction boundary
+at the port level: `RunWrite` (backed by `sqlite.Transactor`, itself a thin
+wrapper over `DB.Write`) hands the caller's callback a `UnitOfWork` scoped to
+one transaction, exposing idempotency lookup/store, issue-event append, and
+issue-load-for-mutation primitives. It exists so an application service can
+compose operations that would otherwise live in different repositories' own
+independent transactions into one atomic write, without exposing a concrete
+SQLite executor or a raw dynamic-SQL issue-update helper.
 
 Do not perform inside a transaction:
 

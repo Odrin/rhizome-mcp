@@ -44,7 +44,6 @@ var allowedIssueWriteSites = map[string]string{
 	"planning.go:applyPlan":                                   "gated per entry: enforcementPointForCreateStatus + evaluateGateAgainstLivePolicies",
 	"issues.go:UpdateIssue":                                   "ungated by design: domain.ApplyIssuePatch (internal/domain/issue_patch.go) rejects a status patch to review/done unconditionally, before this file runs, so no gated status can reach here (docs/02 §17.1)",
 	"projects.go:ApplyLogicalProjectImport":                   "ungated by design: import is exempt from gate evaluation (docs/02 §17.1, ISSUE-201); it still runs domain.CreateIssueInput{}.Validate() on every imported issue",
-	"unit_of_work.go:ConditionalUpdateIssue":                  "generic caller-parameterized helper (ports.UnitOfWork) with a dynamic SET clause; it does not itself write status, and TestConditionalUpdateIssueHasNoUngatedCallers guards its callers",
 	"issue_timestamp_maintenance.go:NormalizeIssueTimestamps": "maintenance only: normalizes timestamp representations after a backup; never changes status or version",
 }
 
@@ -63,8 +62,8 @@ var allowedIssueWriteSites = map[string]string{
 //   - a new write added inside an already-allowlisted *function* -- reviewed
 //     by hand; the allowlist entry records why that function is legitimate;
 //   - SQL assembled from a variable, a helper, or fragments that never spell
-//     the marker literally -- ConditionalUpdateIssue is the one such helper
-//     that exists, and TestConditionalUpdateIssueHasNoUngatedCallers guards it;
+//     the marker literally -- no dynamic SET-clause helper exists on
+//     ports.UnitOfWork or in this package;
 //   - writes from outside this package -- the issues table is only reachable
 //     through this package's repositories.
 //
@@ -134,22 +133,6 @@ func fixtureUpdateLine(t *testing.T) int {
 	}
 	t.Fatal("fixture no longer contains an UPDATE issues SET line")
 	return 0
-}
-
-// TestConditionalUpdateIssueHasNoUngatedCallers guards the one generic,
-// caller-parameterized loophole in the scan above: ports.UnitOfWork's
-// ConditionalUpdateIssue takes a caller-supplied SET clause, so it cannot be
-// gated by inspecting its own definition. It has zero callers today (built
-// ahead of its consumers, per its own doc comment). The day a first caller
-// is added, this test fails, forcing a look at whether that caller's SET
-// clause touches status and, if so, whether it is gated.
-func TestConditionalUpdateIssueHasNoUngatedCallers(t *testing.T) {
-	callers := scanPackageSourceFiles(t, func(text string) bool {
-		return strings.Contains(text, ".ConditionalUpdateIssue(")
-	})
-	if len(callers) != 0 {
-		t.Fatalf("ConditionalUpdateIssue call sites = %v, want none; if this is a new, intentional caller, confirm its SET clause does not touch status without going through gate_enforcement.go, then update this test", callers)
-	}
 }
 
 // scanIssueWriteSites returns every line in dir's non-test .go files whose
@@ -222,30 +205,6 @@ func enclosingFunctionName(fileSet *token.FileSet, file *ast.File, line int) str
 		}
 	}
 	return "(package level)"
-}
-
-// scanPackageSourceFiles returns the set of this package's own (non-test)
-// .go file base names whose full text satisfies match.
-func scanPackageSourceFiles(t *testing.T, match func(text string) bool) map[string]bool {
-	t.Helper()
-	paths, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	found := map[string]bool{}
-	for _, path := range paths {
-		if strings.HasSuffix(path, "_test.go") {
-			continue
-		}
-		content, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if match(string(content)) {
-			found[filepath.Base(path)] = true
-		}
-	}
-	return found
 }
 
 func createWorkflowPolicy(t *testing.T, fixture *attemptTestFixture, selector domain.PolicySelectorInput, requirements []domain.PolicyRequirementInput) domain.WorkflowPolicy {

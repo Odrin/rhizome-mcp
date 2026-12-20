@@ -9,21 +9,16 @@ import (
 
 // UnitOfWork is a single write transaction's tx-scoped write surface,
 // obtained from Transactor.RunWrite and valid only for the duration of that
-// call. It exposes the narrow, transaction-scoped primitives every write
-// repository already hand-rolls -- idempotency lookup/store, issue event
-// append, and the optimistic conditional issue update -- so an application
-// service can compose operations that would otherwise live in different
-// repositories' own independent DB.Write transactions into one atomic
-// SQLite write. The gates epic (ISSUE-172) and reservations epic
-// (ISSUE-178) both need this to join new tables to the claim/finish/expire
-// transactions those repositories already run.
+// call. It exposes the narrow, transaction-scoped primitives -- idempotency
+// lookup/store, issue event append, and issue load for mutation -- needed so
+// an application service can compose operations that would otherwise live in
+// different repositories' own independent DB.Write transactions into one atomic
+// SQLite write.
 //
-// UnitOfWork is deliberately narrow: it is not a substitute for a
-// repository's own command method. A repository method that needs a
-// transaction still calls Transactor.RunWrite and drives its own domain
-// logic against the UnitOfWork's primitives, exactly as it drives DB.Write
-// today; UnitOfWork exists so that logic can be reused from outside that
-// repository's own package-private helpers.
+// UnitOfWork is deliberately narrow: SQLite-only repository write methods own
+// their transaction directly via DB.Write and its Executor rather than routing
+// through Transactor.RunWrite. UnitOfWork exists for genuine cross-repository
+// composition at the application layer.
 type UnitOfWork interface {
 	// LookupIdempotency returns a previously stored response for operation
 	// and key, and whether one was found. When found, callers must compare
@@ -40,14 +35,6 @@ type UnitOfWork interface {
 	// nullable: some events (e.g. a project-scoped decision) are not
 	// attached to any issue.
 	AppendIssueEvent(ctx context.Context, issueID *string, eventType string, sessionID, attemptID *string, payload []byte, occurredAt time.Time) (eventID int64, err error)
-	// ConditionalUpdateIssue runs setClause -- a caller-supplied, fully
-	// parameterized "col = ?, col2 = ?, ..." SQL fragment, with args in the
-	// same order as its placeholders -- against issues WHERE id = ? AND
-	// version = ? AND archived_at IS NULL. On a zero-row result it
-	// classifies why (issue not found, archived, or a genuine version
-	// conflict) and returns the matching domain error; a one-row result
-	// returns nil.
-	ConditionalUpdateIssue(ctx context.Context, issueID string, expectedVersion int64, setClause string, args ...any) error
 	// LoadIssueForMutation loads an issue by identifier for mutation in a
 	// write transaction, returning the issue or a domain error if not found
 	// or archived.

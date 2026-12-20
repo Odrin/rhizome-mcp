@@ -25,8 +25,7 @@ const (
 // ReservationRepository is the SQLite implementation of
 // ports.ReservationRepository.
 type ReservationRepository struct {
-	db         *DB
-	transactor *Transactor
+	db *DB
 }
 
 // NewReservationRepository returns a reservation repository backed by database.
@@ -34,11 +33,7 @@ func NewReservationRepository(database *DB) (*ReservationRepository, error) {
 	if database == nil {
 		return nil, domain.NewError(domain.CodeStorageConfiguration, "reservation database is required", false)
 	}
-	transactor, err := NewTransactor(database)
-	if err != nil {
-		return nil, err
-	}
-	return &ReservationRepository{db: database, transactor: transactor}, nil
+	return &ReservationRepository{db: database}, nil
 }
 
 // reservationIdentityJSON is the minimal, lossless payload persisted in
@@ -124,10 +119,10 @@ func (repository *ReservationRepository) AcquireReservations(ctx context.Context
 	issueID, attemptID := command.IssueID, command.AttemptID
 	now := command.OccurredAt.UTC()
 	var reservations []domain.Reservation
-	err = repository.transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
+	err = repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		reservations = nil
 		if command.IdempotencyKey != "" {
-			saved, found, err := lookupUOWIdempotencyJSON[[]domain.Reservation](ctx, uow, acquireReservationsOperation, command.IdempotencyKey, command.RequestHash)
+			saved, found, err := lookupIdempotencyJSON[[]domain.Reservation](ctx, tx, acquireReservationsOperation, command.IdempotencyKey, command.RequestHash)
 			if err != nil {
 				return err
 			}
@@ -137,18 +132,17 @@ func (repository *ReservationRepository) AcquireReservations(ctx context.Context
 			}
 		}
 
-		tx := uow.(unitOfWork).executor()
 		acquired, err := acquireReservationsForAttempt(ctx, tx, prepared, command.Resources, issueID, attemptID, command.SessionID, now)
 		if err != nil {
 			return err
 		}
-		reservations = acquired
 
 		if command.IdempotencyKey != "" {
-			if err := storeUOWIdempotencyJSON(ctx, uow, acquireReservationsOperation, command.IdempotencyKey, command.RequestHash, reservations, now, "cannot encode reservation response"); err != nil {
+			if err := storeIdempotencyJSON(ctx, tx, acquireReservationsOperation, command.IdempotencyKey, command.RequestHash, acquired, now, "cannot encode reservation response"); err != nil {
 				return err
 			}
 		}
+		reservations = acquired
 		return nil
 	})
 	if err != nil {
@@ -166,10 +160,9 @@ func (repository *ReservationRepository) AcquireReservations(ctx context.Context
 // resources (ISSUE-180): checks every prepared candidate against every
 // potentially overlapping active reservation and, only if none overlap, inserts all of
 // them and appends one reservation_reserved event per reservation. Takes a
-// raw tx Executor (not a ports.UnitOfWork) so it is callable from within any
-// write transaction this package already owns, including attempts.go's
-// db.Write-based ClaimIssue -- matching releaseReservationsForAttempt's same
-// shape below. Conflict-checking and insertion happen inside the caller's
+// raw tx Executor so it is callable from within any DB.Write transaction this
+// package owns, including AcquireReservations and attempts.go's ClaimIssue --
+// matching releaseReservationsForAttempt's same shape below. Conflict-checking and insertion happen inside the caller's
 // own transaction, so acquisition stays all-or-nothing with whatever else
 // that transaction does (a claim, for instance).
 func acquireReservationsForAttempt(
@@ -314,9 +307,8 @@ func (repository *ReservationRepository) ReleaseReservation(ctx context.Context,
 
 	now := command.OccurredAt.UTC()
 	var reservation domain.Reservation
-	err := repository.transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
+	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		reservation = domain.Reservation{}
-		tx := uow.(unitOfWork).executor()
 		row, err := loadReservationByID(ctx, tx, command.ID)
 		if err != nil {
 			return err
@@ -350,7 +342,7 @@ func (repository *ReservationRepository) ReleaseReservation(ctx context.Context,
 		if err != nil {
 			return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode reservation event", false)
 		}
-		if _, err := uow.AppendIssueEvent(ctx, &row.issueID, "reservation_released", nil, &row.attemptID, payload, now); err != nil {
+		if _, err := appendIssueEvent(ctx, tx, &row.issueID, "reservation_released", nil, &row.attemptID, payload, now); err != nil {
 			return err
 		}
 

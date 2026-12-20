@@ -13,8 +13,7 @@ import (
 )
 
 type DecisionRepository struct {
-	db         *DB
-	transactor *Transactor
+	db *DB
 }
 
 type decisionCursor struct {
@@ -28,11 +27,7 @@ func NewDecisionRepository(database *DB) (*DecisionRepository, error) {
 	if database == nil {
 		return nil, domain.NewError(domain.CodeStorageConfiguration, "decision database is required", false)
 	}
-	transactor, err := NewTransactor(database)
-	if err != nil {
-		return nil, err
-	}
-	return &DecisionRepository{db: database, transactor: transactor}, nil
+	return &DecisionRepository{db: database}, nil
 }
 
 func (repository *DecisionRepository) RecordDecision(ctx context.Context, command ports.RecordDecisionCommand) (domain.RecordDecisionResult, error) {
@@ -49,16 +44,15 @@ func (repository *DecisionRepository) RecordDecision(ctx context.Context, comman
 
 	now := command.OccurredAt.UTC()
 	var result domain.RecordDecisionResult
-	err = repository.transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
+	err = repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = domain.RecordDecisionResult{}
-		tx := uow.(unitOfWork).executor()
 		var issueID *string
 		if input.IssueID != nil {
 			identifier, err := domain.ParseIssueIdentifier(*input.IssueID)
 			if err != nil {
 				return err
 			}
-			issue, err := uow.LoadIssueForMutation(ctx, identifier)
+			issue, err := loadIssueForMutation(ctx, tx, identifier)
 			if err != nil {
 				return err
 			}
@@ -118,7 +112,7 @@ func (repository *DecisionRepository) RecordDecision(ctx context.Context, comman
 		if err != nil {
 			return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode decision event", false)
 		}
-		_, err = uow.AppendIssueEvent(ctx, issueID, "decision_recorded", input.SessionID, nil, payload, now)
+		_, err = appendIssueEvent(ctx, tx, issueID, "decision_recorded", input.SessionID, nil, payload, now)
 		if err != nil {
 			return err
 		}

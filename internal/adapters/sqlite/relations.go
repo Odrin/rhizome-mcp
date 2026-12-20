@@ -13,8 +13,7 @@ import (
 
 // RelationRepository is the SQLite implementation of ports.RelationRepository.
 type RelationRepository struct {
-	db         *DB
-	transactor *Transactor
+	db *DB
 }
 
 const manageIssueRelationOperation = "manage_issue_relation"
@@ -24,11 +23,7 @@ func NewRelationRepository(database *DB) (*RelationRepository, error) {
 	if database == nil {
 		return nil, domain.NewError(domain.CodeStorageConfiguration, "relation database is required", false)
 	}
-	transactor, err := NewTransactor(database)
-	if err != nil {
-		return nil, err
-	}
-	return &RelationRepository{db: database, transactor: transactor}, nil
+	return &RelationRepository{db: database}, nil
 }
 
 // LookupManageIssueRelation serves a replay before a relation ID is
@@ -56,10 +51,10 @@ func (repository *RelationRepository) ManageIssueRelation(ctx context.Context, c
 
 	now := command.OccurredAt.UTC()
 	var result ports.ManageIssueRelationResult
-	err := repository.transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
+	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.ManageIssueRelationResult{}
 		if command.IdempotencyKey != "" {
-			saved, found, err := lookupUOWIdempotencyJSON[ports.ManageIssueRelationResult](ctx, uow, manageIssueRelationOperation, command.IdempotencyKey, command.RequestHash)
+			saved, found, err := lookupIdempotencyJSON[ports.ManageIssueRelationResult](ctx, tx, manageIssueRelationOperation, command.IdempotencyKey, command.RequestHash)
 			if err != nil {
 				return err
 			}
@@ -68,12 +63,11 @@ func (repository *RelationRepository) ManageIssueRelation(ctx context.Context, c
 				return nil
 			}
 		}
-		tx := uow.(unitOfWork).executor()
-		source, err := uow.LoadIssueForMutation(ctx, command.SourceIdentifier)
+		source, err := loadIssueForMutation(ctx, tx, command.SourceIdentifier)
 		if err != nil {
 			return err
 		}
-		target, err := uow.LoadIssueForMutation(ctx, command.TargetIdentifier)
+		target, err := loadIssueForMutation(ctx, tx, command.TargetIdentifier)
 		if err != nil {
 			return err
 		}
@@ -93,6 +87,7 @@ func (repository *RelationRepository) ManageIssueRelation(ctx context.Context, c
 			Type:          command.RelationType,
 			CreatedAt:     now,
 		}
+		txResult := ports.ManageIssueRelationResult{}
 
 		switch command.Action {
 		case domain.RelationActionAdd:
@@ -121,10 +116,10 @@ func (repository *RelationRepository) ManageIssueRelation(ctx context.Context, c
 			); err != nil {
 				return err
 			}
-			if err := appendRelationEvents(ctx, uow, "relation_added", relation, command.SessionID, now); err != nil {
+			if err := appendRelationEvents(ctx, tx, "relation_added", relation, command.SessionID, now); err != nil {
 				return err
 			}
-			result.Changed = true
+			txResult.Changed = true
 		case domain.RelationActionRemove:
 			existing, found, err := loadRelation(ctx, tx, relation.SourceIssueID, relation.TargetIssueID, relation.Type)
 			if err != nil {
@@ -135,22 +130,23 @@ func (repository *RelationRepository) ManageIssueRelation(ctx context.Context, c
 				if _, err := tx.ExecContext(ctx, `DELETE FROM issue_relations WHERE id = ?`, relation.ID); err != nil {
 					return err
 				}
-				if err := appendRelationEvents(ctx, uow, "relation_removed", relation, command.SessionID, now); err != nil {
+				if err := appendRelationEvents(ctx, tx, "relation_removed", relation, command.SessionID, now); err != nil {
 					return err
 				}
-				result.Changed = true
+				txResult.Changed = true
 			}
 		}
-		result.Relation = relation
-		result.AffectedIssues, err = loadRelationAffectedIssues(ctx, tx, relation.SourceIssueID, relation.TargetIssueID, now)
+		txResult.Relation = relation
+		txResult.AffectedIssues, err = loadRelationAffectedIssues(ctx, tx, relation.SourceIssueID, relation.TargetIssueID, now)
 		if err != nil {
 			return err
 		}
 		if command.IdempotencyKey != "" {
-			if err := storeUOWIdempotencyJSON(ctx, uow, manageIssueRelationOperation, command.IdempotencyKey, command.RequestHash, result, now, "cannot encode relation response"); err != nil {
+			if err := storeIdempotencyJSON(ctx, tx, manageIssueRelationOperation, command.IdempotencyKey, command.RequestHash, txResult, now, "cannot encode relation response"); err != nil {
 				return err
 			}
 		}
+		result = txResult
 		return nil
 	})
 	if err != nil {
@@ -256,8 +252,8 @@ func loadRelationAffectedIssues(ctx context.Context, tx Executor, sourceID, targ
 	return result, nil
 }
 
-// appendRelationEvents appends issue_events for a relation mutation via UnitOfWork.
-func appendRelationEvents(ctx context.Context, uow ports.UnitOfWork, eventType string, relation domain.IssueRelation, sessionID *string, occurredAt time.Time) error {
+// appendRelationEvents appends issue_events for a relation mutation inside tx.
+func appendRelationEvents(ctx context.Context, tx Executor, eventType string, relation domain.IssueRelation, sessionID *string, occurredAt time.Time) error {
 	payload, err := json.Marshal(relationEventPayload{
 		RelationID: relation.ID, SourceIssueID: relation.SourceIssueID,
 		TargetIssueID: relation.TargetIssueID, RelationType: relation.Type,
@@ -266,28 +262,7 @@ func appendRelationEvents(ctx context.Context, uow ports.UnitOfWork, eventType s
 		return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode relation event", false)
 	}
 	for _, issueID := range []string{relation.SourceIssueID, relation.TargetIssueID} {
-		_, err := uow.AppendIssueEvent(ctx, &issueID, eventType, sessionID, nil, payload, occurredAt)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// appendRelationEventsWithExecutor appends issue_events for a relation mutation via a raw Executor.
-// This is used by planning.go and other direct database operations outside UnitOfWork context.
-func appendRelationEventsWithExecutor(ctx context.Context, tx Executor, eventType string, relation domain.IssueRelation, sessionID *string, timestamp string) error {
-	payload, err := json.Marshal(relationEventPayload{
-		RelationID: relation.ID, SourceIssueID: relation.SourceIssueID,
-		TargetIssueID: relation.TargetIssueID, RelationType: relation.Type,
-	})
-	if err != nil {
-		return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode relation event", false)
-	}
-	for _, issueID := range []string{relation.SourceIssueID, relation.TargetIssueID} {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO issue_events(
-			issue_id, event_type, session_id, attempt_id, payload, created_at
-		) VALUES (?, ?, ?, NULL, ?, ?)`, issueID, eventType, nullableString(sessionID), string(payload), timestamp); err != nil {
+		if _, err := appendIssueEvent(ctx, tx, &issueID, eventType, sessionID, nil, payload, occurredAt); err != nil {
 			return err
 		}
 	}

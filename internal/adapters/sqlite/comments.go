@@ -13,8 +13,7 @@ import (
 
 // CommentRepository is the SQLite implementation of ports.CommentRepository.
 type CommentRepository struct {
-	db         *DB
-	transactor *Transactor
+	db *DB
 }
 
 const addCommentOperation = "add_comment"
@@ -24,11 +23,7 @@ func NewCommentRepository(database *DB) (*CommentRepository, error) {
 	if database == nil {
 		return nil, domain.NewError(domain.CodeStorageConfiguration, "comment database is required", false)
 	}
-	transactor, err := NewTransactor(database)
-	if err != nil {
-		return nil, err
-	}
-	return &CommentRepository{db: database, transactor: transactor}, nil
+	return &CommentRepository{db: database}, nil
 }
 
 // LookupAddComment serves a replay before the comment ID is allocated.
@@ -57,10 +52,10 @@ func (repository *CommentRepository) AddComment(ctx context.Context, command por
 
 	now := command.OccurredAt.UTC()
 	var comment domain.Comment
-	err = repository.transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
+	err = repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		comment = domain.Comment{}
 		if command.IdempotencyKey != "" {
-			saved, found, err := lookupUOWIdempotencyJSON[domain.Comment](ctx, uow, addCommentOperation, command.IdempotencyKey, command.RequestHash)
+			saved, found, err := lookupIdempotencyJSON[domain.Comment](ctx, tx, addCommentOperation, command.IdempotencyKey, command.RequestHash)
 			if err != nil {
 				return err
 			}
@@ -69,14 +64,13 @@ func (repository *CommentRepository) AddComment(ctx context.Context, command por
 				return nil
 			}
 		}
-		issue, err := uow.LoadIssueForMutation(ctx, identifier)
+		issue, err := loadIssueForMutation(ctx, tx, identifier)
 		if err != nil {
 			return err
 		}
 		if issue.ArchivedAt != nil {
 			return domain.NewError(domain.CodeIssueArchived, "issue is archived", false)
 		}
-		tx := uow.(unitOfWork).executor()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO comments(
 			id, issue_id, content, created_by_session_id, author_label, created_at, edited_at
 		) VALUES (?, ?, ?, ?, NULL, ?, NULL)`,
@@ -91,20 +85,21 @@ func (repository *CommentRepository) AddComment(ctx context.Context, command por
 		if err != nil {
 			return domain.WrapError(err, domain.CodeStorageFailure, "cannot encode comment event", false)
 		}
-		_, err = uow.AppendIssueEvent(ctx, &issue.ID, "comment_added", input.SessionID, nil, payload, now)
+		_, err = appendIssueEvent(ctx, tx, &issue.ID, "comment_added", input.SessionID, nil, payload, now)
 		if err != nil {
 			return err
 		}
 
-		comment, err = loadComment(ctx, tx, command.ID)
+		created, err := loadComment(ctx, tx, command.ID)
 		if err != nil {
 			return err
 		}
 		if command.IdempotencyKey != "" {
-			if err := storeUOWIdempotencyJSON(ctx, uow, addCommentOperation, command.IdempotencyKey, command.RequestHash, comment, now, "cannot encode comment response"); err != nil {
+			if err := storeIdempotencyJSON(ctx, tx, addCommentOperation, command.IdempotencyKey, command.RequestHash, created, now, "cannot encode comment response"); err != nil {
 				return err
 			}
 		}
+		comment = created
 		return nil
 	})
 	if err != nil {

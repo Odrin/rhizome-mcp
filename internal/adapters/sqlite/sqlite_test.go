@@ -1560,3 +1560,174 @@ func TestTransactorRetryContractCountDoesNotDouble(t *testing.T) {
 		t.Fatalf("sleep delays = %v, want 1 delay", sleeper.Delays())
 	}
 }
+
+func TestTransactorRejectsNestedWritesAndNilInputs(t *testing.T) {
+	ctx := context.Background()
+	db := openTestDB(t, noRetryOptions())
+	if _, err := db.pool.ExecContext(ctx, "CREATE TABLE transactor_nested (value TEXT NOT NULL)"); err != nil {
+		t.Fatal(err)
+	}
+	transactor, err := NewTransactor(db)
+	if err != nil {
+		t.Fatalf("NewTransactor() error = %v", err)
+	}
+
+	var nilTransactor *Transactor
+	if err := nilTransactor.RunWrite(ctx, func(context.Context, ports.UnitOfWork) error { return nil }); err == nil {
+		t.Fatal("nil *Transactor RunWrite() succeeded, want error")
+	}
+	if err := (&Transactor{}).RunWrite(ctx, func(context.Context, ports.UnitOfWork) error { return nil }); err == nil {
+		t.Fatal("zero-value Transactor RunWrite() succeeded, want error")
+	}
+	if err := transactor.RunWrite(ctx, nil); err == nil {
+		t.Fatal("RunWrite(nil) succeeded, want error")
+	}
+
+	const wantNestedErr = "nested SQLite write on the same database is not supported"
+
+	t.Run("RunWrite inside RunWrite", func(t *testing.T) {
+		err := transactor.RunWrite(ctx, func(ctx context.Context, _ ports.UnitOfWork) error {
+			if _, err := db.pool.ExecContext(ctx, "SELECT 1"); err != nil {
+				return err
+			}
+			return transactor.RunWrite(ctx, func(context.Context, ports.UnitOfWork) error {
+				return nil
+			})
+		})
+		if err == nil || !strings.Contains(err.Error(), wantNestedErr) {
+			t.Fatalf("nested RunWrite() error = %v, want %q", err, wantNestedErr)
+		}
+	})
+
+	t.Run("RunWrite inside db.Write rolls back outer write", func(t *testing.T) {
+		err := db.Write(ctx, func(ctx context.Context, tx Executor) error {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO transactor_nested(value) VALUES ('outer')"); err != nil {
+				return err
+			}
+			return transactor.RunWrite(ctx, func(context.Context, ports.UnitOfWork) error {
+				return nil
+			})
+		})
+		if err == nil || !strings.Contains(err.Error(), wantNestedErr) {
+			t.Fatalf("RunWrite inside db.Write error = %v, want %q", err, wantNestedErr)
+		}
+		var count int
+		if err := db.pool.QueryRowContext(ctx, "SELECT count(*) FROM transactor_nested").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Fatalf("rows after nested RunWrite rollback = %d, want 0", count)
+		}
+	})
+
+	t.Run("db.Write inside RunWrite", func(t *testing.T) {
+		err := transactor.RunWrite(ctx, func(ctx context.Context, _ ports.UnitOfWork) error {
+			return db.Write(ctx, func(context.Context, Executor) error {
+				return nil
+			})
+		})
+		if err == nil || !strings.Contains(err.Error(), wantNestedErr) {
+			t.Fatalf("db.Write inside RunWrite error = %v, want %q", err, wantNestedErr)
+		}
+	})
+}
+
+func TestTransactorUnitOfWorkPrimitivesAndRollbackIsolation(t *testing.T) {
+	db, nowStr := openMigratedInternalTestDB(t)
+	ctx := context.Background()
+	const issueID = "01ARZ3NDEKTSV4RRFFQ69G5FT0"
+	now := time.Date(2026, 7, 17, 12, 0, 0, 0, time.UTC)
+	if err := db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO issues(id, sequence_no, type, title, status, priority, version, created_at, updated_at)
+			VALUES (?, 1, 'task', 'Transactor primitives', 'open', 'medium', 1, ?, ?)`, issueID, nowStr, nowStr)
+		return err
+	}); err != nil {
+		t.Fatalf("seed issue: %v", err)
+	}
+
+	transactor, err := NewTransactor(db)
+	if err != nil {
+		t.Fatalf("NewTransactor() error = %v", err)
+	}
+	identifier, err := domain.ParseIssueIdentifier(issueID)
+	if err != nil {
+		t.Fatalf("ParseIssueIdentifier() error = %v", err)
+	}
+
+	// Commit path: all four UnitOfWork primitives run atomically.
+	requestHash := []byte{1, 2, 3, 4}
+	const responseJSON = `{"ok":true}`
+	var committedEventID int64
+	if err := transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
+		loaded, err := uow.LoadIssueForMutation(ctx, identifier)
+		if err != nil {
+			return err
+		}
+		if loaded.ID != issueID {
+			return fmt.Errorf("loaded issue id = %q, want %q", loaded.ID, issueID)
+		}
+		if _, _, found, err := uow.LookupIdempotency(ctx, "uow_test", "k1"); err != nil || found {
+			return fmt.Errorf("initial lookup found=%t err=%v, want false, nil", found, err)
+		}
+		eventID, err := uow.AppendIssueEvent(ctx, &loaded.ID, "comment_added", nil, nil, []byte(`{"comment_id":"c1"}`), now)
+		if err != nil {
+			return err
+		}
+		if err := uow.StoreIdempotency(ctx, "uow_test", "k1", requestHash, []byte(responseJSON), now); err != nil {
+			return err
+		}
+		committedEventID = eventID
+		return nil
+	}); err != nil {
+		t.Fatalf("RunWrite(commit) error = %v", err)
+	}
+	if committedEventID <= 0 {
+		t.Fatalf("committedEventID = %d, want > 0", committedEventID)
+	}
+
+	// Verify committed records are visible to a subsequent transaction.
+	if err := transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
+		gotHash, gotJSON, found, err := uow.LookupIdempotency(ctx, "uow_test", "k1")
+		if err != nil || !found {
+			return fmt.Errorf("post-commit lookup found=%t err=%v, want true, nil", found, err)
+		}
+		if !reflect.DeepEqual(gotHash, requestHash) || gotJSON != responseJSON {
+			return fmt.Errorf("post-commit record = (%v, %q), want (%v, %q)", gotHash, gotJSON, requestHash, responseJSON)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("RunWrite(verify commit) error = %v", err)
+	}
+
+	// Rollback path: returning an error after event + idempotency writes leaves neither visible.
+	sentinel := errors.New("abort transaction")
+	err = transactor.RunWrite(ctx, func(ctx context.Context, uow ports.UnitOfWork) error {
+		id := issueID
+		if _, err := uow.AppendIssueEvent(ctx, &id, "comment_added", nil, nil, []byte(`{"comment_id":"c2"}`), now); err != nil {
+			return err
+		}
+		if err := uow.StoreIdempotency(ctx, "uow_test", "k2", requestHash, []byte(responseJSON), now); err != nil {
+			return err
+		}
+		return sentinel
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("RunWrite(rollback) error = %v, want %v", err, sentinel)
+	}
+
+	var eventCount, idempotencyCount int
+	if err := db.Read(ctx, func(ctx context.Context, query Queryer) error {
+		if err := query.QueryRowContext(ctx, `SELECT count(*) FROM issue_events WHERE issue_id = ?`, issueID).Scan(&eventCount); err != nil {
+			return err
+		}
+		return query.QueryRowContext(ctx, `SELECT count(*) FROM idempotency_records WHERE operation = 'uow_test' AND idempotency_key = 'k2'`).Scan(&idempotencyCount)
+	}); err != nil {
+		t.Fatalf("verify rollback state: %v", err)
+	}
+	if eventCount != 1 {
+		t.Fatalf("issue_events count after rollback = %d, want 1 (only committed event)", eventCount)
+	}
+	if idempotencyCount != 0 {
+		t.Fatalf("rolled-back idempotency_records count = %d, want 0", idempotencyCount)
+	}
+}

@@ -346,7 +346,7 @@ func applyPlan(ctx context.Context, tx Executor, command ports.ApplyIssuePlanCom
 			VALUES (?, ?, ?, ?, ?, ?)`, relation.ID, source, target, relation.Type, nullableString(command.SessionID), timestamp); err != nil {
 			return result, err
 		}
-		if err := appendRelationEventsWithExecutor(ctx, tx, "relation_added", relation, command.SessionID, timestamp); err != nil {
+		if err := appendRelationEvents(ctx, tx, "relation_added", relation, command.SessionID, now); err != nil {
 			return result, err
 		}
 		result.CreatedRelations = append(result.CreatedRelations, relation)

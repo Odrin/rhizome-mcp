@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"rhizome-mcp/internal/domain"
-	"rhizome-mcp/internal/ports"
 )
 
 func lookupIdempotencyRecord(ctx context.Context, query Queryer, operation, key string) ([]byte, string, bool, error) {
@@ -90,28 +89,4 @@ func storeIdempotencyJSON[T any](ctx context.Context, tx Executor, operation, ke
 		return domain.WrapError(err, domain.CodeStorageFailure, encodeErrMsg, false)
 	}
 	return storeIdempotencyRecord(ctx, tx, operation, key, requestHash, encoded, occurredAt)
-}
-
-func lookupUOWIdempotencyJSON[T any](ctx context.Context, uow ports.UnitOfWork, operation, key string, requestHash []byte) (T, bool, error) {
-	var zero T
-	savedHash, savedResponse, found, err := uow.LookupIdempotency(ctx, operation, key)
-	if err != nil || !found {
-		return zero, false, err
-	}
-	if err := verifyIdempotencyHash(savedHash, requestHash); err != nil {
-		return zero, false, err
-	}
-	value, err := decodeIdempotencyResponse[T](savedResponse)
-	if err != nil {
-		return zero, false, err
-	}
-	return value, true, nil
-}
-
-func storeUOWIdempotencyJSON[T any](ctx context.Context, uow ports.UnitOfWork, operation, key string, requestHash []byte, response T, occurredAt time.Time, encodeErrMsg string) error {
-	encoded, err := json.Marshal(response)
-	if err != nil {
-		return domain.WrapError(err, domain.CodeStorageFailure, encodeErrMsg, false)
-	}
-	return uow.StoreIdempotency(ctx, operation, key, requestHash, encoded, occurredAt)
 }
