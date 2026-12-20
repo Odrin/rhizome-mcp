@@ -243,10 +243,7 @@ func (repository *ProjectRepository) ExportLogicalProject(ctx context.Context) (
 					ArtifactIDs: request.ArtifactIDs,
 				})
 			}
-			if err := batchReviewTargetStaleness(ctx, query, requests, staleRequests); err != nil {
-				return err
-			}
-			if err := batchReviewApprovalStaleness(ctx, query, requests, staleApprovals); err != nil {
+			if err := batchReviewExportStaleness(ctx, query, requests, staleRequests, staleApprovals); err != nil {
 				return err
 			}
 		}

@@ -258,7 +258,7 @@ func (repository *AttemptRepository) ClaimIssue(ctx context.Context, command por
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.ClaimIssueResult{}
 		replayAttemptNotActive = false
-		ctx, err := withReviewFreshnessHead(ctx, tx)
+		ctx, err := captureReviewFreshnessHead(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -522,7 +522,7 @@ func (repository *AttemptRepository) ExpireAttempts(ctx context.Context, command
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.ExpireAttemptsResult{}
 		corruptions = nil
-		ctx, err := withReviewFreshnessHead(ctx, tx)
+		ctx, err := captureReviewFreshnessHead(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -883,6 +883,10 @@ func (repository *AttemptRepository) ReserveResources(ctx context.Context, comma
 	writeErr := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.ReserveResourcesResult{}
 		leaseExpired = false
+		ctx, err := captureReviewFreshnessHead(ctx, tx)
+		if err != nil {
+			return err
+		}
 		if command.IdempotencyKey != "" {
 			var savedHash []byte
 			var savedResponse string
@@ -1281,6 +1285,10 @@ func (repository *AttemptRepository) FinishAttempt(ctx context.Context, command 
 		result = ports.FinishAttemptResult{}
 		leaseExpired = false
 		staleReviewTargetErr = nil
+		ctx, err := captureReviewFreshnessHead(ctx, tx)
+		if err != nil {
+			return err
+		}
 		if command.IdempotencyKey != "" {
 			saved, found, err := lookupFinishedAttempt(ctx, tx, command.IdempotencyKey, command.RequestHash)
 			if err != nil {
@@ -1654,8 +1662,12 @@ func (repository *AttemptRepository) ForceReleaseAttempt(ctx context.Context, co
 	var result ports.ForceReleaseAttemptResult
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
 		result = ports.ForceReleaseAttemptResult{}
+		ctx, err := captureReviewFreshnessHead(ctx, tx)
+		if err != nil {
+			return err
+		}
 		var issueID, status string
-		err := tx.QueryRowContext(ctx, `SELECT issue_id, status FROM work_attempts WHERE id = ?`, command.AttemptID).Scan(&issueID, &status)
+		err = tx.QueryRowContext(ctx, `SELECT issue_id, status FROM work_attempts WHERE id = ?`, command.AttemptID).Scan(&issueID, &status)
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.NewError(domain.CodeAttemptNotFound, "attempt not found", false)
 		}
@@ -1826,22 +1838,6 @@ const priorityOnlyIssueUpdateSQL = `event.event_type = 'issue_updated'
 		AND EXISTS (SELECT 1 FROM json_each(event.payload, '$.changed_fields'))
 		AND NOT EXISTS (SELECT 1 FROM json_each(event.payload, '$.changed_fields') AS changed
 			WHERE changed.value <> 'priority')`
-
-// priorityOnlyIssueUpdatesSince counts the priority-only updates issueID took
-// after event position afterEventID. Each one incremented issues.version
-// without changing the reviewed work, so it is exactly the amount by which a
-// still-valid target's frozen version may legitimately lag the issue's
-// current one (ISSUE-229).
-func priorityOnlyIssueUpdatesSince(ctx context.Context, tx Queryer, issueID string, afterEventID int64) (int64, error) {
-	var count int64
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM issue_events AS event
-		WHERE event.issue_id = ? AND event.id > ? AND `+reviewedWorkEventScopeSQL+`
-		AND `+priorityOnlyIssueUpdateSQL,
-		issueID, afterEventID).Scan(&count); err != nil {
-		return 0, err
-	}
-	return count, nil
-}
 
 func loadActiveReviewRequestForAttempt(ctx context.Context, tx Queryer, attemptID string) (*domain.ReviewRequest, error) {
 	request, err := scanReviewRequestRow(tx.QueryRowContext(ctx, `SELECT `+reviewRequestColumns+`

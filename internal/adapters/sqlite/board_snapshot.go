@@ -571,7 +571,7 @@ func loadOpenReviewRequestsSnapshot(ctx context.Context, query Queryer, limit in
 	if hasMore {
 		items = items[:limit]
 	}
-	if err := batchReviewTargetStaleness(ctx, query, items, make(map[string]bool)); err != nil {
+	if err := validateBatchReviewTargets(ctx, query, items); err != nil {
 		return nil, false, err
 	}
 	return items, hasMore, nil

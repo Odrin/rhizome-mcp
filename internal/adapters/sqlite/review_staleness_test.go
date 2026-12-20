@@ -1523,3 +1523,378 @@ func TestPriorityBundledWithAnotherChangeStillStalesReviewTarget(t *testing.T) {
 		t.Fatalf("request survived a description change bundled with the priority change: %+v", got.Request)
 	}
 }
+
+func TestReviewFreshnessProjectionAgreementMatrix(t *testing.T) {
+	t.Run("scenario agreement across point, list, activity, work_context, claim, finish, board, export", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			priorityOnly    bool
+			nonPriorityEdit bool
+			archiveIssue    bool
+			futureCursor    bool
+			requestOnlyFlag bool
+			wantClaimable   bool
+			wantApproval    bool
+			wantExportStale bool
+			wantExportAppr  bool
+		}{
+			{
+				name:          "fresh",
+				wantClaimable: true, wantApproval: true,
+			},
+			{
+				name:         "priority_only_edit",
+				priorityOnly: true, wantClaimable: true, wantApproval: true,
+			},
+			{
+				name:            "non_priority_edit",
+				nonPriorityEdit: true, wantClaimable: false, wantApproval: false, wantExportStale: true,
+			},
+			{
+				name:         "archived_issue",
+				archiveIssue: true, wantClaimable: false, wantApproval: false,
+			},
+			{
+				name:         "future_cursor",
+				futureCursor: true, wantClaimable: false, wantApproval: false, wantExportStale: true, wantExportAppr: true,
+			},
+			{
+				name:            "request_only_known_stale_keeps_approval_fresh",
+				requestOnlyFlag: true, wantClaimable: false, wantApproval: true, wantExportStale: true, wantExportAppr: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fixture := newAttemptTestFixture(t, "r4-matrix-"+tc.name)
+				defer fixture.close()
+				createWorkflowPolicy(t, fixture, allTasksSelector(), []domain.PolicyRequirementInput{
+					{Key: "security", Kind: domain.RequirementKindReviewApproval, Purpose: "security"},
+				})
+				issue := createAttemptIssue(t, fixture, "matrix "+tc.name, domain.StatusReady)
+				workClaim, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				toReview := finishInput(workClaim, domain.AttemptOutcomeCompleted)
+				toReview.TargetIssueStatus = statusPointer(domain.StatusReview)
+				finished, err := fixture.attempts.FinishAttempt(fixture.ctx, toReview)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reviews, err := sqlite.NewReviewRepository(fixture.db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				created, err := reviews.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+					RequestID: fixture.newID(t), TargetID: fixture.newID(t), IssueID: issue.ID,
+					TargetIssueVersion: finished.Issue.Version, TargetEventID: finished.LatestEventID,
+					Purposes: []string{"security"}, OccurredAt: fixture.clock.Now(),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Seed an approval row bound to the same target/event (request marked approved only for approval check below).
+				if tc.wantApproval || tc.requestOnlyFlag || tc.futureCursor || tc.nonPriorityEdit || tc.priorityOnly || tc.archiveIssue {
+					// Add a separate approval on a fresh approved request to verify independent approval freshness.
+					if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+						ts := sqlite.FormatStorageTime(fixture.clock.Now())
+						apprReqID := fixture.newID(t)
+						apprTargetID := fixture.newID(t)
+						apprID := fixture.newID(t)
+						if _, err := tx.ExecContext(ctx, `INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at)
+							VALUES (?, ?, ?, ?, '[]', '["security"]', 1, ?)`, apprTargetID, issue.ID, finished.Issue.Version, finished.LatestEventID, ts); err != nil {
+							return err
+						}
+						if _, err := tx.ExecContext(ctx, `INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, version, created_at, resolved_at)
+							VALUES (?, ?, ?, ?, ?, '[]', '["security"]', 'approved', 1, ?, ?)`, apprReqID, apprTargetID, issue.ID, finished.Issue.Version, finished.LatestEventID, ts, ts); err != nil {
+							return err
+						}
+						if _, err := tx.ExecContext(ctx, `INSERT INTO review_approvals(id, issue_id, target_id, request_id, attempt_id, purpose, target_issue_version, target_event_id, version, created_at)
+							VALUES (?, ?, ?, ?, ?, 'security', ?, ?, 1, ?)`, apprID, issue.ID, apprTargetID, apprReqID, workClaim.Attempt.ID, finished.Issue.Version, finished.LatestEventID, ts); err != nil {
+							return err
+						}
+						if tc.requestOnlyFlag {
+							if _, err := tx.ExecContext(ctx, `UPDATE review_requests SET known_stale = 1 WHERE id IN (?, ?)`, created.Request.ID, apprReqID); err != nil {
+								return err
+							}
+						}
+						if tc.futureCursor {
+							futurePos := finished.LatestEventID + 100
+							if _, err := tx.ExecContext(ctx, `UPDATE review_targets SET latest_event_id = ? WHERE id IN (?, ?)`, futurePos, created.Target.ID, apprTargetID); err != nil {
+								return err
+							}
+							if _, err := tx.ExecContext(ctx, `UPDATE review_requests SET target_event_id = ? WHERE id IN (?, ?)`, futurePos, created.Request.ID, apprReqID); err != nil {
+								return err
+							}
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.priorityOnly {
+					if _, err := fixture.issues.UpdateIssue(fixture.ctx, domain.UpdateIssueInput{
+						IssueID: issue.ID, ExpectedVersion: finished.Issue.Version,
+						Changes: domain.IssuePatch{Priority: domain.OptionalValue[domain.Priority]{Set: true, Value: domain.PriorityHigh}},
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.nonPriorityEdit {
+					if _, err := fixture.issues.UpdateIssue(fixture.ctx, domain.UpdateIssueInput{
+						IssueID: issue.ID, ExpectedVersion: finished.Issue.Version,
+						Changes: domain.IssuePatch{Title: domain.OptionalValue[string]{Set: true, Value: "edited title"}},
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.archiveIssue {
+					if _, err := fixture.issues.ArchiveIssue(fixture.ctx, domain.ArchiveIssueInput{
+						IssueID: issue.ID, ExpectedVersion: finished.Issue.Version,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				// 1. Point read: GetReviewRequest
+				point, err := reviews.GetReviewRequest(fixture.ctx, created.Request.ID)
+				if err != nil {
+					t.Fatalf("GetReviewRequest: %v", err)
+				}
+				gotPointClaimable := point.Request.Status == domain.ReviewRequestStatusOpen && !point.TargetStale
+				if gotPointClaimable != tc.wantClaimable {
+					t.Fatalf("GetReviewRequest claimable = %t, want %t", gotPointClaimable, tc.wantClaimable)
+				}
+
+				// 2. List projection (unfiltered and Claimable filter)
+				listed, err := reviews.ListReviewRequests(fixture.ctx, ports.ListReviewRequestsQuery{Limit: 20})
+				if err != nil {
+					t.Fatalf("ListReviewRequests: %v", err)
+				}
+				if !tc.archiveIssue {
+					found := false
+					for _, item := range listed.Items {
+						if item.ID == created.Request.ID {
+							found = true
+							gotListClaimable := item.Status == domain.ReviewRequestStatusOpen && !listed.StaleTargets[item.ID]
+							if gotListClaimable != tc.wantClaimable {
+								t.Fatalf("ListReviewRequests claimable = %t, want %t", gotListClaimable, tc.wantClaimable)
+							}
+						}
+					}
+					if !found {
+						t.Fatalf("ListReviewRequests omitted %s", created.Request.ID)
+					}
+				} else {
+					for _, item := range listed.Items {
+						if item.ID == created.Request.ID {
+							t.Fatalf("archived open request leaked into ListReviewRequests")
+						}
+					}
+				}
+
+				claimableTrue := true
+				filtered, err := reviews.ListReviewRequests(fixture.ctx, ports.ListReviewRequestsQuery{Limit: 20, Claimable: &claimableTrue})
+				if err != nil {
+					t.Fatalf("ListReviewRequests(claimable=true): %v", err)
+				}
+				inFiltered := false
+				for _, item := range filtered.Items {
+					if item.ID == created.Request.ID {
+						inFiltered = true
+					}
+				}
+				if inFiltered != tc.wantClaimable {
+					t.Fatalf("in claimable=true list = %t, want %t", inFiltered, tc.wantClaimable)
+				}
+
+				// 3. Activity projection
+				activityRepo, err := sqlite.NewActivityRepository(fixture.db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				activity, err := activityRepo.GetIssueActivity(fixture.ctx, ports.GetIssueActivityCommand{
+					Input: domain.GetIssueActivityInput{IssueID: issue.ID, Limit: 50},
+				})
+				if err != nil {
+					t.Fatalf("GetIssueActivity: %v", err)
+				}
+				for _, item := range activity.Items {
+					if item.Review != nil && item.Review.ID == created.Request.ID {
+						if item.ReviewClaimable != tc.wantClaimable {
+							t.Fatalf("GetIssueActivity ReviewClaimable = %t, want %t", item.ReviewClaimable, tc.wantClaimable)
+						}
+					}
+				}
+
+				// 4. WorkContext gate summary + LoadGateDiagnostic (approval freshness at complete_work_to_done)
+				workCtxRepo, err := sqlite.NewWorkContextRepository(fixture.db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				workCtx, err := workCtxRepo.GetWorkContext(fixture.ctx, ports.GetWorkContextCommand{
+					Input: domain.GetWorkContextInput{IssueID: issue.ID},
+					Now:   fixture.clock.Now(),
+				})
+				if err != nil {
+					t.Fatalf("GetWorkContext: %v", err)
+				}
+				if workCtx.Gates.Point != domain.EnforcementPointClaimWork || len(workCtx.Gates.Unmet) != 0 {
+					t.Fatalf("GetWorkContext unclaimed gates = (%s, %+v), want (claim_work, empty)", workCtx.Gates.Point, workCtx.Gates.Unmet)
+				}
+				policyRepo, err := sqlite.NewWorkflowPolicyRepository(fixture.db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				identifier, err := domain.ParseIssueIdentifier(issue.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				diagnostic, err := policyRepo.LoadGateDiagnostic(fixture.ctx, ports.GateDiagnosticCommand{
+					Identifier: identifier, Point: domain.EnforcementPointCompleteWorkToDone,
+				})
+				if err != nil {
+					t.Fatalf("LoadGateDiagnostic: %v", err)
+				}
+				if diagnostic.Evidence.ReviewApprovalPurposes["security"] != tc.wantApproval {
+					t.Fatalf("LoadGateDiagnostic approval fresh = %t, want %t", diagnostic.Evidence.ReviewApprovalPurposes["security"], tc.wantApproval)
+				}
+
+				// 5. Board snapshot (excludes archived issues; validates integrity without error)
+				boardRepo, err := sqlite.NewBoardSnapshotRepository(fixture.db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := boardRepo.LoadBoardSnapshot(fixture.ctx, fixture.clock.Now()); err != nil {
+					t.Fatalf("LoadBoardSnapshot: %v", err)
+				}
+
+				// 6. ExportLogicalProject (excludes archived issues)
+				if !tc.archiveIssue {
+					projectRepo, err := sqlite.NewProjectRepository(fixture.db)
+					if err != nil {
+						t.Fatal(err)
+					}
+					doc, err := projectRepo.ExportLogicalProject(fixture.ctx)
+					if err != nil {
+						t.Fatalf("ExportLogicalProject: %v", err)
+					}
+					foundExport := false
+					for _, req := range doc.ReviewRequests {
+						if req.ID == created.Request.ID {
+							foundExport = true
+							if req.KnownStale != tc.wantExportStale || req.ApprovalStale != tc.wantExportAppr {
+								t.Fatalf("export flags = (%t, %t), want (%t, %t)", req.KnownStale, req.ApprovalStale, tc.wantExportStale, tc.wantExportAppr)
+							}
+						}
+					}
+					if !foundExport {
+						t.Fatalf("export omitted request %s", created.Request.ID)
+					}
+				}
+
+				// 7. ClaimReviewRequest agrees with claimability (skip archived -> CodeReviewTargetStale)
+				reviewAttemptID := fixture.newID(t)
+				if !tc.archiveIssue {
+					if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+						ts := sqlite.FormatStorageTime(fixture.clock.Now())
+						expires := sqlite.FormatStorageTime(fixture.clock.Now().Add(5 * time.Minute))
+						_, err := tx.ExecContext(ctx, `INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at)
+							VALUES (?, ?, 'review', 'active', 1, 0, X'09', ?, ?, ?)`, reviewAttemptID, issue.ID, expires, ts, ts)
+						return err
+					}); err != nil {
+						t.Fatal(err)
+					}
+					_, err := reviews.ClaimReviewRequest(fixture.ctx, ports.ReviewMutationCommand{
+						RequestID: created.Request.ID, ExpectedVersion: created.Request.Version,
+						ActiveAttemptID: &reviewAttemptID, OccurredAt: fixture.clock.Now(),
+					})
+					if tc.wantClaimable {
+						if err != nil {
+							t.Fatalf("ClaimReviewRequest on claimable request failed: %v", err)
+						}
+					} else if !errors.Is(err, &domain.Error{Code: domain.CodeReviewTargetStale}) {
+						t.Fatalf("ClaimReviewRequest on stale request = %v, want STALE_REVIEW_TARGET", err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("tied timestamps paginate identically via decimal offset and k1 cursor under claimable filter", func(t *testing.T) {
+		fixture := newAttemptTestFixture(t, "r4-matrix-tied-cursors")
+		defer fixture.close()
+		reviews, err := sqlite.NewReviewRepository(fixture.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issueRepo, err := sqlite.NewIssueRepository(fixture.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		service, err := application.NewReviewService(reviews, issueRepo, fixture.clock, fixture.generator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wantIDs []string
+		for i := 0; i < 3; i++ {
+			issue := createAttemptIssue(t, fixture, fmt.Sprintf("tied %d", i), domain.StatusReview)
+			_, reqID := openReviewRequestFor(t, fixture, issue)
+			wantIDs = append(wantIDs, reqID)
+		}
+		// Force identical created_at across all three requests.
+		tiedTime := sqlite.FormatStorageTime(fixture.clock.Now())
+		if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+			_, err := tx.ExecContext(ctx, `UPDATE review_requests SET created_at = ?`, tiedTime)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Also create one stale request at the same timestamp; must be filtered out.
+		staleIssue := createAttemptIssue(t, fixture, "tied stale", domain.StatusReview)
+		_, staleReqID := openReviewRequestFor(t, fixture, staleIssue)
+		if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+			_, err := tx.ExecContext(ctx, `UPDATE review_requests SET created_at = ?, known_stale = 1 WHERE id = ?`, tiedTime, staleReqID)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		claimable := true
+		page1, err := service.ListReviewRequests(fixture.ctx, application.ListReviewRequestsInput{Claimable: &claimable, Limit: 2})
+		if err != nil {
+			t.Fatalf("page1: %v", err)
+		}
+		if len(page1.Items) != 2 || !page1.HasMore || page1.NextCursor == nil {
+			t.Fatalf("page1 = (%d items, hasMore=%t, cursor=%v)", len(page1.Items), page1.HasMore, page1.NextCursor)
+		}
+		page2Keyset, err := service.ListReviewRequests(fixture.ctx, application.ListReviewRequestsInput{Claimable: &claimable, Limit: 2, Cursor: page1.NextCursor})
+		if err != nil {
+			t.Fatalf("page2 keyset: %v", err)
+		}
+		offsetCursor := "2"
+		page2Offset, err := service.ListReviewRequests(fixture.ctx, application.ListReviewRequestsInput{Claimable: &claimable, Limit: 2, Cursor: &offsetCursor})
+		if err != nil {
+			t.Fatalf("page2 offset: %v", err)
+		}
+		if len(page2Keyset.Items) != 1 {
+			t.Fatalf("page2 keyset returned %d items, want 1", len(page2Keyset.Items))
+		}
+		// Per docs/09, decimal offset is interpreted against the status-filtered
+		// list (including staleReqID at rank 0), so offset=2 yields the last 2
+		// claimable rows rather than only the last 1.
+		if len(page2Offset.Items) != 2 ||
+			page2Offset.Items[0].Request.ID != page1.Items[1].Request.ID ||
+			page2Offset.Items[1].Request.ID != page2Keyset.Items[0].Request.ID {
+			t.Fatalf("decimal offset did not match status-filtered position: offset=%+v page1=%+v page2Keyset=%+v",
+				page2Offset.Items, page1.Items, page2Keyset.Items)
+		}
+		seen := map[string]bool{
+			page1.Items[0].Request.ID:       true,
+			page1.Items[1].Request.ID:       true,
+			page2Keyset.Items[0].Request.ID: true,
+		}
+		if seen[staleReqID] || len(seen) != len(wantIDs) {
+			t.Fatalf("seen=%v wantIDs=%v staleReqID=%s", seen, wantIDs, staleReqID)
+		}
+	})
+}
