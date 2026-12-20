@@ -4311,3 +4311,408 @@ func TestCancelledOpenReviewRequestLeavesUnboundAttemptsAlone(t *testing.T) {
 		t.Fatalf("cancelled attempts after cancelling an open request = %d, want 0", cancelledAttempts)
 	}
 }
+
+func TestFinishAttemptStageAndEventOrdering(t *testing.T) {
+	t.Run("completed work attempt with reservation and artifact", func(t *testing.T) {
+		fixture := newAttemptTestFixture(t, "finish-order-work")
+		defer fixture.close()
+
+		issue := createAttemptIssue(t, fixture, "ordered work finish", domain.StatusReady)
+		claim, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{
+			IssueID:   issue.ID,
+			Resources: []domain.Resource{{Kind: domain.ResourceKindFile, Path: "work.go"}},
+		})
+		if err != nil {
+			t.Fatalf("ClaimIssue() error = %v", err)
+		}
+
+		input := finishInput(claim, domain.AttemptOutcomeCompleted)
+		input.TargetIssueStatus = statusPointer(domain.StatusDone)
+		input.Artifacts = []domain.ArtifactInput{{Type: domain.ArtifactTypeFile, URI: "file:///work.go"}}
+		finished, err := fixture.attempts.FinishAttempt(fixture.ctx, input)
+		if err != nil {
+			t.Fatalf("FinishAttempt() error = %v", err)
+		}
+
+		var eventTypes []string
+		var releaseReason string
+		var attemptStatus, issueStatus string
+		var artifactCount int
+		if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+			rows, err := query.QueryContext(ctx, `SELECT event_type FROM issue_events WHERE issue_id = ? ORDER BY id ASC`, issue.ID)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var et string
+				if err := rows.Scan(&et); err != nil {
+					return err
+				}
+				eventTypes = append(eventTypes, et)
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if err := query.QueryRowContext(ctx, `SELECT release_reason FROM resource_reservations WHERE attempt_id = ?`, claim.Attempt.ID).Scan(&releaseReason); err != nil {
+				return err
+			}
+			if err := query.QueryRowContext(ctx, `SELECT status FROM work_attempts WHERE id = ?`, claim.Attempt.ID).Scan(&attemptStatus); err != nil {
+				return err
+			}
+			if err := query.QueryRowContext(ctx, `SELECT status FROM issues WHERE id = ?`, issue.ID).Scan(&issueStatus); err != nil {
+				return err
+			}
+			return query.QueryRowContext(ctx, `SELECT count(*) FROM artifacts WHERE attempt_id = ?`, claim.Attempt.ID).Scan(&artifactCount)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wantEvents := []string{"issue_created", "attempt_started", "reservation_reserved", "reservation_released", "attempt_completed"}
+		if !reflect.DeepEqual(eventTypes, wantEvents) {
+			t.Fatalf("event order = %v, want %v", eventTypes, wantEvents)
+		}
+		if releaseReason != string(domain.ReservationReleaseReasonCompleted) {
+			t.Fatalf("reservation release_reason = %q, want completed", releaseReason)
+		}
+		if attemptStatus != string(domain.AttemptStatusCompleted) || issueStatus != string(domain.StatusDone) {
+			t.Fatalf("status = attempt %q issue %q, want completed/done", attemptStatus, issueStatus)
+		}
+		if artifactCount != 1 || len(finished.Artifacts) != 1 {
+			t.Fatalf("artifacts = db:%d result:%d, want 1/1", artifactCount, len(finished.Artifacts))
+		}
+	})
+
+	t.Run("completed bound review attempt approved", func(t *testing.T) {
+		fixture := newAttemptTestFixture(t, "finish-order-review")
+		defer fixture.close()
+
+		issue := createAttemptIssue(t, fixture, "ordered review finish", domain.StatusReview)
+		reviewRepository, err := sqlite.NewReviewRepository(fixture.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		created, err := reviewRepository.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+			Purposes:           []string{"implementation"},
+			RequestID:          fixture.newID(t),
+			TargetID:           fixture.newID(t),
+			IssueID:            issue.ID,
+			TargetIssueVersion: issue.Issue.Version,
+			TargetEventID:      captureClientVisibleEventPosition(t, fixture),
+			OccurredAt:         fixture.clock.Now(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		claim, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+		if err != nil {
+			t.Fatalf("ClaimIssue() review error = %v", err)
+		}
+
+		input := finishInput(claim, domain.AttemptOutcomeCompleted)
+		input.ReviewOutcome = reviewPointer(domain.ReviewOutcomeApproved)
+		if _, err := fixture.attempts.FinishAttempt(fixture.ctx, input); err != nil {
+			t.Fatalf("FinishAttempt() review error = %v", err)
+		}
+
+		var eventTypes []string
+		var requestStatus, issueStatus string
+		var outcomeCount, approvalCount int
+		if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+			rows, err := query.QueryContext(ctx, `SELECT event_type FROM issue_events WHERE issue_id = ? ORDER BY id ASC`, issue.ID)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var et string
+				if err := rows.Scan(&et); err != nil {
+					return err
+				}
+				eventTypes = append(eventTypes, et)
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if err := query.QueryRowContext(ctx, `SELECT status FROM review_requests WHERE id = ?`, created.Request.ID).Scan(&requestStatus); err != nil {
+				return err
+			}
+			if err := query.QueryRowContext(ctx, `SELECT count(*) FROM review_outcomes WHERE request_id = ?`, created.Request.ID).Scan(&outcomeCount); err != nil {
+				return err
+			}
+			if err := query.QueryRowContext(ctx, `SELECT count(*) FROM review_approvals WHERE request_id = ?`, created.Request.ID).Scan(&approvalCount); err != nil {
+				return err
+			}
+			return query.QueryRowContext(ctx, `SELECT status FROM issues WHERE id = ?`, issue.ID).Scan(&issueStatus)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		wantEvents := []string{"issue_created", "review_requested", "attempt_started", "review_claimed", "review_approved", "attempt_completed"}
+		if !reflect.DeepEqual(eventTypes, wantEvents) {
+			t.Fatalf("event order = %v, want %v", eventTypes, wantEvents)
+		}
+		if requestStatus != string(domain.ReviewRequestStatusApproved) || outcomeCount != 1 || approvalCount != 1 || issueStatus != string(domain.StatusDone) {
+			t.Fatalf("review state = req:%q outcomes:%d approvals:%d issue:%q", requestStatus, outcomeCount, approvalCount, issueStatus)
+		}
+	})
+
+	t.Run("rejected finish rolls back review and reservation writes", func(t *testing.T) {
+		fixture := newAttemptTestFixture(t, "finish-order-rollback")
+		defer fixture.close()
+
+		issue := createAttemptIssue(t, fixture, "rollback review finish", domain.StatusReview)
+		reviewRepository, err := sqlite.NewReviewRepository(fixture.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		created, err := reviewRepository.CreateReviewRequest(fixture.ctx, ports.CreateReviewRequestCommand{
+			Purposes:           []string{"implementation"},
+			RequestID:          fixture.newID(t),
+			TargetID:           fixture.newID(t),
+			IssueID:            issue.ID,
+			TargetIssueVersion: issue.Issue.Version,
+			TargetEventID:      captureClientVisibleEventPosition(t, fixture),
+			OccurredAt:         fixture.clock.Now(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		claim, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+		if err != nil {
+			t.Fatalf("ClaimIssue() review error = %v", err)
+		}
+		var eventCountBefore int
+		if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+			return query.QueryRowContext(ctx, `SELECT count(*) FROM issue_events WHERE issue_id = ?`, issue.ID).Scan(&eventCountBefore)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Duplicate artifact ID triggers a failure after resolveReviewRequestForAttempt and terminateAttempt.
+		existingID := fixture.newID(t)
+		if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO artifacts(id, issue_id, attempt_id, type, uri, title, metadata, created_at)
+				VALUES (?, ?, ?, ?, 'existing', NULL, NULL, ?)`, existingID, issue.ID, claim.Attempt.ID, domain.ArtifactTypeOther, sqlite.FormatStorageTime(fixture.clock.Now()))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		hash := sha256.Sum256([]byte(claim.LeaseToken))
+		repository, err := sqlite.NewAttemptRepository(fixture.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := finishInput(claim, domain.AttemptOutcomeCompleted)
+		input.ReviewOutcome = reviewPointer(domain.ReviewOutcomeApproved)
+		_, err = repository.FinishAttempt(fixture.ctx, ports.FinishAttemptCommand{
+			AttemptID:  claim.Attempt.ID,
+			TokenHash:  hash[:],
+			Input:      input,
+			Artifacts:  []domain.Artifact{{ID: existingID, Type: domain.ArtifactTypeOther, URI: "dup", CreatedAt: fixture.clock.Now()}},
+			OccurredAt: fixture.clock.Now(),
+		})
+		if !errors.Is(err, &domain.Error{Code: domain.CodeStorageConstraint}) {
+			t.Fatalf("FinishAttempt() duplicate artifact error = %v, want STORAGE_CONSTRAINT", err)
+		}
+
+		var attemptStatus, requestStatus, issueStatus string
+		var outcomeCount, approvalCount, eventCountAfter int
+		if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+			if err := query.QueryRowContext(ctx, `SELECT status FROM work_attempts WHERE id = ?`, claim.Attempt.ID).Scan(&attemptStatus); err != nil {
+				return err
+			}
+			if err := query.QueryRowContext(ctx, `SELECT status FROM review_requests WHERE id = ?`, created.Request.ID).Scan(&requestStatus); err != nil {
+				return err
+			}
+			if err := query.QueryRowContext(ctx, `SELECT status FROM issues WHERE id = ?`, issue.ID).Scan(&issueStatus); err != nil {
+				return err
+			}
+			if err := query.QueryRowContext(ctx, `SELECT count(*) FROM review_outcomes WHERE request_id = ?`, created.Request.ID).Scan(&outcomeCount); err != nil {
+				return err
+			}
+			if err := query.QueryRowContext(ctx, `SELECT count(*) FROM review_approvals WHERE request_id = ?`, created.Request.ID).Scan(&approvalCount); err != nil {
+				return err
+			}
+			return query.QueryRowContext(ctx, `SELECT count(*) FROM issue_events WHERE issue_id = ?`, issue.ID).Scan(&eventCountAfter)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if attemptStatus != string(domain.AttemptStatusActive) || requestStatus != string(domain.ReviewRequestStatusClaimed) ||
+			issueStatus != string(domain.StatusReview) || outcomeCount != 0 || approvalCount != 0 || eventCountAfter != eventCountBefore {
+			t.Fatalf("rollback state = attempt:%q req:%q issue:%q outcomes:%d approvals:%d events:%d (want %d)",
+				attemptStatus, requestStatus, issueStatus, outcomeCount, approvalCount, eventCountAfter, eventCountBefore)
+		}
+	})
+}
+
+func TestAttemptExpiredLeaseCommitsCleanupOnceAndSeparatesRollbackFailure(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "expiry-commit-vs-rollback")
+	defer fixture.close()
+
+	issue := createAttemptIssue(t, fixture, "expiry separation", domain.StatusReady)
+	claim, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{
+		IssueID:   issue.ID,
+		Resources: []domain.Resource{{Kind: domain.ResourceKindFile, Path: "exp.go"}},
+	})
+	if err != nil {
+		t.Fatalf("ClaimIssue() error = %v", err)
+	}
+	fixture.clock.Advance(time.Hour)
+
+	// Phase A: failure while recording attempt_expired must roll back and NOT masquerade as LEASE_EXPIRED.
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `CREATE TRIGGER fail_attempt_expired BEFORE INSERT ON issue_events
+			WHEN NEW.event_type = 'attempt_expired'
+			BEGIN SELECT RAISE(ABORT, 'injected expiry event failure'); END`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	input := finishInput(claim, domain.AttemptOutcomeCompleted)
+	input.TargetIssueStatus = statusPointer(domain.StatusDone)
+	_, err = fixture.attempts.FinishAttempt(fixture.ctx, input)
+	if err == nil || errors.Is(err, &domain.Error{Code: domain.CodeLeaseExpired}) {
+		t.Fatalf("FinishAttempt() with failing expiry trigger = %v, want non-LEASE_EXPIRED rollback error", err)
+	}
+
+	var attemptStatus, reservationStatus string
+	var expiredEvents, releasedEvents int
+	readState := func() {
+		t.Helper()
+		if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+			if err := query.QueryRowContext(ctx, `SELECT status FROM work_attempts WHERE id = ?`, claim.Attempt.ID).Scan(&attemptStatus); err != nil {
+				return err
+			}
+			if err := query.QueryRowContext(ctx, `SELECT status FROM resource_reservations WHERE attempt_id = ?`, claim.Attempt.ID).Scan(&reservationStatus); err != nil {
+				return err
+			}
+			if err := query.QueryRowContext(ctx, `SELECT count(*) FROM issue_events WHERE attempt_id = ? AND event_type = 'attempt_expired'`, claim.Attempt.ID).Scan(&expiredEvents); err != nil {
+				return err
+			}
+			return query.QueryRowContext(ctx, `SELECT count(*) FROM issue_events WHERE attempt_id = ? AND event_type = 'reservation_released'`, claim.Attempt.ID).Scan(&releasedEvents)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readState()
+	if attemptStatus != string(domain.AttemptStatusActive) || reservationStatus != string(domain.ReservationStatusActive) || expiredEvents != 0 || releasedEvents != 0 {
+		t.Fatalf("phase A rollback state = attempt:%q res:%q expiredEvents:%d releasedEvents:%d", attemptStatus, reservationStatus, expiredEvents, releasedEvents)
+	}
+
+	// Phase B: once the trigger is removed, FinishAttempt deliberately commits expiry and returns LEASE_EXPIRED.
+	if err := fixture.db.Write(fixture.ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `DROP TRIGGER fail_attempt_expired`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = fixture.attempts.FinishAttempt(fixture.ctx, input)
+	if !errors.Is(err, &domain.Error{Code: domain.CodeLeaseExpired}) {
+		t.Fatalf("FinishAttempt() on expired lease = %v, want LEASE_EXPIRED", err)
+	}
+	readState()
+	if attemptStatus != string(domain.AttemptStatusExpired) || reservationStatus != string(domain.ReservationStatusReleased) || expiredEvents != 1 || releasedEvents != 1 {
+		t.Fatalf("phase B expired state = attempt:%q res:%q expiredEvents:%d releasedEvents:%d", attemptStatus, reservationStatus, expiredEvents, releasedEvents)
+	}
+
+	// Phase C: repeated cleanup is a no-op with no duplicate events.
+	sweep, err := fixture.attempts.ExpireAttempts(fixture.ctx)
+	if err != nil {
+		t.Fatalf("ExpireAttempts() error = %v", err)
+	}
+	if sweep.ExpiredAttemptCount != 0 {
+		t.Fatalf("ExpireAttempts() count = %d, want 0", sweep.ExpiredAttemptCount)
+	}
+	_, err = fixture.attempts.FinishAttempt(fixture.ctx, input)
+	if !errors.Is(err, &domain.Error{Code: domain.CodeAttemptNotActive}) {
+		t.Fatalf("second FinishAttempt() after expiry = %v, want ATTEMPT_NOT_ACTIVE", err)
+	}
+	readState()
+	if expiredEvents != 1 || releasedEvents != 1 {
+		t.Fatalf("phase C event counts = expired:%d released:%d, want 1/1", expiredEvents, releasedEvents)
+	}
+}
+
+func TestFinishAttemptConcurrentCompletionProducesSingleTerminalOutcome(t *testing.T) {
+	fixture := newAttemptTestFixture(t, "finish-concurrent-terminal")
+	defer fixture.close()
+
+	issue := createAttemptIssue(t, fixture, "concurrent finish", domain.StatusReady)
+	claim, err := fixture.attempts.ClaimIssue(fixture.ctx, domain.ClaimIssueInput{
+		IssueID:   issue.ID,
+		Resources: []domain.Resource{{Kind: domain.ResourceKindFile, Path: "race.go"}},
+	})
+	if err != nil {
+		t.Fatalf("ClaimIssue() error = %v", err)
+	}
+
+	completeInput := finishInput(claim, domain.AttemptOutcomeCompleted)
+	completeInput.TargetIssueStatus = statusPointer(domain.StatusDone)
+	failInput := finishInput(claim, domain.AttemptOutcomeFailed)
+	failInput.FailureReasonCode = failurePointer(domain.FailureReasonImplementationError)
+
+	inputs := []domain.FinishAttemptInput{completeInput, failInput}
+	errs := make([]error, len(inputs))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, in := range inputs {
+		wg.Add(1)
+		go func(idx int, req domain.FinishAttemptInput) {
+			defer wg.Done()
+			<-start
+			_, errs[idx] = fixture.attempts.FinishAttempt(fixture.ctx, req)
+		}(i, in)
+	}
+	close(start)
+	wg.Wait()
+
+	var successes, notActive int
+	winnerIdx := -1
+	for i, err := range errs {
+		if err == nil {
+			successes++
+			winnerIdx = i
+		} else if errors.Is(err, &domain.Error{Code: domain.CodeAttemptNotActive}) {
+			notActive++
+		} else {
+			t.Fatalf("caller %d unexpected error = %v", i, err)
+		}
+	}
+	if successes != 1 || notActive != 1 {
+		t.Fatalf("concurrent finish outcomes = successes:%d notActive:%d errs:%v", successes, notActive, errs)
+	}
+
+	var attemptStatus, releaseReason string
+	var terminalEvents []string
+	if err := fixture.db.Read(fixture.ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		if err := query.QueryRowContext(ctx, `SELECT status FROM work_attempts WHERE id = ?`, claim.Attempt.ID).Scan(&attemptStatus); err != nil {
+			return err
+		}
+		if err := query.QueryRowContext(ctx, `SELECT release_reason FROM resource_reservations WHERE attempt_id = ?`, claim.Attempt.ID).Scan(&releaseReason); err != nil {
+			return err
+		}
+		rows, err := query.QueryContext(ctx, `SELECT event_type FROM issue_events WHERE attempt_id = ? AND event_type IN ('attempt_completed', 'attempt_failed', 'attempt_interrupted')`, claim.Attempt.ID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var et string
+			if err := rows.Scan(&et); err != nil {
+				return err
+			}
+			terminalEvents = append(terminalEvents, et)
+		}
+		return rows.Err()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantStatus, wantRelease, wantEvent := "completed", "completed", "attempt_completed"
+	if winnerIdx == 1 {
+		wantStatus, wantRelease, wantEvent = "failed", "failed", "attempt_failed"
+	}
+	if attemptStatus != wantStatus || releaseReason != wantRelease || !reflect.DeepEqual(terminalEvents, []string{wantEvent}) {
+		t.Fatalf("winner=%d got status:%q release:%q events:%v, want %q/%q/[%q]",
+			winnerIdx, attemptStatus, releaseReason, terminalEvents, wantStatus, wantRelease, wantEvent)
+	}
+}

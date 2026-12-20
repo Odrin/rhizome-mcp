@@ -39,7 +39,7 @@ func (site issueWriteSite) key() string { return site.File + ":" + site.Function
 // is the conscious act TestGateEnforcementNoStatusWriteOutsideTheChokePoint
 // exists to force.
 var allowedIssueWriteSites = map[string]string{
-	"attempts.go:FinishAttempt":                               "gated: enforcementPointForFinish + evaluateGateAgainstAttemptSnapshot",
+	"attempt_finish.go:FinishAttempt":                         "gated: enforcementPointForFinish + evaluateGateAgainstAttemptSnapshot",
 	"issues.go:CreateIssue":                                   "gated: enforcementPointForCreateStatus + evaluateGateAgainstLivePolicies",
 	"planning.go:applyPlan":                                   "gated per entry: enforcementPointForCreateStatus + evaluateGateAgainstLivePolicies",
 	"issues.go:UpdateIssue":                                   "ungated by design: domain.ApplyIssuePatch (internal/domain/issue_patch.go) rejects a status patch to review/done unconditionally, before this file runs, so no gated status can reach here (docs/02 §17.1)",
