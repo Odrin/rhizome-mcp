@@ -246,6 +246,7 @@ func (db *DB) writeOnce(ctx context.Context, fn func(context.Context, Executor) 
 		return err
 	}
 	committed = true
+	db.writeGen.Add(1)
 	return nil
 }
 

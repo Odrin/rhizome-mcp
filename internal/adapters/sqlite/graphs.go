@@ -33,7 +33,7 @@ func (repository *GraphRepository) LoadGraph(ctx context.Context, command ports.
 		defer func() { command.Stats.SnapshotDuration = time.Since(started) }()
 	}
 	result := domain.GraphSnapshot{Nodes: []domain.IssueProjection{}, Edges: []domain.GraphEdge{}, TopLevelIssueIDs: []string{}}
-	projectionSQL := graphProjectionSQL(command.Now)
+	nowText := formatStorageTime(command.Now.UTC())
 	err := repository.db.readSnapshot(ctx, func(ctx context.Context, query Queryer) error {
 		if command.Stats != nil {
 			query = graphStatsQueryer{Queryer: query, stats: command.Stats}
@@ -51,9 +51,9 @@ func (repository *GraphRepository) LoadGraph(ctx context.Context, command ports.
 		}
 
 		if command.Traversal != nil {
-			return loadSelectedGraph(ctx, query, command, projectionSQL, &result)
+			return loadSelectedGraph(ctx, query, command, &result)
 		}
-		rows, err := query.QueryContext(ctx, projectionSQL+` ORDER BY sequence_no ASC, id ASC`)
+		rows, err := query.QueryContext(ctx, buildIssueProjectionCTE(graphProjectionBaseColumns, ` WHERE issues.archived_at IS NULL`)+` ORDER BY sequence_no ASC, id ASC`, nowText)
 		if err != nil {
 			return err
 		}
@@ -139,24 +139,8 @@ func (repository *GraphRepository) LoadGraph(ctx context.Context, command ports.
 	return result, nil
 }
 
-func graphProjectionSQL(now time.Time) string {
-	claimableSQL := issueClaimableSQLAt(now)
-	effectiveStatusSQL := issueEffectiveStatusSQL(now)
-	activeAttemptSQL := issueActiveAttemptIDSQL(now)
-	return `SELECT id, sequence_no, type, title, NULL AS description, NULL AS acceptance_criteria,
-		status, priority, parent_id, blocked_reason, version,
-		created_by_session_id, created_at, updated_at, closed_at,
-		archived_at, archived_by_session_id,
-		` + issueUnresolvedBlockerCountSQL + ` AS unresolved_blocker_count,
-		` + issueBlockedSQL + ` AS is_blocked,
-		` + claimableSQL + ` AS is_claimable,
-		` + effectiveStatusSQL + ` AS effective_status,
-		` + activeAttemptSQL + ` AS active_attempt_id,
-		` + issuePriorityRankSQL + ` AS priority_rank
-		FROM issues WHERE archived_at IS NULL`
-}
-
-func loadSelectedGraph(ctx context.Context, query Queryer, command ports.LoadGraphCommand, projectionSQL string, snapshot *domain.GraphSnapshot) error {
+func loadSelectedGraph(ctx context.Context, query Queryer, command ports.LoadGraphCommand, snapshot *domain.GraphSnapshot) error {
+	nowText := formatStorageTime(command.Now.UTC())
 	traversal := *command.Traversal
 	known := make(map[string]domain.IssueProjection)
 	if snapshot.RootIssueID == nil {
@@ -244,17 +228,33 @@ func loadSelectedGraph(ctx context.Context, query Queryer, command ports.LoadGra
 		}
 	}
 	if traversal.PreferNonTerminal {
-		predicate := `archived_at IS NULL AND (` + issueClaimableSQLAt(command.Now) + `) AND status NOT IN ('done','cancelled')`
+		fromAndWhere := ` FROM issues
+			LEFT JOIN work_attempts AS active_attempt
+				ON active_attempt.issue_id = issues.id
+				AND active_attempt.status = 'active'
+				AND active_attempt.lease_expires_at > ?
+			WHERE issues.archived_at IS NULL
+				AND issues.type IN ('task', 'bug')
+				AND issues.status IN ('ready', 'review')
+				AND active_attempt.id IS NULL
+				AND NOT EXISTS (
+					SELECT 1 FROM issue_relations AS blocker_relation
+					JOIN issues AS blocker_source ON blocker_source.id = blocker_relation.source_issue_id
+					WHERE blocker_relation.type = 'blocks'
+						AND blocker_relation.target_issue_id = issues.id
+						AND blocker_source.archived_at IS NULL
+						AND blocker_source.status NOT IN ('done', 'cancelled')
+				)`
 		if traversal.ExcludeReview {
-			predicate += ` AND status != 'review'`
+			fromAndWhere += ` AND issues.status != 'review'`
 		}
 		var count int
-		if err := query.QueryRowContext(ctx, `SELECT count(*) FROM issues WHERE `+predicate).Scan(&count); err != nil {
+		if err := query.QueryRowContext(ctx, `SELECT count(*)`+fromAndWhere, nowText).Scan(&count); err != nil {
 			return err
 		}
 		graphRowsRead(command.Stats, 1)
 		snapshot.PlanningEntryPointCount = &count
-		rows, err := query.QueryContext(ctx, `SELECT id FROM issues WHERE `+predicate+` ORDER BY sequence_no ASC, id ASC LIMIT ?`, traversal.MaxNodes)
+		rows, err := query.QueryContext(ctx, `SELECT issues.id`+fromAndWhere+` ORDER BY issues.sequence_no ASC, issues.id ASC LIMIT ?`, nowText, traversal.MaxNodes)
 		if err != nil {
 			return err
 		}
@@ -282,11 +282,12 @@ func loadSelectedGraph(ctx context.Context, query Queryer, command ports.LoadGra
 		if end > len(selected.Nodes) {
 			end = len(selected.Nodes)
 		}
-		args := make([]any, 0, end-start)
+		args := make([]any, 0, end-start+1)
+		args = append(args, nowText)
 		for _, node := range selected.Nodes[start:end] {
 			args = append(args, node.ID)
 		}
-		rows, err := query.QueryContext(ctx, projectionSQL+` AND id IN (`+graphPlaceholders(len(args))+`)`, args...)
+		rows, err := query.QueryContext(ctx, buildIssueProjectionCTE(graphProjectionBaseColumns, ` WHERE issues.archived_at IS NULL AND issues.id IN (`+graphPlaceholders(len(args)-1)+`)`), args...)
 		if err != nil {
 			return err
 		}

@@ -38,10 +38,15 @@ func (repository *WorkContextRepository) GetWorkContext(ctx context.Context, com
 
 	result := domain.NewEmptyWorkContext()
 	err = repository.db.readSnapshot(ctx, func(ctx context.Context, query Queryer) error {
-		resolvedIssueID, err := resolveActivityIssueID(ctx, query, input.IssueID)
+		identifier, err := domain.ParseIssueIdentifier(input.IssueID)
 		if err != nil {
 			return err
 		}
+		targetIssue, err := loadIssueForMutation(ctx, query, identifier)
+		if err != nil {
+			return err
+		}
+		resolvedIssueID := targetIssue.ID
 
 		previousAttempt, previousAttemptBoundary, previousAttemptExists, err := loadWorkContextPreviousAttempt(ctx, query, resolvedIssueID)
 		if err != nil {
@@ -49,14 +54,11 @@ func (repository *WorkContextRepository) GetWorkContext(ctx context.Context, com
 		}
 		result.PreviousAttempt = previousAttempt
 
-		targetIssue, err := loadIssueForMutation(ctx, query, domain.IssueIdentifier{Kind: domain.IssueIdentifierInternalID, Value: resolvedIssueID})
+		targetSummary, targetActiveAttemptID, err := buildWorkContextIssueWithAttempt(ctx, query, targetIssue, now)
 		if err != nil {
 			return err
 		}
-		result.Issue, err = buildWorkContextIssue(ctx, query, targetIssue, now)
-		if err != nil {
-			return err
-		}
+		result.Issue = targetSummary
 
 		if includesWorkContextSection(input.Include, domain.WorkContextIncludeParentEpic) && targetIssue.ParentID != nil {
 			parsedParentID, err := ids.ParseStrict(*targetIssue.ParentID)
@@ -70,7 +72,7 @@ func (repository *WorkContextRepository) GetWorkContext(ctx context.Context, com
 			if parent.Type != domain.TypeEpic {
 				return domain.NewError(domain.CodeStorageCorrupt, "stored issue projection is invalid", false)
 			}
-			parentIssue, err := buildWorkContextIssue(ctx, query, parent, now)
+			parentIssue, _, err := buildWorkContextIssueWithAttempt(ctx, query, parent, now)
 			if err != nil {
 				return err
 			}
@@ -100,7 +102,7 @@ func (repository *WorkContextRepository) GetWorkContext(ctx context.Context, com
 			return err
 		}
 
-		result.Gates, err = buildWorkContextGateSummary(ctx, query, resolvedIssueID, targetIssue, now)
+		result.Gates, err = buildWorkContextGateSummaryWithAttempt(ctx, query, resolvedIssueID, targetIssue, targetActiveAttemptID)
 		if err != nil {
 			return err
 		}
@@ -381,17 +383,20 @@ func loadWorkContextRelatedIssueSummaries(ctx context.Context, query Queryer, is
 		truncated = true
 	}
 
+	if len(relatedIssueIDs) == 0 {
+		return []domain.WorkContextIssue{}, truncated, nil
+	}
+	loaded, err := loadWorkContextIssuesBatch(ctx, query, relatedIssueIDs, now)
+	if err != nil {
+		return nil, false, err
+	}
 	result := make([]domain.WorkContextIssue, 0, len(relatedIssueIDs))
 	for _, relatedIssueID := range relatedIssueIDs {
-		issue, err := loadStoredIssueProjection(ctx, query, relatedIssueID)
-		if err != nil {
-			return nil, false, err
+		item, ok := loaded[relatedIssueID]
+		if !ok {
+			return nil, false, domain.NewError(domain.CodeStorageCorrupt, "stored relation endpoint is invalid", false)
 		}
-		issueSummary, err := buildWorkContextIssue(ctx, query, issue, now)
-		if err != nil {
-			return nil, false, err
-		}
-		result = append(result, issueSummary)
+		result = append(result, item.summary)
 	}
 	return result, truncated, nil
 }
@@ -594,37 +599,116 @@ func findReservationConflicts(ctx context.Context, query Queryer, desiredResourc
 		return nil, workContextCorrupt(err)
 	}
 
-	conflicts := make([]domain.ReservationConflict, 0)
+	type pendingConflict struct {
+		candidate domain.PreparedResource
+		existing  reservationRow
+	}
+	var pending []pendingConflict
+	issueIDSet := make(map[string]struct{})
+	attemptIDSet := make(map[string]struct{})
+	var issueIDs, attemptIDs []string
 	for _, candidate := range prepared {
 		for _, existing := range active {
 			if !domain.Overlaps(candidate.Resource, existing.normalized) {
 				continue
 			}
-			issueDisplayID, issueTitle, err := lookupWorkContextIssueLabel(ctx, query, existing.issueID)
-			if err != nil {
-				return nil, err
+			pending = append(pending, pendingConflict{candidate: candidate, existing: existing})
+			if _, seen := issueIDSet[existing.issueID]; !seen {
+				issueIDSet[existing.issueID] = struct{}{}
+				issueIDs = append(issueIDs, existing.issueID)
 			}
-			leaseExpiresAt, agentLabel, err := lookupAttemptConflictInfo(ctx, query, existing.attemptID)
-			if err != nil {
-				return nil, workContextCorrupt(err)
+			if _, seen := attemptIDSet[existing.attemptID]; !seen {
+				attemptIDSet[existing.attemptID] = struct{}{}
+				attemptIDs = append(attemptIDs, existing.attemptID)
 			}
-			conflicts = append(conflicts, domain.ReservationConflict{
-				DesiredIndex: candidate.Index, DesiredKind: candidate.Resource.Kind(), DesiredDisplayValue: candidate.Resource.Display(),
-				Existing: existing.toDomain(), IssueDisplayID: issueDisplayID, IssueTitle: issueTitle,
-				SessionLabel: nonEmptyStringPointer(agentLabel), LeaseExpiresAt: leaseExpiresAt,
-			})
 		}
 	}
-	return conflicts, nil
-}
-
-func lookupWorkContextIssueLabel(ctx context.Context, query Queryer, issueID string) (string, string, error) {
-	var sequenceNo int64
-	var title string
-	if err := query.QueryRowContext(ctx, `SELECT sequence_no, title FROM issues WHERE id = ?`, issueID).Scan(&sequenceNo, &title); err != nil {
-		return "", "", workContextCorrupt(err)
+	if len(pending) == 0 {
+		return []domain.ReservationConflict{}, nil
 	}
-	return fmt.Sprintf("ISSUE-%d", sequenceNo), title, nil
+
+	type issueLabel struct {
+		displayID string
+		title     string
+	}
+	issueLabels := make(map[string]issueLabel, len(issueIDs))
+	issueArgs := make([]any, len(issueIDs))
+	for index, id := range issueIDs {
+		issueArgs[index] = id
+	}
+	issueRows, err := query.QueryContext(ctx, `SELECT id, sequence_no, title FROM issues WHERE id IN (`+graphPlaceholders(len(issueIDs))+`)`, issueArgs...)
+	if err != nil {
+		return nil, workContextCorrupt(err)
+	}
+	for issueRows.Next() {
+		var id, title string
+		var sequenceNo int64
+		if err := issueRows.Scan(&id, &sequenceNo, &title); err != nil {
+			issueRows.Close()
+			return nil, workContextCorrupt(err)
+		}
+		issueLabels[id] = issueLabel{displayID: fmt.Sprintf("ISSUE-%d", sequenceNo), title: title}
+	}
+	if err := issueRows.Err(); err != nil {
+		issueRows.Close()
+		return nil, workContextCorrupt(err)
+	}
+	if err := issueRows.Close(); err != nil {
+		return nil, workContextCorrupt(err)
+	}
+
+	type attemptConflictInfo struct {
+		leaseExpiresAt time.Time
+		agentLabel     string
+	}
+	attemptInfos := make(map[string]attemptConflictInfo, len(attemptIDs))
+	attemptArgs := make([]any, len(attemptIDs))
+	for index, id := range attemptIDs {
+		attemptArgs[index] = id
+	}
+	attemptRows, err := query.QueryContext(ctx, `SELECT id, lease_expires_at, agent_label FROM work_attempts WHERE id IN (`+graphPlaceholders(len(attemptIDs))+`)`, attemptArgs...)
+	if err != nil {
+		return nil, workContextCorrupt(err)
+	}
+	for attemptRows.Next() {
+		var id, leaseExpiresAtText string
+		var agentLabel sql.NullString
+		if err := attemptRows.Scan(&id, &leaseExpiresAtText, &agentLabel); err != nil {
+			attemptRows.Close()
+			return nil, workContextCorrupt(err)
+		}
+		leaseExpiresAt, err := parseIssueTimestamp("lease_expires_at", leaseExpiresAtText)
+		if err != nil {
+			attemptRows.Close()
+			return nil, workContextCorrupt(err)
+		}
+		attemptInfos[id] = attemptConflictInfo{leaseExpiresAt: leaseExpiresAt, agentLabel: agentLabel.String}
+	}
+	if err := attemptRows.Err(); err != nil {
+		attemptRows.Close()
+		return nil, workContextCorrupt(err)
+	}
+	if err := attemptRows.Close(); err != nil {
+		return nil, workContextCorrupt(err)
+	}
+
+	conflicts := make([]domain.ReservationConflict, 0, len(pending))
+	for _, item := range pending {
+		label, ok := issueLabels[item.existing.issueID]
+		if !ok {
+			return nil, workContextCorrupt(sql.ErrNoRows)
+		}
+		info, ok := attemptInfos[item.existing.attemptID]
+		if !ok {
+			return nil, workContextCorrupt(sql.ErrNoRows)
+		}
+		conflicts = append(conflicts, domain.ReservationConflict{
+			DesiredIndex: item.candidate.Index, DesiredKind: item.candidate.Resource.Kind(), DesiredDisplayValue: item.candidate.Resource.Display(),
+			Existing: item.existing.toDomain(), IssueDisplayID: label.displayID, IssueTitle: label.title,
+			SessionLabel: nonEmptyStringPointer(info.agentLabel), LeaseExpiresAt: info.leaseExpiresAt,
+		})
+	}
+	return conflicts, nil
 }
 
 func nonEmptyStringPointer(value string) *string {
@@ -634,18 +718,32 @@ func nonEmptyStringPointer(value string) *string {
 	return &value
 }
 
-func buildWorkContextIssue(ctx context.Context, query Queryer, issue domain.Issue, now time.Time) (domain.WorkContextIssue, error) {
-	active, err := hasActiveAttempt(ctx, query, issue.ID, now)
+type workContextLoadedIssue struct {
+	summary    domain.WorkContextIssue
+	sequenceNo int64
+	status     domain.Status
+	archived   bool
+}
+
+func buildWorkContextIssueWithAttempt(ctx context.Context, query Queryer, issue domain.Issue, now time.Time) (domain.WorkContextIssue, string, error) {
+	var activeAttemptID sql.NullString
+	var unresolvedBlockerCount int64
+	err := query.QueryRowContext(ctx, `SELECT active_attempt.id, `+issueUnresolvedBlockerCountSQL+`
+		FROM issues
+		LEFT JOIN work_attempts AS active_attempt
+			ON active_attempt.issue_id = issues.id
+			AND active_attempt.status = 'active'
+			AND active_attempt.lease_expires_at > ?
+		WHERE issues.id = ?`, formatStorageTime(now), issue.ID).Scan(&activeAttemptID, &unresolvedBlockerCount)
 	if err != nil {
-		return domain.WorkContextIssue{}, err
+		if err == sql.ErrNoRows {
+			return domain.WorkContextIssue{}, "", domain.NewError(domain.CodeStorageCorrupt, "stored issue projection is invalid", false)
+		}
+		return domain.WorkContextIssue{}, "", workContextCorrupt(err)
 	}
-	status, err := domain.EffectiveStatusFor(issue.Status, active)
+	status, err := domain.EffectiveStatusFor(issue.Status, activeAttemptID.Valid)
 	if err != nil {
-		return domain.WorkContextIssue{}, err
-	}
-	count, blocked, err := loadIssueBlockerState(ctx, query, issue.ID)
-	if err != nil {
-		return domain.WorkContextIssue{}, err
+		return domain.WorkContextIssue{}, "", err
 	}
 	return domain.WorkContextIssue{
 		ID:                     issue.ID,
@@ -654,41 +752,86 @@ func buildWorkContextIssue(ctx context.Context, query Queryer, issue domain.Issu
 		Description:            copyOptionalString(issue.Description),
 		AcceptanceCriteria:     copyOptionalString(issue.AcceptanceCriteria),
 		EffectiveStatus:        status,
-		UnresolvedBlockerCount: count,
-		IsBlocked:              blocked,
-	}, nil
+		UnresolvedBlockerCount: unresolvedBlockerCount,
+		IsBlocked:              issue.Status == domain.StatusBlocked || unresolvedBlockerCount > 0,
+	}, activeAttemptID.String, nil
 }
 
-func loadIssueBlockerState(ctx context.Context, query Queryer, issueID string) (int64, bool, error) {
-	var unresolvedBlockerCount int64
-	err := query.QueryRowContext(ctx, `SELECT `+issueUnresolvedBlockerCountSQL+` FROM issues WHERE id = ?`, issueID).Scan(&unresolvedBlockerCount)
+func loadWorkContextIssuesBatch(ctx context.Context, query Queryer, issueIDs []string, now time.Time) (map[string]workContextLoadedIssue, error) {
+	result := make(map[string]workContextLoadedIssue, len(issueIDs))
+	if len(issueIDs) == 0 {
+		return result, nil
+	}
+	args := make([]any, 0, len(issueIDs)+1)
+	args = append(args, formatStorageTime(now))
+	for _, id := range issueIDs {
+		args = append(args, id)
+	}
+	rows, err := query.QueryContext(ctx, `SELECT issues.id, issues.sequence_no, issues.type, issues.title, issues.description, issues.acceptance_criteria,
+		issues.parent_id, issues.blocked_reason, issues.status, issues.priority, issues.version,
+		issues.created_by_session_id, issues.created_at, issues.updated_at, issues.closed_at,
+		issues.archived_at, issues.archived_by_session_id,
+		active_attempt.id,
+		`+issueUnresolvedBlockerCountSQL+`
+		FROM issues
+		LEFT JOIN work_attempts AS active_attempt
+			ON active_attempt.issue_id = issues.id
+			AND active_attempt.status = 'active'
+			AND active_attempt.lease_expires_at > ?
+		WHERE issues.id IN (`+graphPlaceholders(len(issueIDs))+`)`, args...)
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return 0, false, domain.NewError(domain.CodeStorageCorrupt, "stored issue projection is invalid", false)
+		return nil, workContextCorrupt(err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var (
+			id, issueType, title, status, priority, createdAt, updatedAt                   string
+			description, acceptanceCriteria, parentID, blockedReason                       sql.NullString
+			createdBySessionID, closedAt, archivedAt, archivedBySessionID, activeAttemptID sql.NullString
+			sequenceNo, version, unresolvedBlockerCount                                    int64
+		)
+		if err := rows.Scan(
+			&id, &sequenceNo, &issueType, &title, &description, &acceptanceCriteria,
+			&parentID, &blockedReason, &status, &priority, &version,
+			&createdBySessionID, &createdAt, &updatedAt, &closedAt,
+			&archivedAt, &archivedBySessionID,
+			&activeAttemptID, &unresolvedBlockerCount,
+		); err != nil {
+			return nil, workContextCorrupt(err)
 		}
-		return 0, false, workContextCorrupt(err)
-	}
-	var isBlocked int64
-	err = query.QueryRowContext(ctx, `SELECT `+issueBlockedSQL+` FROM issues WHERE id = ?`, issueID).Scan(&isBlocked)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return 0, false, domain.NewError(domain.CodeStorageCorrupt, "stored issue projection is invalid", false)
+		issue, err := parseIssueProjectionColumns(
+			id, sequenceNo, issueType, title, description, acceptanceCriteria,
+			parentID, blockedReason, status, priority, version,
+			createdBySessionID, createdAt, updatedAt, closedAt,
+			archivedAt, archivedBySessionID,
+		)
+		if err != nil {
+			return nil, workContextCorrupt(err)
 		}
-		return 0, false, workContextCorrupt(err)
+		effectiveStatus, err := domain.EffectiveStatusFor(issue.Status, activeAttemptID.Valid)
+		if err != nil {
+			return nil, err
+		}
+		result[issue.ID] = workContextLoadedIssue{
+			summary: domain.WorkContextIssue{
+				ID:                     issue.ID,
+				DisplayID:              issue.DisplayID,
+				Title:                  issue.Title,
+				Description:            copyOptionalString(issue.Description),
+				AcceptanceCriteria:     copyOptionalString(issue.AcceptanceCriteria),
+				EffectiveStatus:        effectiveStatus,
+				UnresolvedBlockerCount: unresolvedBlockerCount,
+				IsBlocked:              issue.Status == domain.StatusBlocked || unresolvedBlockerCount > 0,
+			},
+			sequenceNo: issue.SequenceNo,
+			status:     issue.Status,
+			archived:   issue.ArchivedAt != nil,
+		}
 	}
-	return unresolvedBlockerCount, isBlocked == 1, nil
-}
-
-func hasActiveAttempt(ctx context.Context, query Queryer, issueID string, now time.Time) (bool, error) {
-	var attemptID string
-	err := query.QueryRowContext(ctx, `SELECT id FROM work_attempts WHERE issue_id = ? AND status = 'active' AND lease_expires_at > ? LIMIT 1`, issueID, formatStorageTime(now)).Scan(&attemptID)
-	if err == nil {
-		return true, nil
+	if err := rows.Err(); err != nil {
+		return nil, workContextCorrupt(err)
 	}
-	if err == sql.ErrNoRows {
-		return false, nil
-	}
-	return false, workContextCorrupt(err)
+	return result, nil
 }
 
 func loadWorkContextBlockers(ctx context.Context, query Queryer, issueID string, now time.Time) ([]domain.WorkContextIssue, error) {
@@ -696,34 +839,50 @@ func loadWorkContextBlockers(ctx context.Context, query Queryer, issueID string,
 	if err != nil {
 		return nil, workContextCorrupt(err)
 	}
-	defer func() { _ = rows.Close() }()
+	sourceIDs := make([]string, 0)
+	for rows.Next() {
+		var sourceIssueID string
+		if err := rows.Scan(&sourceIssueID); err != nil {
+			_ = rows.Close()
+			return nil, workContextCorrupt(err)
+		}
+		if _, err := ids.ParseStrict(sourceIssueID); err != nil {
+			_ = rows.Close()
+			return nil, domain.NewError(domain.CodeStorageCorrupt, "stored relation endpoint is invalid", false,
+				domain.Detail{Field: "source_issue_id", Code: "INVALID_ULID"})
+		}
+		sourceIDs = append(sourceIDs, sourceIssueID)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, workContextCorrupt(err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, workContextCorrupt(err)
+	}
+	if len(sourceIDs) == 0 {
+		return []domain.WorkContextIssue{}, nil
+	}
 
+	loaded, err := loadWorkContextIssuesBatch(ctx, query, sourceIDs, now)
+	if err != nil {
+		return nil, err
+	}
 	type blockerIssue struct {
 		issue      domain.WorkContextIssue
 		sequenceNo int64
 		id         string
 	}
-	blockers := make([]blockerIssue, 0)
-	for rows.Next() {
-		var sourceIssueID string
-		if err := rows.Scan(&sourceIssueID); err != nil {
-			return nil, workContextCorrupt(err)
+	blockers := make([]blockerIssue, 0, len(sourceIDs))
+	for _, sourceIssueID := range sourceIDs {
+		item, ok := loaded[sourceIssueID]
+		if !ok {
+			return nil, domain.NewError(domain.CodeStorageCorrupt, "stored relation endpoint is invalid", false)
 		}
-		if _, err := ids.ParseStrict(sourceIssueID); err != nil {
-			return nil, domain.NewError(domain.CodeStorageCorrupt, "stored relation endpoint is invalid", false,
-				domain.Detail{Field: "source_issue_id", Code: "INVALID_ULID"})
-		}
-		issue, sequenceNo, err := loadWorkContextBlockerSource(ctx, query, sourceIssueID, now)
-		if err != nil {
-			return nil, err
-		}
-		if issue == nil {
+		if item.archived || item.status == domain.StatusDone || item.status == domain.StatusCancelled {
 			continue
 		}
-		blockers = append(blockers, blockerIssue{issue: *issue, sequenceNo: sequenceNo, id: sourceIssueID})
-	}
-	if err := rows.Err(); err != nil {
-		return nil, workContextCorrupt(err)
+		blockers = append(blockers, blockerIssue{issue: item.summary, sequenceNo: item.sequenceNo, id: sourceIssueID})
 	}
 
 	sort.Slice(blockers, func(i, j int) bool {
@@ -738,21 +897,6 @@ func loadWorkContextBlockers(ctx context.Context, query Queryer, issueID string,
 		result = append(result, blocker.issue)
 	}
 	return result, nil
-}
-
-func loadWorkContextBlockerSource(ctx context.Context, query Queryer, issueID string, now time.Time) (*domain.WorkContextIssue, int64, error) {
-	issue, err := loadStoredIssueProjection(ctx, query, issueID)
-	if err != nil {
-		return nil, 0, err
-	}
-	if issue.ArchivedAt != nil || issue.Status == domain.StatusDone || issue.Status == domain.StatusCancelled {
-		return nil, 0, nil
-	}
-	projection, err := buildWorkContextIssue(ctx, query, issue, now)
-	if err != nil {
-		return nil, 0, err
-	}
-	return &projection, issue.SequenceNo, nil
 }
 
 func loadStoredIssueProjection(ctx context.Context, query Queryer, issueID string) (domain.Issue, error) {

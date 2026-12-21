@@ -1009,3 +1009,109 @@ func valueOrEmpty(value *string) string {
 	}
 	return *value
 }
+
+func TestActivityCursorPushdownParityAcrossAllNineTypesAndEventIDOrder(t *testing.T) {
+	ctx := context.Background()
+	db, _, issue, now := newActivityTestFixture(t)
+	issueID := issue.ID
+	stamp := sqlite.FormatStorageTime(now)
+	targetID := "01ARZ3NDEKTSV4RRFFQ69G5E01"
+	attemptID := "01ARZ3NDEKTSV4RRFFQ69G5E02"
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		stmts := []struct {
+			q    string
+			args []any
+		}{
+			{`INSERT INTO comments(id, issue_id, content, created_at) VALUES (?, ?, 'c1', ?)`, []any{"01ARZ3NDEKTSV4RRFFQ69G5E11", issueID, stamp}},
+			{`INSERT INTO decisions(id, issue_id, title, summary, content, status, created_at) VALUES (?, ?, 'd1', 's', 'c', 'active', ?)`, []any{"01ARZ3NDEKTSV4RRFFQ69G5E12", issueID, stamp}},
+			{`INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at, finished_at, result_summary) VALUES (?, ?, 'work', 'completed', 1, 0, X'01', ?, ?, ?, ?, 'done')`, []any{attemptID, issueID, stamp, stamp, stamp, stamp}},
+			{`INSERT INTO attempt_notes(id, attempt_id, kind, content, important, created_at) VALUES (?, ?, 'progress', 'n1', 0, ?)`, []any{"01ARZ3NDEKTSV4RRFFQ69G5E13", attemptID, stamp}},
+			{`INSERT INTO artifacts(id, issue_id, attempt_id, type, uri, created_at) VALUES (?, ?, ?, 'file', 'a.go', ?)`, []any{"01ARZ3NDEKTSV4RRFFQ69G5E14", issueID, attemptID, stamp}},
+			{`INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at) VALUES (?, ?, 1, 0, '[]', '["implementation"]', 1, ?)`, []any{targetID, issueID, stamp}},
+			{`INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, version, created_at) VALUES (?, ?, ?, 1, 0, '[]', '["implementation"]', 'open', 1, ?)`, []any{"01ARZ3NDEKTSV4RRFFQ69G5E15", targetID, issueID, stamp}},
+			{`INSERT INTO gate_evidence(id, attempt_id, issue_id, key, result, summary, artifact_ids_json, version, created_at, updated_at) VALUES (?, ?, ?, 'tests', 'satisfied', 'ok', '[]', 1, ?, ?)`, []any{"01ARZ3NDEKTSV4RRFFQ69G5E16", attemptID, issueID, stamp, stamp}},
+			{`INSERT INTO resource_reservations(id, issue_id, attempt_id, kind, display_value, comparison_value, normalized_json, status, version, created_at, released_at, release_reason) VALUES (?, ?, ?, 'file', 'f.go', 'f.go', '{"kind":"file","path":"f.go"}', 'released', 1, ?, ?, 'explicit')`, []any{"01ARZ3NDEKTSV4RRFFQ69G5E17", issueID, attemptID, stamp, stamp}},
+		}
+		for _, s := range stmts {
+			if _, err := tx.ExecContext(ctx, s.q, s.args...); err != nil {
+				return err
+			}
+		}
+		// Seed 12 events at the same timestamp to verify integer ID comparison across 9 -> 10.
+		for i := 1; i <= 12; i++ {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO issue_events(issue_id, event_type, payload, created_at, source) VALUES (?, 'issue_updated', '{}', ?, 'issue')`, issueID, stamp); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	repo, err := sqlite.NewActivityRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := repo.GetIssueActivity(ctx, ports.GetIssueActivityCommand{
+		Input: domain.GetIssueActivityInput{IssueID: issueID, Limit: 50},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full.Items) != 21 {
+		t.Fatalf("full activity count = %d, want 21 (8 non-event + 13 events)", len(full.Items))
+	}
+	itemKey := func(item domain.ActivityItem) string {
+		switch item.EntityType {
+		case domain.ActivityEntityTypeComment:
+			return "comment:" + item.Comment.ID
+		case domain.ActivityEntityTypeDecision:
+			return "decision:" + item.Decision.ID
+		case domain.ActivityEntityTypeReview:
+			return "review:" + item.Review.ID
+		case domain.ActivityEntityTypeAttempt:
+			return "attempt:" + item.Attempt.ID
+		case domain.ActivityEntityTypeAttemptNote:
+			return "attempt_note:" + item.AttemptNote.ID
+		case domain.ActivityEntityTypeEvent:
+			return fmt.Sprintf("event:%d", item.Event.ID)
+		case domain.ActivityEntityTypeArtifact:
+			return "artifact:" + item.Artifact.ID
+		case domain.ActivityEntityTypeGateEvidence:
+			return "gate_evidence:" + item.GateEvidence.ID
+		case domain.ActivityEntityTypeReservation:
+			return "reservation:" + item.Reservation.ID
+		default:
+			return string(item.EntityType)
+		}
+	}
+	want := make([]string, len(full.Items))
+	for i, item := range full.Items {
+		want[i] = itemKey(item)
+	}
+	for _, pageSize := range []int{1, 2, 5} {
+		var got []string
+		cursor := ""
+		for {
+			page, err := repo.GetIssueActivity(ctx, ports.GetIssueActivityCommand{
+				Input: domain.GetIssueActivityInput{IssueID: issueID, Limit: pageSize, Cursor: cursor},
+			})
+			if err != nil {
+				t.Fatalf("pageSize=%d cursor=%q error = %v", pageSize, cursor, err)
+			}
+			for _, item := range page.Items {
+				got = append(got, itemKey(item))
+			}
+			if !page.HasMore {
+				break
+			}
+			if page.NextCursor == nil || *page.NextCursor == "" {
+				t.Fatalf("pageSize=%d missing next cursor", pageSize)
+			}
+			cursor = *page.NextCursor
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("pageSize=%d order mismatch:\ngot:  %v\nwant: %v", pageSize, got, want)
+		}
+	}
+}

@@ -80,19 +80,14 @@ func (repository *ActivityRepository) GetIssueActivity(ctx context.Context, comm
 }
 
 func loadIssueActivityFromQuery(ctx context.Context, query Queryer, canonicalIssueID string, input domain.GetIssueActivityInput, after *activityCursor) (domain.IssueActivity, error) {
-	arms, args, err := buildActivityUnionArms(input.Types, canonicalIssueID)
+	perArmLimit := input.Limit + 1
+	arms, args, err := buildActivityUnionArms(input.Types, canonicalIssueID, after, perArmLimit)
 	if err != nil {
 		return domain.IssueActivity{}, err
 	}
-	if after != nil {
-		args = append(args, after.OccurredAt, after.OccurredAt, after.TypeRank, after.TypeRank, after.SortID)
-	}
 	statement := "SELECT entity_type, entity_id, occurred_at, type_rank, sort_id FROM (" + strings.Join(arms, " UNION ALL ") + ") AS activity"
-	if after != nil {
-		statement += " WHERE occurred_at < ? OR (occurred_at = ? AND (type_rank > ? OR (type_rank = ? AND sort_id > ?)))"
-	}
 	statement += " ORDER BY occurred_at DESC, type_rank ASC, sort_id ASC LIMIT ?"
-	args = append(args, input.Limit+1)
+	args = append(args, perArmLimit)
 
 	rows, err := query.QueryContext(ctx, statement, args...)
 	if err != nil {
@@ -211,48 +206,59 @@ const (
 // in registration order; existing ranks 1-8 are permanently reserved for the
 // specs below.
 type activityEntitySpec struct {
-	Category   domain.ActivityCategory
-	EntityType domain.ActivityEntityType
-	Rank       int
-	Arm        string
-	SortIDKind activitySortIDKind
-	Batch      func(context.Context, Queryer, []string) (map[string]activityPayloadResult, error)
+	Category        domain.ActivityCategory
+	EntityType      domain.ActivityEntityType
+	Rank            int
+	Arm             string
+	OccurredAtExpr  string
+	SortIDExpr      string
+	SortIDIsEventID bool
+	SortIDKind      activitySortIDKind
+	Batch           func(context.Context, Queryer, []string) (map[string]activityPayloadResult, error)
 }
 
 var activityRegistry = []activityEntitySpec{
 	{
-		Category:   domain.ActivityCategoryComments,
-		EntityType: domain.ActivityEntityTypeComment,
-		Rank:       1,
-		Arm:        `SELECT 'comment' AS entity_type, comments.id AS entity_id, comments.created_at AS occurred_at, 1 AS type_rank, comments.id AS sort_id FROM comments WHERE comments.issue_id = ?`,
-		SortIDKind: activitySortIDULID,
+		Category:       domain.ActivityCategoryComments,
+		EntityType:     domain.ActivityEntityTypeComment,
+		Rank:           1,
+		Arm:            `SELECT 'comment' AS entity_type, comments.id AS entity_id, comments.created_at AS occurred_at, 1 AS type_rank, comments.id AS sort_id FROM comments WHERE comments.issue_id = ?`,
+		OccurredAtExpr: "comments.created_at",
+		SortIDExpr:     "comments.id",
+		SortIDKind:     activitySortIDULID,
 		Batch: activityBatchLoader(`SELECT id, id, issue_id, content, created_by_session_id, author_label, created_at, edited_at FROM comments WHERE id IN (%s)`,
 			scanActivityComment, func(item *domain.ActivityItem, value domain.Comment) { item.Comment = &value }),
 	},
 	{
-		Category:   domain.ActivityCategoryDecisions,
-		EntityType: domain.ActivityEntityTypeDecision,
-		Rank:       2,
-		Arm:        `SELECT 'decision' AS entity_type, decisions.id AS entity_id, decisions.created_at AS occurred_at, 2 AS type_rank, decisions.id AS sort_id FROM decisions WHERE decisions.issue_id = ?`,
-		SortIDKind: activitySortIDULID,
+		Category:       domain.ActivityCategoryDecisions,
+		EntityType:     domain.ActivityEntityTypeDecision,
+		Rank:           2,
+		Arm:            `SELECT 'decision' AS entity_type, decisions.id AS entity_id, decisions.created_at AS occurred_at, 2 AS type_rank, decisions.id AS sort_id FROM decisions WHERE decisions.issue_id = ?`,
+		OccurredAtExpr: "decisions.created_at",
+		SortIDExpr:     "decisions.id",
+		SortIDKind:     activitySortIDULID,
 		Batch: activityBatchLoader(`SELECT id, id, issue_id, title, summary, content, status, supersedes_id, created_by_session_id, created_at FROM decisions WHERE id IN (%s)`,
 			scanActivityDecision, func(item *domain.ActivityItem, value domain.Decision) { item.Decision = &value }),
 	},
 	{
-		Category:   domain.ActivityCategoryReviews,
-		EntityType: domain.ActivityEntityTypeReview,
-		Rank:       3,
-		Arm:        `SELECT 'review' AS entity_type, review_requests.id AS entity_id, review_requests.created_at AS occurred_at, 3 AS type_rank, review_requests.id AS sort_id FROM review_requests WHERE review_requests.issue_id = ?`,
-		SortIDKind: activitySortIDULID,
+		Category:       domain.ActivityCategoryReviews,
+		EntityType:     domain.ActivityEntityTypeReview,
+		Rank:           3,
+		Arm:            `SELECT 'review' AS entity_type, review_requests.id AS entity_id, review_requests.created_at AS occurred_at, 3 AS type_rank, review_requests.id AS sort_id FROM review_requests WHERE review_requests.issue_id = ?`,
+		OccurredAtExpr: "review_requests.created_at",
+		SortIDExpr:     "review_requests.id",
+		SortIDKind:     activitySortIDULID,
 		Batch: activityBatchLoader(`SELECT id, id, target_id, issue_id, target_issue_version, target_event_id, purposes_json, artifact_ids_json, status, supersedes_id, active_attempt_id, version, created_at, resolved_at FROM review_requests WHERE id IN (%s)`,
 			scanActivityReview, func(item *domain.ActivityItem, value domain.ReviewRequest) { item.Review = &value }),
 	},
 	{
-		Category:   domain.ActivityCategoryAttempts,
-		EntityType: domain.ActivityEntityTypeAttempt,
-		Rank:       4,
-		Arm:        `SELECT 'attempt' AS entity_type, work_attempts.id AS entity_id, work_attempts.started_at AS occurred_at, 4 AS type_rank, work_attempts.id AS sort_id FROM work_attempts WHERE work_attempts.issue_id = ?`,
-		SortIDKind: activitySortIDULID,
+		Category:       domain.ActivityCategoryAttempts,
+		EntityType:     domain.ActivityEntityTypeAttempt,
+		Rank:           4,
+		Arm:            `SELECT 'attempt' AS entity_type, work_attempts.id AS entity_id, work_attempts.started_at AS occurred_at, 4 AS type_rank, work_attempts.id AS sort_id FROM work_attempts WHERE work_attempts.issue_id = ?`,
+		OccurredAtExpr: "work_attempts.started_at",
+		SortIDExpr:     "work_attempts.id",
+		SortIDKind:     activitySortIDULID,
 		Batch: activityBatchLoader(`SELECT id, id, issue_id, session_id, agent_label, kind, status, issue_version_at_start, context_event_id_at_start, lease_expires_at, started_at, last_heartbeat_at, finished_at, result_summary, next_steps_json, verification_json, failure_reason_code, interruption_reason_code, reason_details FROM work_attempts WHERE id IN (%s)`,
 			scanActivityAttempt, func(item *domain.ActivityItem, value domain.WorkAttempt) { item.Attempt = &value }),
 	},
@@ -262,26 +268,33 @@ var activityRegistry = []activityEntitySpec{
 		Rank:       5,
 		// Pin the issue-scoped attempts as the outer loop so notes from other
 		// issues cannot drive a project-wide scan before the join predicate.
-		Arm:        `SELECT 'attempt_note' AS entity_type, attempt_notes.id AS entity_id, attempt_notes.created_at AS occurred_at, 5 AS type_rank, attempt_notes.id AS sort_id FROM work_attempts CROSS JOIN attempt_notes ON attempt_notes.attempt_id = work_attempts.id WHERE work_attempts.issue_id = ?`,
-		SortIDKind: activitySortIDULID,
+		Arm:            `SELECT 'attempt_note' AS entity_type, attempt_notes.id AS entity_id, attempt_notes.created_at AS occurred_at, 5 AS type_rank, attempt_notes.id AS sort_id FROM work_attempts CROSS JOIN attempt_notes ON attempt_notes.attempt_id = work_attempts.id WHERE work_attempts.issue_id = ?`,
+		OccurredAtExpr: "attempt_notes.created_at",
+		SortIDExpr:     "attempt_notes.id",
+		SortIDKind:     activitySortIDULID,
 		Batch: activityBatchLoader(`SELECT id, id, attempt_id, kind, content, next_steps_json, important, created_at FROM attempt_notes WHERE id IN (%s)`,
 			scanActivityAttemptNote, func(item *domain.ActivityItem, value domain.AttemptNote) { item.AttemptNote = &value }),
 	},
 	{
-		Category:   domain.ActivityCategoryEvents,
-		EntityType: domain.ActivityEntityTypeEvent,
-		Rank:       6,
-		Arm:        `SELECT 'event' AS entity_type, CAST(issue_events.id AS TEXT) AS entity_id, issue_events.created_at AS occurred_at, 6 AS type_rank, printf('%020d', issue_events.id) AS sort_id FROM issue_events WHERE issue_events.issue_id = ?`,
-		SortIDKind: activitySortIDEventSequence,
+		Category:        domain.ActivityCategoryEvents,
+		EntityType:      domain.ActivityEntityTypeEvent,
+		Rank:            6,
+		Arm:             `SELECT 'event' AS entity_type, CAST(issue_events.id AS TEXT) AS entity_id, issue_events.created_at AS occurred_at, 6 AS type_rank, printf('%020d', issue_events.id) AS sort_id FROM issue_events WHERE issue_events.issue_id = ?`,
+		OccurredAtExpr:  "issue_events.created_at",
+		SortIDExpr:      "issue_events.id",
+		SortIDIsEventID: true,
+		SortIDKind:      activitySortIDEventSequence,
 		Batch: activityBatchLoader(`SELECT CAST(id AS TEXT), id, issue_id, event_type, session_id, attempt_id, payload, created_at FROM issue_events WHERE id IN (%s)`,
 			scanActivityEvent, func(item *domain.ActivityItem, value domain.IssueEvent) { item.Event = &value }),
 	},
 	{
-		Category:   domain.ActivityCategoryArtifacts,
-		EntityType: domain.ActivityEntityTypeArtifact,
-		Rank:       7,
-		Arm:        `SELECT 'artifact' AS entity_type, artifacts.id AS entity_id, artifacts.created_at AS occurred_at, 7 AS type_rank, artifacts.id AS sort_id FROM artifacts WHERE artifacts.issue_id = ?`,
-		SortIDKind: activitySortIDULID,
+		Category:       domain.ActivityCategoryArtifacts,
+		EntityType:     domain.ActivityEntityTypeArtifact,
+		Rank:           7,
+		Arm:            `SELECT 'artifact' AS entity_type, artifacts.id AS entity_id, artifacts.created_at AS occurred_at, 7 AS type_rank, artifacts.id AS sort_id FROM artifacts WHERE artifacts.issue_id = ?`,
+		OccurredAtExpr: "artifacts.created_at",
+		SortIDExpr:     "artifacts.id",
+		SortIDKind:     activitySortIDULID,
 		Batch: activityBatchLoader(`SELECT id, id, issue_id, attempt_id, type, uri, title, metadata, created_at FROM artifacts WHERE id IN (%s)`,
 			scanActivityArtifact, func(item *domain.ActivityItem, value domain.Artifact) { item.Artifact = &value }),
 	},
@@ -291,8 +304,10 @@ var activityRegistry = []activityEntitySpec{
 		Rank:       8,
 		// occurred_at uses updated_at, not created_at: submit_gate_evidence
 		// is an upsert (ISSUE-171), and a replacement is itself new activity.
-		Arm:        `SELECT 'gate_evidence' AS entity_type, gate_evidence.id AS entity_id, gate_evidence.updated_at AS occurred_at, 8 AS type_rank, gate_evidence.id AS sort_id FROM gate_evidence WHERE gate_evidence.issue_id = ?`,
-		SortIDKind: activitySortIDULID,
+		Arm:            `SELECT 'gate_evidence' AS entity_type, gate_evidence.id AS entity_id, gate_evidence.updated_at AS occurred_at, 8 AS type_rank, gate_evidence.id AS sort_id FROM gate_evidence WHERE gate_evidence.issue_id = ?`,
+		OccurredAtExpr: "gate_evidence.updated_at",
+		SortIDExpr:     "gate_evidence.id",
+		SortIDKind:     activitySortIDULID,
 		Batch: activityBatchLoader(`SELECT id, id, attempt_id, issue_id, key, result, summary, details, artifact_ids_json, version, created_at, updated_at FROM gate_evidence WHERE id IN (%s)`,
 			scanAttemptEvidence, func(item *domain.ActivityItem, value domain.AttemptEvidence) { item.GateEvidence = &value }),
 	},
@@ -303,8 +318,10 @@ var activityRegistry = []activityEntitySpec{
 		// occurred_at uses COALESCE(released_at, created_at): a reservation
 		// moves in the timeline when it is released, mirroring how
 		// gate_evidence uses updated_at.
-		Arm:        `SELECT 'reservation' AS entity_type, resource_reservations.id AS entity_id, COALESCE(resource_reservations.released_at, resource_reservations.created_at) AS occurred_at, 9 AS type_rank, resource_reservations.id AS sort_id FROM resource_reservations WHERE resource_reservations.issue_id = ?`,
-		SortIDKind: activitySortIDULID,
+		Arm:            `SELECT 'reservation' AS entity_type, resource_reservations.id AS entity_id, COALESCE(resource_reservations.released_at, resource_reservations.created_at) AS occurred_at, 9 AS type_rank, resource_reservations.id AS sort_id FROM resource_reservations WHERE resource_reservations.issue_id = ?`,
+		OccurredAtExpr: "COALESCE(resource_reservations.released_at, resource_reservations.created_at)",
+		SortIDExpr:     "resource_reservations.id",
+		SortIDKind:     activitySortIDULID,
 		Batch: activityBatchLoader(`SELECT id, id, issue_id, attempt_id, kind, display_value, status, created_at, released_at, release_reason FROM resource_reservations WHERE id IN (%s)`,
 			scanActivityReservation, func(item *domain.ActivityItem, value domain.Reservation) {
 				summary := domain.SummarizeReservation(value)
@@ -329,7 +346,7 @@ func init() {
 	}
 }
 
-func buildActivityUnionArms(types []domain.ActivityCategory, issueID string) ([]string, []any, error) {
+func buildActivityUnionArms(types []domain.ActivityCategory, issueID string, after *activityCursor, perArmLimit int) ([]string, []any, error) {
 	if len(types) == 0 {
 		types = append([]domain.ActivityCategory(nil), domain.AllActivityCategories...)
 	}
@@ -344,14 +361,43 @@ func buildActivityUnionArms(types []domain.ActivityCategory, issueID string) ([]
 	}
 	ordered = sortActivityCategories(ordered)
 	arms := make([]string, 0, len(ordered))
-	args := make([]any, 0, len(ordered)+1)
+	args := make([]any, 0, len(ordered)*5+1)
+	var afterEventID int64
+	if after != nil && after.TypeRank == activityByCategory[domain.ActivityCategoryEvents].Rank {
+		parsedID, err := strconv.ParseInt(after.SortID, 10, 64)
+		if err != nil {
+			return nil, nil, activityCursorError(err)
+		}
+		afterEventID = parsedID
+	}
 	for _, category := range ordered {
 		spec, ok := activityByCategory[category]
 		if !ok {
 			return nil, nil, domain.NewError(domain.CodeInvalidArgument, "activity category is invalid", false)
 		}
-		arms = append(arms, spec.Arm)
+		armSQL := spec.Arm
 		args = append(args, issueID)
+		if after != nil {
+			switch {
+			case spec.Rank < after.TypeRank:
+				armSQL += " AND " + spec.OccurredAtExpr + " < ?"
+				args = append(args, after.OccurredAt)
+			case spec.Rank == after.TypeRank:
+				armSQL += " AND (" + spec.OccurredAtExpr + " < ? OR (" + spec.OccurredAtExpr + " = ? AND " + spec.SortIDExpr + " > ?))"
+				args = append(args, after.OccurredAt, after.OccurredAt)
+				if spec.SortIDIsEventID {
+					args = append(args, afterEventID)
+				} else {
+					args = append(args, after.SortID)
+				}
+			default:
+				armSQL += " AND " + spec.OccurredAtExpr + " <= ?"
+				args = append(args, after.OccurredAt)
+			}
+		}
+		armSQL += " ORDER BY " + spec.OccurredAtExpr + " DESC, " + spec.SortIDExpr + " ASC LIMIT ?"
+		args = append(args, perArmLimit)
+		arms = append(arms, "SELECT * FROM ("+armSQL+")")
 	}
 	return arms, args, nil
 }

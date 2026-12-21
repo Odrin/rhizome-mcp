@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1919,5 +1920,72 @@ func TestBoardHTTPHandlerEventsShutsDownPromptlyWithOpenTab(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("ServeHTTPServer hung waiting for open SSE client during shutdown")
+	}
+}
+
+type countingWatermarkBoardService struct {
+	sseWatermarkBoardService
+	calls atomic.Int64
+}
+
+func (s *countingWatermarkBoardService) GetBoardWatermark(ctx context.Context) (string, error) {
+	s.calls.Add(1)
+	return s.sseWatermarkBoardService.GetBoardWatermark(ctx)
+}
+
+func TestBoardHTTPHandlerSharedSSEHubPollsOncePerTick(t *testing.T) {
+	svc := &countingWatermarkBoardService{
+		sseWatermarkBoardService: sseWatermarkBoardService{watermark: "hub-1"},
+	}
+	server := httptest.NewServer(newBoardHTTPHandlerWithOptions(svc, boardHTTPOptions{
+		pollInterval:      25 * time.Millisecond,
+		keepaliveInterval: time.Second,
+	}))
+	defer server.Close()
+
+	const clientCount = 3
+	cancels := make([]context.CancelFunc, clientCount)
+	chunkStreams := make([]<-chan string, clientCount)
+	for i := range clientCount {
+		reqCtx, cancel := context.WithCancel(context.Background())
+		cancels[i] = cancel
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, server.URL+"/api/events", nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext(%d): %v", i, err)
+		}
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/events(%d): %v", i, err)
+		}
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		chunks := startSSEChunkReader(t, resp)
+		waitForSSEChunk(t, chunks, "event: ready\n", 2*time.Second)
+		chunkStreams[i] = chunks
+	}
+
+	callsAfterConnect := svc.calls.Load()
+	time.Sleep(115 * time.Millisecond)
+	svc.SetWatermark("hub-2")
+	for i, chunks := range chunkStreams {
+		changed := waitForSSEChunk(t, chunks, "event: board_changed\n", 2*time.Second)
+		if !strings.Contains(changed, `"watermark":"hub-2"`) {
+			t.Fatalf("client %d board_changed = %q, want hub-2", i, changed)
+		}
+	}
+	pollCalls := svc.calls.Load() - callsAfterConnect
+	// Over ~115-140ms at 25ms interval, a single shared poller runs ~4-7 times;
+	// per-client pollers would run ~12-21 times.
+	if pollCalls > 10 {
+		t.Fatalf("shared SSE hub made %d watermark polls for %d clients, want single-poller cadence", pollCalls, clientCount)
+	}
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	time.Sleep(60 * time.Millisecond)
+	callsAfterStop := svc.calls.Load()
+	time.Sleep(100 * time.Millisecond)
+	if extra := svc.calls.Load() - callsAfterStop; extra > 0 {
+		t.Fatalf("SSE hub kept polling after all clients disconnected: %d extra calls", extra)
 	}
 }

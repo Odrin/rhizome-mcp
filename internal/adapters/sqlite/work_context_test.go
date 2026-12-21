@@ -2474,3 +2474,85 @@ func includesWorkContextSection(values []domain.WorkContextInclude, wanted domai
 func timePtr(value time.Time) *time.Time {
 	return &value
 }
+
+func TestWorkContextBatchedBlockersRelatedAndConflictsParity(t *testing.T) {
+	db, _, now, target := newWorkContextTestFixture(t)
+	ctx := context.Background()
+	repository, err := sqlite.NewWorkContextRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range 6 {
+		id := fmt.Sprintf("01ARZ3NDEKTSV4RRFFQ69G5B%02d", i)
+		status := domain.StatusReady
+		switch i {
+		case 4:
+			status = domain.StatusDone
+		case 5:
+			status = domain.StatusCancelled
+		}
+		if err := seedIssue(t, db, id, int64(10+i), status, fmt.Sprintf("blocker-%d", i), nil, nil, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := seedBlocksRelation(t, db, id, target.ID, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed active attempts and overlapping file reservations on the first 2 blockers.
+	for i := range 2 {
+		issueID := fmt.Sprintf("01ARZ3NDEKTSV4RRFFQ69G5B%02d", i)
+		attemptID := fmt.Sprintf("01ARZ3NDEKTSV4RRFFQ69G5C%02d", i)
+		if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+			ts := sqlite.FormatStorageTime(now)
+			exp := sqlite.FormatStorageTime(now.Add(10 * time.Minute))
+			if _, err := tx.ExecContext(ctx, `INSERT INTO work_attempts(id, issue_id, agent_label, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at)
+				VALUES (?, ?, ?, 'work', 'active', 1, 0, X'01', ?, ?, ?)`, attemptID, issueID, fmt.Sprintf("agent-%d", i), exp, ts, ts); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resPath := fmt.Sprintf("pkg/file-%d.go", i)
+		if err := seedReservation(t, db, fmt.Sprintf("01ARZ3NDEKTSV4RRFFQ69G5D%02d", i), issueID, attemptID, domain.ResourceKindFile, resPath, domain.ReservationStatusActive, now, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	result, err := repository.GetWorkContext(ctx, ports.GetWorkContextCommand{
+		Input: domain.GetWorkContextInput{
+			IssueID: target.ID,
+			Include: []domain.WorkContextInclude{
+				domain.WorkContextIncludeRelatedIssueSummaries,
+				domain.WorkContextIncludeReservationConflicts,
+			},
+			DesiredResources: []domain.Resource{
+				{Kind: domain.ResourceKindFile, Path: "pkg/file-0.go"},
+				{Kind: domain.ResourceKindFile, Path: "pkg/file-1.go"},
+			},
+		},
+		Now: now,
+	})
+	if err != nil {
+		t.Fatalf("GetWorkContext() error = %v", err)
+	}
+	if len(result.Blockers) != 4 {
+		t.Fatalf("len(Blockers) = %d, want 4 (done/cancelled excluded)", len(result.Blockers))
+	}
+	if result.Blockers[0].EffectiveStatus != domain.EffectiveStatusInProgress || result.Blockers[1].EffectiveStatus != domain.EffectiveStatusInProgress {
+		t.Fatalf("active blockers effective status = (%q, %q), want in_progress", result.Blockers[0].EffectiveStatus, result.Blockers[1].EffectiveStatus)
+	}
+	if len(result.RelatedIssueSummaries) != 6 {
+		t.Fatalf("len(RelatedIssueSummaries) = %d, want 6", len(result.RelatedIssueSummaries))
+	}
+	if len(result.ReservationConflicts) != 2 {
+		t.Fatalf("len(ReservationConflicts) = %d, want 2", len(result.ReservationConflicts))
+	}
+	if result.ReservationConflicts[0].IssueDisplayID != "ISSUE-10" || result.ReservationConflicts[1].IssueDisplayID != "ISSUE-11" {
+		t.Fatalf("conflict display IDs = (%q, %q), want (ISSUE-10, ISSUE-11)", result.ReservationConflicts[0].IssueDisplayID, result.ReservationConflicts[1].IssueDisplayID)
+	}
+	if result.ReservationConflicts[0].SessionLabel == nil || *result.ReservationConflicts[0].SessionLabel != "agent-0" {
+		t.Fatalf("conflict[0] session label = %#v, want agent-0", result.ReservationConflicts[0].SessionLabel)
+	}
+}

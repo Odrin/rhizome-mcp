@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"rhizome-mcp/internal/domain"
@@ -62,6 +63,7 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 			writeBoardHTTPResponse(w, http.StatusServiceUnavailable, "text/plain; charset=utf-8", []byte("service unavailable"), includeBody)
 		})
 	}
+	sseHub := newBoardSSEHub(boardService, opts.pollInterval)
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		setBoardHTTPHeaders(w)
 		if request == nil {
@@ -103,7 +105,7 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 		case firstOK && first == "api" && secondOK && second == "board" && len(rawSegments) == 2:
 			serveBoardAPI(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header))
 		case firstOK && first == "api" && secondOK && second == "events" && len(rawSegments) == 2:
-			serveBoardEventsSSE(w, request, boardService, opts)
+			serveBoardEventsSSE(w, request, boardService, sseHub, opts)
 		case firstOK && first == "api" && secondOK && second == "search" && len(rawSegments) == 2:
 			serveSearchAPI(w, request.Method, boardService, request.Context(), request.URL)
 		case firstOK && first == "search" && len(rawSegments) == 1:
@@ -469,15 +471,15 @@ func serveBoardAPI(w http.ResponseWriter, method string, boardService BoardHTTPS
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "application/json; charset=utf-8", []byte(`{"error":"internal server error"}`), true)
 		return
 	}
-	payload, err := json.MarshalIndent(boardResponseFromDomain(result), "", "  ")
-	if err != nil {
-		writeBoardHTTPResponse(w, http.StatusInternalServerError, "application/json; charset=utf-8", []byte(`{"error":"internal server error"}`), true)
-		return
-	}
 	etag := semanticBoardETag(result)
 	if etagMatches(ifNoneMatch, etag) {
 		w.Header().Set("ETag", etag)
 		writeBoardHTTPResponse(w, http.StatusNotModified, "application/json; charset=utf-8", nil, false)
+		return
+	}
+	payload, err := json.MarshalIndent(boardResponseFromDomain(result), "", "  ")
+	if err != nil {
+		writeBoardHTTPResponse(w, http.StatusInternalServerError, "application/json; charset=utf-8", []byte(`{"error":"internal server error"}`), true)
 		return
 	}
 	w.Header().Set("ETag", etag)
@@ -695,7 +697,95 @@ func writeAndFlushSSE(w http.ResponseWriter, controller *http.ResponseController
 	return nil
 }
 
-func serveBoardEventsSSE(w http.ResponseWriter, request *http.Request, boardService BoardHTTPService, opts boardHTTPOptions) {
+type boardSSEUpdate struct {
+	watermark string
+	err       error
+}
+
+type boardSSEHub struct {
+	boardService BoardHTTPService
+	pollInterval time.Duration
+
+	mu           sync.Mutex
+	subscribers  map[chan boardSSEUpdate]struct{}
+	pollerCancel context.CancelFunc
+}
+
+func newBoardSSEHub(boardService BoardHTTPService, pollInterval time.Duration) *boardSSEHub {
+	if pollInterval <= 0 {
+		pollInterval = defaultBoardSSEPollInterval
+	}
+	return &boardSSEHub{
+		boardService: boardService,
+		pollInterval: pollInterval,
+		subscribers:  make(map[chan boardSSEUpdate]struct{}),
+	}
+}
+
+func (hub *boardSSEHub) subscribe() (chan boardSSEUpdate, func()) {
+	ch := make(chan boardSSEUpdate, 1)
+	hub.mu.Lock()
+	hub.subscribers[ch] = struct{}{}
+	if hub.pollerCancel == nil {
+		pollerCtx, cancel := context.WithCancel(context.Background())
+		hub.pollerCancel = cancel
+		go hub.run(pollerCtx)
+	}
+	hub.mu.Unlock()
+
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			hub.mu.Lock()
+			delete(hub.subscribers, ch)
+			if len(hub.subscribers) == 0 && hub.pollerCancel != nil {
+				cancel := hub.pollerCancel
+				hub.pollerCancel = nil
+				cancel()
+			}
+			hub.mu.Unlock()
+		})
+	}
+	return ch, unsubscribe
+}
+
+func (hub *boardSSEHub) run(ctx context.Context) {
+	ticker := time.NewTicker(hub.pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			watermark, err := resolveBoardHTTPWatermark(ctx, hub.boardService)
+			if ctx.Err() != nil {
+				return
+			}
+			hub.broadcast(boardSSEUpdate{watermark: watermark, err: err})
+		}
+	}
+}
+
+func (hub *boardSSEHub) broadcast(update boardSSEUpdate) {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	for ch := range hub.subscribers {
+		select {
+		case ch <- update:
+		default:
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- update:
+			default:
+			}
+		}
+	}
+}
+
+func serveBoardEventsSSE(w http.ResponseWriter, request *http.Request, boardService BoardHTTPService, hub *boardSSEHub, opts boardHTTPOptions) {
 	if request.Method == http.MethodHead {
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("X-Accel-Buffering", "no")
@@ -703,10 +793,6 @@ func serveBoardEventsSSE(w http.ResponseWriter, request *http.Request, boardServ
 		return
 	}
 
-	pollInterval := opts.pollInterval
-	if pollInterval <= 0 {
-		pollInterval = defaultBoardSSEPollInterval
-	}
 	keepaliveInterval := opts.keepaliveInterval
 	if keepaliveInterval <= 0 {
 		keepaliveInterval = defaultBoardSSEKeepaliveInterval
@@ -748,8 +834,8 @@ func serveBoardEventsSSE(w http.ResponseWriter, request *http.Request, boardServ
 		return
 	}
 
-	pollTicker := time.NewTicker(pollInterval)
-	defer pollTicker.Stop()
+	updates, unsubscribe := hub.subscribe()
+	defer unsubscribe()
 	keepaliveTicker := time.NewTicker(keepaliveInterval)
 	defer keepaliveTicker.Stop()
 	pollFailed := false
@@ -764,17 +850,8 @@ func serveBoardEventsSSE(w http.ResponseWriter, request *http.Request, boardServ
 			if err := writeAndFlushSSE(w, controller, ": keepalive\n\n"); err != nil {
 				return
 			}
-		case <-pollTicker.C:
-			nextWatermark, err := resolveBoardHTTPWatermark(ctx, boardService)
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				select {
-				case <-shutdownCh:
-					return
-				default:
-				}
+		case update := <-updates:
+			if update.err != nil {
 				if !pollFailed {
 					if err := writeAndFlushSSE(w, controller, "event: board_error\ndata: {}\n\n"); err != nil {
 						return
@@ -783,6 +860,7 @@ func serveBoardEventsSSE(w http.ResponseWriter, request *http.Request, boardServ
 				}
 				continue
 			}
+			nextWatermark := update.watermark
 			if pollFailed {
 				if err := writeAndFlushSSE(w, controller, formatSSEWatermarkEvent("ready", nextWatermark)); err != nil {
 					return

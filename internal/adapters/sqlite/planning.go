@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"rhizome-mcp/internal/domain"
 	"rhizome-mcp/internal/ids"
@@ -26,7 +27,7 @@ func (repository *PlanningRepository) ValidateIssuePlan(ctx context.Context, pla
 	var details []domain.Detail
 	err := repository.db.readSnapshot(ctx, func(ctx context.Context, query Queryer) error {
 		var err error
-		details, err = validatePlanAgainstStore(ctx, query, plan)
+		details, _, err = validatePlanAgainstStore(ctx, query, plan)
 		return err
 	})
 	return details, err
@@ -55,14 +56,14 @@ func (repository *PlanningRepository) ApplyIssuePlan(ctx context.Context, comman
 			result = saved
 			return nil
 		}
-		details, err := validatePlanAgainstStore(ctx, tx, command.Plan)
+		details, externalIDs, err := validatePlanAgainstStore(ctx, tx, command.Plan)
 		if err != nil {
 			return err
 		}
 		if len(details) != 0 {
 			return domain.NewError(domain.CodeValidationError, "issue plan is invalid", false, details...)
 		}
-		result, err = applyPlan(ctx, tx, command)
+		result, err = applyPlan(ctx, tx, command, externalIDs)
 		if err != nil {
 			return err
 		}
@@ -96,51 +97,151 @@ func validatePlanCommand(command ports.ApplyIssuePlanCommand) error {
 	return nil
 }
 
-type planReferences struct {
-	ids map[string]string // plan local refs and external references to canonical IDs
+type resolvedPlanIssue struct {
+	id        string
+	issueType domain.Type
+	archived  bool
 }
 
-func validatePlanAgainstStore(ctx context.Context, query Queryer, plan domain.IssuePlan) ([]domain.Detail, error) {
-	refs := planReferences{ids: make(map[string]string, len(plan.Issues))}
-	for i, issue := range plan.Issues {
+func validatePlanAgainstStore(ctx context.Context, query Queryer, plan domain.IssuePlan) ([]domain.Detail, map[string]string, error) {
+	localTypes := make(map[string]domain.Type, len(plan.Issues))
+	for _, issue := range plan.Issues {
 		if issue.Ref != "" {
-			refs.ids[issue.Ref] = "local:" + issue.Ref
+			localTypes[issue.Ref] = issue.Type
 		}
-		_ = i
 	}
-	var details []domain.Detail
-	resolve := func(value string, index int, field string) (string, bool, error) {
-		if id, local := refs.ids[value]; local {
-			return id, true, nil
+
+	// Collect unique external identifiers across the whole plan for batched lookup.
+	var ulids []string
+	var seqs []int64
+	seenULID := make(map[string]struct{})
+	seenSeq := make(map[int64]struct{})
+	parsedExternal := make(map[string]domain.IssueIdentifier)
+	collectExternal := func(value string) {
+		if _, isLocal := localTypes[value]; isLocal {
+			return
+		}
+		if _, seen := parsedExternal[value]; seen {
+			return
 		}
 		identifier, err := domain.ParseIssueIdentifier(value)
 		if err != nil {
-			details = append(details, planStoreDetail(index, field, "INVALID_IDENTIFIER", "must be a local ref, canonical ULID, or ISSUE-N"))
-			return "", false, nil
+			return
 		}
-		issue, err := loadIssueForMutation(ctx, query, identifier)
-		if err != nil {
-			if domainErr, ok := err.(*domain.Error); ok && domainErr.Code == domain.CodeIssueNotFound {
-				details = append(details, planStoreDetail(index, field, domain.CodeIssueNotFound, "issue not found"))
-				return "", false, nil
+		parsedExternal[value] = identifier
+		if identifier.Kind == domain.IssueIdentifierInternalID {
+			if _, ok := seenULID[identifier.Value]; !ok {
+				seenULID[identifier.Value] = struct{}{}
+				ulids = append(ulids, identifier.Value)
 			}
-			return "", false, err
+		} else {
+			if _, ok := seenSeq[identifier.SequenceNo]; !ok {
+				seenSeq[identifier.SequenceNo] = struct{}{}
+				seqs = append(seqs, identifier.SequenceNo)
+			}
 		}
-		if issue.ArchivedAt != nil {
-			details = append(details, planStoreDetail(index, field, domain.CodeIssueArchived, "issue is archived"))
-			return "", false, nil
-		}
-		refs.ids[value] = issue.ID
-		return issue.ID, false, nil
 	}
+	for _, issue := range plan.Issues {
+		if issue.ParentRef != nil {
+			collectExternal(*issue.ParentRef)
+		}
+	}
+	for _, relation := range plan.Relations {
+		collectExternal(relation.SourceRef)
+		collectExternal(relation.TargetRef)
+	}
+	for _, decision := range plan.Decisions {
+		if decision.IssueRef != nil {
+			collectExternal(*decision.IssueRef)
+		}
+	}
+
+	byID := make(map[string]resolvedPlanIssue, len(ulids))
+	bySeq := make(map[int64]resolvedPlanIssue, len(seqs))
+	loadBatch := func(whereCol string, args []any) error {
+		rows, err := query.QueryContext(ctx,
+			`SELECT id, sequence_no, type, archived_at FROM issues WHERE `+whereCol+` IN (`+graphPlaceholders(len(args))+`)`,
+			args...,
+		)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, rawType string
+			var sequenceNo int64
+			var archivedAt sql.NullString
+			if err := rows.Scan(&id, &sequenceNo, &rawType, &archivedAt); err != nil {
+				return err
+			}
+			parsedType, err := domain.ParseType(rawType)
+			if err != nil {
+				return wrapProjectionCorrupt(err, "stored issue projection is invalid")
+			}
+			entry := resolvedPlanIssue{id: id, issueType: parsedType, archived: archivedAt.Valid}
+			byID[id] = entry
+			bySeq[sequenceNo] = entry
+		}
+		return rows.Err()
+	}
+	if len(ulids) > 0 {
+		args := make([]any, len(ulids))
+		for i, id := range ulids {
+			args[i] = id
+		}
+		if err := loadBatch("id", args); err != nil {
+			return nil, nil, err
+		}
+	}
+	if len(seqs) > 0 {
+		args := make([]any, len(seqs))
+		for i, seq := range seqs {
+			args[i] = seq
+		}
+		if err := loadBatch("sequence_no", args); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	externalIDs := make(map[string]string, len(parsedExternal))
+	extInfo := make(map[string]resolvedPlanIssue, len(parsedExternal))
+	var details []domain.Detail
+	resolve := func(value string, index int, field string) (string, bool) {
+		if _, isLocal := localTypes[value]; isLocal {
+			return "local:" + value, true
+		}
+		identifier, parsed := parsedExternal[value]
+		if !parsed {
+			details = append(details, planStoreDetail(index, field, "INVALID_IDENTIFIER", "must be a local ref, canonical ULID, or ISSUE-N"))
+			return "", false
+		}
+		var (
+			info  resolvedPlanIssue
+			found bool
+		)
+		if identifier.Kind == domain.IssueIdentifierInternalID {
+			info, found = byID[identifier.Value]
+		} else {
+			info, found = bySeq[identifier.SequenceNo]
+		}
+		if !found {
+			details = append(details, planStoreDetail(index, field, domain.CodeIssueNotFound, "issue not found"))
+			return "", false
+		}
+		if info.archived {
+			details = append(details, planStoreDetail(index, field, domain.CodeIssueArchived, "issue is archived"))
+			return "", false
+		}
+		externalIDs[value] = info.id
+		extInfo[info.id] = info
+		return info.id, false
+	}
+
 	for i, issue := range plan.Issues {
 		if issue.ParentRef == nil {
 			continue
 		}
-		parentID, local, err := resolve(*issue.ParentRef, i, fmt.Sprintf("issues[%d].parent_ref", i))
-		if err != nil {
-			return nil, err
-		}
+		parentID, local := resolve(*issue.ParentRef, i, fmt.Sprintf("issues[%d].parent_ref", i))
 		if parentID == "" {
 			continue
 		}
@@ -149,47 +250,28 @@ func validatePlanAgainstStore(ctx context.Context, query Queryer, plan domain.Is
 			continue
 		}
 		if local {
-			parentRef := *issue.ParentRef
-			for _, candidate := range plan.Issues {
-				if candidate.Ref == parentRef && candidate.Type != domain.TypeEpic {
-					details = append(details, planStoreDetail(i, fmt.Sprintf("issues[%d].parent_ref", i), domain.CodeInvalidEpicParent, "parent must be an epic"))
-				}
+			if parentType, ok := localTypes[*issue.ParentRef]; ok && parentType != domain.TypeEpic {
+				details = append(details, planStoreDetail(i, fmt.Sprintf("issues[%d].parent_ref", i), domain.CodeInvalidEpicParent, "parent must be an epic"))
 			}
 			continue
 		}
-		parent, err := loadIssueForMutation(ctx, query, domain.IssueIdentifier{Kind: domain.IssueIdentifierInternalID, Value: parentID})
-		if err != nil {
-			return nil, err
-		}
-		if parent.Type != domain.TypeEpic {
+		if extInfo[parentID].issueType != domain.TypeEpic {
 			details = append(details, planStoreDetail(i, fmt.Sprintf("issues[%d].parent_ref", i), domain.CodeInvalidEpicParent, "parent must be an epic"))
 		}
 	}
 
-	var adjacency map[string][]string
-	for _, relation := range plan.Relations {
-		if relation.Type == domain.RelationTypeBlocks {
-			edges, err := loadBlocksEdges(ctx, query)
-			if err != nil {
-				return nil, err
-			}
-			adjacency = make(map[string][]string, len(edges))
-			for _, edge := range edges {
-				adjacency[edge.source] = append(adjacency[edge.source], edge.target)
-			}
-			break
-		}
+	type resolvedRelation struct {
+		index          int
+		source, target string
+		relType        domain.RelationType
+		bothDB         bool
 	}
-	proposed := make(map[string]bool)
+	resolvedRels := make([]resolvedRelation, 0, len(plan.Relations))
+	dbSourceSet := make(map[string]struct{})
+	var dbSources []string
 	for i, relation := range plan.Relations {
-		source, _, err := resolve(relation.SourceRef, i, fmt.Sprintf("relations[%d].source_ref", i))
-		if err != nil {
-			return nil, err
-		}
-		target, _, err := resolve(relation.TargetRef, i, fmt.Sprintf("relations[%d].target_ref", i))
-		if err != nil {
-			return nil, err
-		}
+		source, srcLocal := resolve(relation.SourceRef, i, fmt.Sprintf("relations[%d].source_ref", i))
+		target, tgtLocal := resolve(relation.TargetRef, i, fmt.Sprintf("relations[%d].target_ref", i))
 		if source == "" || target == "" {
 			continue
 		}
@@ -200,64 +282,168 @@ func validatePlanAgainstStore(ctx context.Context, query Queryer, plan domain.Is
 		if relation.Type == domain.RelationTypeRelatedTo && source > target {
 			source, target = target, source
 		}
-		key := string(relation.Type) + "\x00" + source + "\x00" + target
+		bothDB := !srcLocal && !tgtLocal
+		if bothDB {
+			if _, seen := dbSourceSet[source]; !seen {
+				dbSourceSet[source] = struct{}{}
+				dbSources = append(dbSources, source)
+			}
+		}
+		resolvedRels = append(resolvedRels, resolvedRelation{
+			index: i, source: source, target: target, relType: relation.Type, bothDB: bothDB,
+		})
+	}
+
+	existingRelations := make(map[string]bool)
+	if len(dbSources) > 0 {
+		args := make([]any, len(dbSources))
+		for i, id := range dbSources {
+			args[i] = id
+		}
+		rows, err := query.QueryContext(ctx,
+			`SELECT source_issue_id, target_issue_id, type FROM issue_relations WHERE source_issue_id IN (`+graphPlaceholders(len(dbSources))+`)`,
+			args...,
+		)
+		if err != nil {
+			return nil, nil, err
+		}
+		for rows.Next() {
+			var source, target, relType string
+			if err := rows.Scan(&source, &target, &relType); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			existingRelations[relType+"\x00"+source+"\x00"+target] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		if err := rows.Close(); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	proposed := make(map[string]bool, len(resolvedRels))
+	proposedAdj := make(map[string][]string)
+	for _, rel := range resolvedRels {
+		key := string(rel.relType) + "\x00" + rel.source + "\x00" + rel.target
 		if proposed[key] {
-			details = append(details, planStoreDetail(i, fmt.Sprintf("relations[%d]", i), "DUPLICATE_RELATION", "duplicate relation"))
+			details = append(details, planStoreDetail(rel.index, fmt.Sprintf("relations[%d]", rel.index), "DUPLICATE_RELATION", "duplicate relation"))
 			continue
 		}
 		proposed[key] = true
-		var existing bool
-		if err := query.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM issue_relations
-			WHERE source_issue_id = ? AND target_issue_id = ? AND type = ?)`, source, target, relation.Type).Scan(&existing); err != nil {
-			return nil, err
-		}
-		if existing {
-			details = append(details, planStoreDetail(i, fmt.Sprintf("relations[%d]", i), "DUPLICATE_RELATION", "relation already exists"))
+		if rel.bothDB && existingRelations[key] {
+			details = append(details, planStoreDetail(rel.index, fmt.Sprintf("relations[%d]", rel.index), "DUPLICATE_RELATION", "relation already exists"))
 			continue
 		}
-		if relation.Type == domain.RelationTypeBlocks {
-			if domain.BlocksPathExists(target, source, func(node string) []string { return adjacency[node] }) {
-				details = append(details, planStoreDetail(i, fmt.Sprintf("relations[%d].type", i), domain.CodeBlocksCycle, "blocks relation would create a cycle"))
+		if rel.relType == domain.RelationTypeBlocks {
+			cycle, err := planBlocksPathExists(ctx, query, rel.target, rel.source, proposedAdj)
+			if err != nil {
+				return nil, nil, err
+			}
+			if cycle {
+				details = append(details, planStoreDetail(rel.index, fmt.Sprintf("relations[%d].type", rel.index), domain.CodeBlocksCycle, "blocks relation would create a cycle"))
 				continue
 			}
-			adjacency[source] = append(adjacency[source], target)
+			proposedAdj[rel.source] = append(proposedAdj[rel.source], rel.target)
 		}
 	}
 	for i, decision := range plan.Decisions {
 		if decision.IssueRef == nil {
 			continue
 		}
-		if _, _, err := resolve(*decision.IssueRef, i, fmt.Sprintf("decisions[%d].issue_ref", i)); err != nil {
-			return nil, err
-		}
+		resolve(*decision.IssueRef, i, fmt.Sprintf("decisions[%d].issue_ref", i))
 	}
 	domain.SortDetails(details)
-	return details, nil
+	return details, externalIDs, nil
+}
+
+// planBlocksPathExists checks whether a directed blocks path leads from start
+// to sought across the union of existing DB edges and proposed plan edges.
+// Proposed edges are walked in memory; DB edges are expanded via indexed
+// WITH RECURSIVE CTE queries only when non-local nodes are reached.
+func planBlocksPathExists(ctx context.Context, query Queryer, start, sought string, proposedAdj map[string][]string) (bool, error) {
+	if start == sought {
+		return true, nil
+	}
+	visited := map[string]bool{start: true}
+	dbExpanded := make(map[string]bool)
+	frontier := []string{start}
+
+	for len(frontier) > 0 {
+		var dbSeeds []string
+		nextFrontier := make([]string, 0)
+		for _, node := range frontier {
+			for _, neighbor := range proposedAdj[node] {
+				if neighbor == sought {
+					return true, nil
+				}
+				if !visited[neighbor] {
+					visited[neighbor] = true
+					nextFrontier = append(nextFrontier, neighbor)
+				}
+			}
+			if !strings.HasPrefix(node, "local:") && !dbExpanded[node] {
+				dbExpanded[node] = true
+				dbSeeds = append(dbSeeds, node)
+			}
+		}
+		if len(dbSeeds) > 0 {
+			args := make([]any, len(dbSeeds))
+			for i, id := range dbSeeds {
+				args[i] = id
+			}
+			rows, err := query.QueryContext(ctx, `WITH RECURSIVE reachable(issue_id) AS (
+				SELECT target_issue_id
+				FROM issue_relations
+				WHERE type = 'blocks' AND source_issue_id IN (`+graphPlaceholders(len(dbSeeds))+`)
+				UNION
+				SELECT relation.target_issue_id
+				FROM issue_relations AS relation
+				JOIN reachable ON relation.source_issue_id = reachable.issue_id
+				WHERE relation.type = 'blocks'
+			)
+			SELECT issue_id FROM reachable`, args...)
+			if err != nil {
+				return false, err
+			}
+			for rows.Next() {
+				var reachableID string
+				if err := rows.Scan(&reachableID); err != nil {
+					rows.Close()
+					return false, err
+				}
+				if reachableID == sought {
+					rows.Close()
+					return true, nil
+				}
+				dbExpanded[reachableID] = true
+				if !visited[reachableID] {
+					visited[reachableID] = true
+					if len(proposedAdj[reachableID]) > 0 {
+						nextFrontier = append(nextFrontier, reachableID)
+					}
+				}
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return false, err
+			}
+			if err := rows.Close(); err != nil {
+				return false, err
+			}
+		}
+		frontier = nextFrontier
+	}
+	return false, nil
 }
 
 func planStoreDetail(index int, field, code, message string) domain.Detail {
 	return domain.Detail{EntityIndex: &index, Field: field, Code: code, Message: message}
 }
 
-func loadBlocksEdges(ctx context.Context, query Queryer) ([]struct{ source, target string }, error) {
-	rows, err := query.QueryContext(ctx, `SELECT source_issue_id, target_issue_id FROM issue_relations
-		WHERE type = 'blocks' ORDER BY source_issue_id ASC, target_issue_id ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	edges := make([]struct{ source, target string }, 0)
-	for rows.Next() {
-		var edge struct{ source, target string }
-		if err := rows.Scan(&edge.source, &edge.target); err != nil {
-			return nil, err
-		}
-		edges = append(edges, edge)
-	}
-	return edges, rows.Err()
-}
-
-func applyPlan(ctx context.Context, tx Executor, command ports.ApplyIssuePlanCommand) (ports.ApplyIssuePlanResult, error) {
+func applyPlan(ctx context.Context, tx Executor, command ports.ApplyIssuePlanCommand, externalIDs map[string]string) (ports.ApplyIssuePlanResult, error) {
 	now := command.OccurredAt.UTC()
 	timestamp := formatStorageTime(now)
 	localIDs := make(map[string]string, len(command.Plan.Issues))
@@ -270,12 +456,10 @@ func applyPlan(ctx context.Context, tx Executor, command ports.ApplyIssuePlanCom
 		if id, ok := localIDs[value]; ok {
 			return id, nil
 		}
-		identifier, err := domain.ParseIssueIdentifier(value)
-		if err != nil {
-			return "", err
+		if id, ok := externalIDs[value]; ok {
+			return id, nil
 		}
-		issue, err := loadIssueForMutation(ctx, tx, identifier)
-		return issue.ID, err
+		return "", domain.NewError(domain.CodeStorageCorrupt, "plan reference was not resolved during validation", false)
 	}
 	result := ports.ApplyIssuePlanResult{
 		CreatedIssues: []ports.CreatedPlanIssue{}, CreatedRelations: []domain.IssueRelation{}, CreatedDecisions: []ports.Decision{},

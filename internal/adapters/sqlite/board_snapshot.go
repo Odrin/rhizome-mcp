@@ -28,8 +28,9 @@ type BoardSnapshotRepository struct {
 }
 
 type boardWatermarkConnState struct {
-	dataVersion int64
-	stateDigest string
+	dataVersion   int64
+	writeGen      uint64
+	externalEpoch uint64
 }
 
 // NewBoardSnapshotRepository returns a single-snapshot board and issue-detail
@@ -43,105 +44,35 @@ func NewBoardSnapshotRepository(database *DB) (*BoardSnapshotRepository, error) 
 
 const loadBoardWatermarkQuery = `
 SELECT
-	(SELECT COALESCE(MAX(id), 0) FROM issue_events),
-	(SELECT COUNT(*) FROM issue_events),
-	(SELECT COALESCE(MAX(id), 0) FROM gate_evidence_events),
-	(SELECT COUNT(*) FROM gate_evidence_events),
-	(SELECT COALESCE(MAX(id), 0) FROM workflow_policy_events),
-	(SELECT COUNT(*) FROM workflow_policy_events),
-	(SELECT COUNT(*) FROM issues),
-	(SELECT COALESCE(SUM(CASE WHEN status = 'blocked' THEN 1 ELSE 0 END), 0) FROM issues),
-	(SELECT COALESCE(MAX(version), 0) FROM issues),
-	(SELECT COALESCE(MAX(updated_at), '') FROM issues),
-	(SELECT COALESCE(MAX(archived_at), '') FROM issues),
-	(SELECT COUNT(*) FROM work_attempts),
-	(SELECT COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) FROM work_attempts),
-	(SELECT COALESCE(MAX(started_at), '') FROM work_attempts),
-	(SELECT COALESCE(MAX(last_heartbeat_at), '') FROM work_attempts),
-	(SELECT COALESCE(MAX(finished_at), '') FROM work_attempts),
-	(SELECT COALESCE(MAX(lease_expires_at), '') FROM work_attempts),
-	(SELECT COUNT(*) FROM resource_reservations),
-	(SELECT COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0) FROM resource_reservations),
-	(SELECT COALESCE(MAX(version), 0) FROM resource_reservations),
-	(SELECT COALESCE(MAX(created_at), '') FROM resource_reservations),
-	(SELECT COALESCE(MAX(released_at), '') FROM resource_reservations),
-	(SELECT COUNT(*) FROM review_requests),
-	(SELECT COALESCE(SUM(CASE WHEN status = 'open' THEN 1 ELSE 0 END), 0) FROM review_requests),
-	(SELECT COALESCE(MAX(version), 0) FROM review_requests),
-	(SELECT COALESCE(MAX(created_at), '') FROM review_requests),
-	(SELECT COALESCE(MAX(resolved_at), '') FROM review_requests),
-	(SELECT COUNT(*) FROM issue_relations),
-	(SELECT COALESCE(MAX(created_at), '') FROM issue_relations),
-	(SELECT COUNT(*) FROM issue_labels),
-	(SELECT COUNT(*) FROM gate_evidence),
-	(SELECT COALESCE(MAX(version), 0) FROM gate_evidence),
-	(SELECT COALESCE(MAX(updated_at), '') FROM gate_evidence),
-	(SELECT COUNT(*) FROM workflow_policies),
-	(SELECT COALESCE(MAX(version), 0) FROM workflow_policies),
-	(SELECT COALESCE(MAX(updated_at), '') FROM workflow_policies),
-	(SELECT COUNT(*) FROM review_approvals),
-	(SELECT COUNT(*) FROM attempt_gate_snapshots),
-	(SELECT COUNT(*) FROM work_attempts WHERE status = 'active' AND lease_expires_at > ?),
-	(SELECT COALESCE(MAX(id), '') FROM work_attempts WHERE status = 'active' AND lease_expires_at > ?),
-	(SELECT COALESCE(MIN(lease_expires_at), '') FROM work_attempts WHERE status = 'active' AND lease_expires_at > ?)
+	COUNT(*),
+	COALESCE(MAX(id), ''),
+	COALESCE(MIN(lease_expires_at), '')
+FROM work_attempts
+WHERE status = 'active' AND lease_expires_at > ?
 `
 
 // LoadBoardWatermark computes a board state watermark within a single SQLite
-// read snapshot anchored at now, combining board-visible table watermarks and
-// PRAGMA data_version so external-process writes and clock-only lease
-// expirations are detected without reading the full snapshot.
+// read snapshot anchored at now, combining the DB write generation counter,
+// connection-local PRAGMA data_version, and an indexed active-lease summary so
+// external-process writes and clock-only lease expirations are detected without
+// scanning board-visible tables.
 func (repository *BoardSnapshotRepository) LoadBoardWatermark(ctx context.Context, now time.Time) (string, error) {
 	if repository == nil || repository.db == nil {
 		return "", domain.NewError(domain.CodeStorageConfiguration, "board snapshot database is required", false)
 	}
 	nowText := formatStorageTime(now.UTC())
 	var (
-		issueEventsMaxID, issueEventsCount               int64
-		gateEventsMaxID, gateEventsCount                 int64
-		policyEventsMaxID, policyEventsCount             int64
-		issuesCount, issuesBlocked, issuesMaxVersion     int64
-		issuesMaxUpdatedAt, issuesMaxArchivedAt          string
-		attemptsCount, attemptsActive                    int64
-		attemptsMaxStartedAt, attemptsMaxHeartbeatAt     string
-		attemptsMaxFinishedAt, attemptsMaxLeaseExpiresAt string
-		reservationsCount, reservationsActive            int64
-		reservationsMaxVersion                           int64
-		reservationsMaxCreatedAt, reservationsMaxRelAt   string
-		reviewsCount, reviewsOpen, reviewsMaxVersion     int64
-		reviewsMaxCreatedAt, reviewsMaxResolvedAt        string
-		relationsCount                                   int64
-		relationsMaxCreatedAt                            string
-		labelsCount                                      int64
-		gateEvidenceCount, gateEvidenceMaxVersion        int64
-		gateEvidenceMaxUpdatedAt                         string
-		policiesCount, policiesMaxVersion                int64
-		policiesMaxUpdatedAt                             string
-		reviewApprovalsCount                             int64
-		attemptGateSnapshotsCount                        int64
-		attemptsLiveLeaseCount                           int64
-		attemptsLiveLeaseMaxID                           string
-		attemptsLiveLeaseMinExpiresAt                    string
-		dataVersion                                      int64
-		connKey                                          string
+		attemptsLiveLeaseCount        int64
+		attemptsLiveLeaseMaxID        string
+		attemptsLiveLeaseMinExpiresAt string
+		dataVersion                   int64
+		writeGen                      uint64
+		connKey                       string
 	)
 	if err := repository.db.readSnapshot(ctx, func(ctx context.Context, query Queryer) error {
-		// Query table state first so SQLite opens the WAL read snapshot before
+		// Query active leases first so SQLite opens the WAL read snapshot before
 		// inspecting connection-local PRAGMA data_version within the same snapshot.
-		row := query.QueryRowContext(ctx, loadBoardWatermarkQuery, nowText, nowText, nowText)
-		if err := row.Scan(
-			&issueEventsMaxID, &issueEventsCount,
-			&gateEventsMaxID, &gateEventsCount,
-			&policyEventsMaxID, &policyEventsCount,
-			&issuesCount, &issuesBlocked, &issuesMaxVersion, &issuesMaxUpdatedAt, &issuesMaxArchivedAt,
-			&attemptsCount, &attemptsActive, &attemptsMaxStartedAt, &attemptsMaxHeartbeatAt, &attemptsMaxFinishedAt, &attemptsMaxLeaseExpiresAt,
-			&reservationsCount, &reservationsActive, &reservationsMaxVersion, &reservationsMaxCreatedAt, &reservationsMaxRelAt,
-			&reviewsCount, &reviewsOpen, &reviewsMaxVersion, &reviewsMaxCreatedAt, &reviewsMaxResolvedAt,
-			&relationsCount, &relationsMaxCreatedAt,
-			&labelsCount,
-			&gateEvidenceCount, &gateEvidenceMaxVersion, &gateEvidenceMaxUpdatedAt,
-			&policiesCount, &policiesMaxVersion, &policiesMaxUpdatedAt,
-			&reviewApprovalsCount,
-			&attemptGateSnapshotsCount,
+		if err := query.QueryRowContext(ctx, loadBoardWatermarkQuery, nowText).Scan(
 			&attemptsLiveLeaseCount,
 			&attemptsLiveLeaseMaxID,
 			&attemptsLiveLeaseMinExpiresAt,
@@ -151,6 +82,7 @@ func (repository *BoardSnapshotRepository) LoadBoardWatermark(ctx context.Contex
 		if err := query.QueryRowContext(ctx, "PRAGMA data_version").Scan(&dataVersion); err != nil {
 			return err
 		}
+		writeGen = repository.db.WriteGeneration()
 		if conn, ok := query.(*sql.Conn); ok {
 			_ = conn.Raw(func(driverConn any) error {
 				connKey = fmt.Sprintf("%T:%p", driverConn, driverConn)
@@ -162,29 +94,11 @@ func (repository *BoardSnapshotRepository) LoadBoardWatermark(ctx context.Contex
 		return "", err
 	}
 
-	stateLine := fmt.Sprintf(
-		"ie=%d/%d|ge=%d/%d|pe=%d/%d|i=%d/%d/%d/%s/%s|a=%d/%d/%s/%s/%s/%s|r=%d/%d/%d/%s/%s|rv=%d/%d/%d/%s/%s|rel=%d/%s|lbl=%d|gev=%d/%d/%s|pol=%d/%d/%s|rva=%d|ags=%d|alive=%d/%s/%s",
-		issueEventsMaxID, issueEventsCount,
-		gateEventsMaxID, gateEventsCount,
-		policyEventsMaxID, policyEventsCount,
-		issuesCount, issuesBlocked, issuesMaxVersion, issuesMaxUpdatedAt, issuesMaxArchivedAt,
-		attemptsCount, attemptsActive, attemptsMaxStartedAt, attemptsMaxHeartbeatAt, attemptsMaxFinishedAt, attemptsMaxLeaseExpiresAt,
-		reservationsCount, reservationsActive, reservationsMaxVersion, reservationsMaxCreatedAt, reservationsMaxRelAt,
-		reviewsCount, reviewsOpen, reviewsMaxVersion, reviewsMaxCreatedAt, reviewsMaxResolvedAt,
-		relationsCount, relationsMaxCreatedAt,
-		labelsCount,
-		gateEvidenceCount, gateEvidenceMaxVersion, gateEvidenceMaxUpdatedAt,
-		policiesCount, policiesMaxVersion, policiesMaxUpdatedAt,
-		reviewApprovalsCount,
-		attemptGateSnapshotsCount,
-		attemptsLiveLeaseCount, attemptsLiveLeaseMaxID, attemptsLiveLeaseMinExpiresAt,
-	)
-	stateSum := sha256.Sum256([]byte(stateLine))
-	stateDigest := hex.EncodeToString(stateSum[:])
-	return repository.resolveBoardWatermark(connKey, dataVersion, stateDigest), nil
+	aliveDigest := fmt.Sprintf("%d/%s/%s", attemptsLiveLeaseCount, attemptsLiveLeaseMaxID, attemptsLiveLeaseMinExpiresAt)
+	return repository.resolveBoardWatermark(connKey, dataVersion, writeGen, aliveDigest), nil
 }
 
-func (repository *BoardSnapshotRepository) resolveBoardWatermark(connKey string, dataVersion int64, stateDigest string) string {
+func (repository *BoardSnapshotRepository) resolveBoardWatermark(connKey string, dataVersion int64, writeGen uint64, aliveDigest string) string {
 	repository.watermarkMu.Lock()
 	defer repository.watermarkMu.Unlock()
 
@@ -193,16 +107,17 @@ func (repository *BoardSnapshotRepository) resolveBoardWatermark(connKey string,
 	}
 	if connKey != "" {
 		if prev, known := repository.watermarkByConn[connKey]; known {
-			if dataVersion != prev.dataVersion && stateDigest == prev.stateDigest {
+			if dataVersion != prev.dataVersion && writeGen == prev.writeGen && prev.externalEpoch == repository.externalEpoch {
 				repository.externalEpoch++
 			}
 		}
 		repository.watermarkByConn[connKey] = boardWatermarkConnState{
-			dataVersion: dataVersion,
-			stateDigest: stateDigest,
+			dataVersion:   dataVersion,
+			writeGen:      writeGen,
+			externalEpoch: repository.externalEpoch,
 		}
 	}
-	combined := fmt.Sprintf("%s|ext:%d", stateDigest, repository.externalEpoch)
+	combined := fmt.Sprintf("gen=%d|ext=%d|alive=%s", writeGen, repository.externalEpoch, aliveDigest)
 	sum := sha256.Sum256([]byte(combined))
 	return hex.EncodeToString(sum[:])
 }
@@ -349,11 +264,11 @@ func (repository *BoardSnapshotRepository) LoadIssueDetailSnapshot(ctx context.C
 }
 
 func loadBoardBlockedIssues(ctx context.Context, query Queryer, now time.Time) ([]domain.IssueProjection, bool, error) {
-	statement := issueListProjectionSelect(now) +
-		` WHERE archived_at IS NULL AND (` + issueBlockedSQL + `) = 1
+	statement := buildIssueProjectionCTE(issueProjectionBaseColumns, ` WHERE issues.archived_at IS NULL`) +
+		` WHERE ` + projectedBlockedExpr + ` = 1
 		ORDER BY priority_rank DESC, is_claimable DESC, sequence_no ASC
 		LIMIT ?`
-	rows, err := query.QueryContext(ctx, statement, domain.MaxBoardCollectionLimit+1)
+	rows, err := query.QueryContext(ctx, statement, formatStorageTime(now.UTC()), domain.MaxBoardCollectionLimit+1)
 	if err != nil {
 		return nil, false, err
 	}
@@ -471,25 +386,114 @@ func loadAttemptGatesSnapshot(ctx context.Context, query Queryer, activeAttempts
 	}
 
 	summariesByIssueID := make(map[string]domain.WorkContextGateSummary, len(uniqueIssueIDs))
-	for _, issueID := range uniqueIssueIDs {
-		issue, ok := issuesByID[issueID]
-		if !ok {
+	attemptIDs := make([]string, 0, len(activeAttempts))
+	seenAttempts := make(map[string]struct{}, len(activeAttempts))
+	for _, attempt := range activeAttempts {
+		if _, ok := issuesByID[attempt.IssueID]; !ok {
 			return nil, domain.NewError(domain.CodeIssueNotFound, "issue not found", false)
 		}
-		summary, err := buildWorkContextGateSummary(ctx, query, issueID, issue, now)
+		if _, exists := seenAttempts[attempt.AttemptID]; !exists {
+			seenAttempts[attempt.AttemptID] = struct{}{}
+			attemptIDs = append(attemptIDs, attempt.AttemptID)
+		}
+	}
+
+	evidenceKeysByAttempt, err := loadAttemptEvidenceKeysBatch(ctx, query, attemptIDs)
+	if err != nil {
+		return nil, err
+	}
+	approvalPurposesByIssue, err := loadIssueReviewApprovalPurposesBatch(ctx, query, uniqueIssueIDs)
+	if err != nil {
+		return nil, err
+	}
+	snapshotsByAttempt, err := loadAttemptGateSnapshotsBatch(ctx, query, attemptIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	var missingSnapshotIssueIDs []string
+	seenMissingIssues := make(map[string]struct{})
+	for _, attempt := range activeAttempts {
+		if _, hasSnapshot := snapshotsByAttempt[attempt.AttemptID]; !hasSnapshot {
+			if _, exists := seenMissingIssues[attempt.IssueID]; !exists {
+				seenMissingIssues[attempt.IssueID] = struct{}{}
+				missingSnapshotIssueIDs = append(missingSnapshotIssueIDs, attempt.IssueID)
+			}
+		}
+	}
+
+	var livePolicies []domain.WorkflowPolicy
+	labelsByIssueID := make(map[string][]string, len(missingSnapshotIssueIDs))
+	if len(missingSnapshotIssueIDs) > 0 {
+		labelArgs := make([]any, len(missingSnapshotIssueIDs))
+		for index, issueID := range missingSnapshotIssueIDs {
+			labelArgs[index] = issueID
+		}
+		labelRows, err := query.QueryContext(ctx, `SELECT issue_labels.issue_id, labels.name
+			FROM issue_labels JOIN labels ON labels.id = issue_labels.label_id
+			WHERE issue_labels.issue_id IN (`+graphPlaceholders(len(missingSnapshotIssueIDs))+`)
+			ORDER BY issue_labels.issue_id ASC, labels.name COLLATE NOCASE ASC, labels.id ASC`, labelArgs...)
 		if err != nil {
 			return nil, err
 		}
-		summariesByIssueID[issueID] = summary
+		for labelRows.Next() {
+			var issueID, labelName string
+			if err := labelRows.Scan(&issueID, &labelName); err != nil {
+				labelRows.Close()
+				return nil, err
+			}
+			labelsByIssueID[issueID] = append(labelsByIssueID[issueID], labelName)
+		}
+		if err := labelRows.Err(); err != nil {
+			labelRows.Close()
+			return nil, err
+		}
+		if err := labelRows.Close(); err != nil {
+			return nil, err
+		}
+		livePolicies, err = loadActiveWorkflowPolicies(ctx, query)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	attemptGates := make([]domain.AttemptGateProgress, 0, len(activeAttempts))
 	for _, attempt := range activeAttempts {
+		issue := issuesByID[attempt.IssueID]
+		attemptKeys := evidenceKeysByAttempt[attempt.AttemptID]
+		if attemptKeys == nil {
+			attemptKeys = map[string]bool{}
+		}
+		approvalPurposes := approvalPurposesByIssue[attempt.IssueID]
+		if approvalPurposes == nil {
+			approvalPurposes = map[string]bool{}
+		}
+		evidence := domain.GateEvidence{
+			AcceptanceCriteriaBlank: acceptanceCriteriaBlank(issue.AcceptanceCriteria),
+			AttemptEvidenceKeys:     attemptKeys,
+			ReviewApprovalPurposes:  approvalPurposes,
+		}
+		var (
+			requirements []domain.PolicyRequirement
+			fingerprint  *string
+		)
+		if snapshot, hasSnapshot := snapshotsByAttempt[attempt.AttemptID]; hasSnapshot {
+			fp := snapshot.Fingerprint
+			fingerprint = &fp
+			requirements = snapshot.Requirements
+		} else {
+			requirements = domain.MatchWorkflowPolicies(livePolicies, issue.Type, labelsByIssueID[attempt.IssueID])
+		}
+		summary, err := assembleWorkContextGateSummary(domain.EnforcementPointCompleteWorkToDone, requirements, fingerprint, evidence)
+		if err != nil {
+			return nil, err
+		}
+		summariesByIssueID[attempt.IssueID] = summary
 		attemptGates = append(attemptGates, domain.AttemptGateProgress{
 			AttemptID:      attempt.AttemptID,
 			IssueID:        attempt.IssueID,
 			IssueDisplayID: attempt.IssueDisplayID,
-			Gates:          cloneWorkContextGateSummary(summariesByIssueID[attempt.IssueID]),
+			Gates:          cloneWorkContextGateSummary(summary),
 		})
 	}
 	return attemptGates, nil
@@ -623,7 +627,7 @@ func loadBoardPlanningGraphSnapshot(ctx context.Context, query Queryer, now time
 	if err := loadSelectedGraph(ctx, query, ports.LoadGraphCommand{
 		Now:       now,
 		Traversal: &traversal,
-	}, graphProjectionSQL(now), &snapshot); err != nil {
+	}, &snapshot); err != nil {
 		return domain.GraphResult{}, err
 	}
 	if snapshot.SelectedResult != nil {
@@ -670,7 +674,7 @@ func loadIssueDetailGraphSnapshot(ctx context.Context, query Queryer, issue doma
 	if err := loadSelectedGraph(ctx, query, ports.LoadGraphCommand{
 		Now:       now,
 		Traversal: &traversal,
-	}, graphProjectionSQL(now), &snapshot); err != nil {
+	}, &snapshot); err != nil {
 		return domain.GraphResult{}, err
 	}
 	if snapshot.SelectedResult != nil {

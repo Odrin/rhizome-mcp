@@ -443,3 +443,65 @@ func TestBlocksPathExistsAgainstDomainFunction(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanValidationDetectsInterleavedDBAndProposedCycles(t *testing.T) {
+	service, db, now := openIssueService(t)
+	ctx := context.Background()
+	issueA, err := service.CreateIssue(ctx, domain.CreateIssueInput{Type: domain.TypeTask, Title: "A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issueB, err := service.CreateIssue(ctx, domain.CreateIssueInput{Type: domain.TypeTask, Title: "B"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issueC, err := service.CreateIssue(ctx, domain.CreateIssueInput{Type: domain.TypeTask, Title: "C"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issueD, err := service.CreateIssue(ctx, domain.CreateIssueInput{Type: domain.TypeTask, Title: "D"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relRepo, err := sqlite.NewRelationRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := clock.NewFakeClock(now)
+	gen, err := ids.NewGenerator(source, rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relSvc, err := application.NewRelationService(relRepo, source, gen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, edge := range [][2]string{{issueA.ID, issueB.ID}, {issueC.ID, issueD.ID}} {
+		if _, err := relSvc.ManageIssueRelation(ctx, domain.ManageIssueRelationInput{
+			Action: domain.RelationActionAdd, SourceIssueID: edge[0], TargetIssueID: edge[1], RelationType: domain.RelationTypeBlocks,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	planRepo, err := sqlite.NewPlanningRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := domain.IssuePlan{
+		Issues: []domain.PlannedIssue{{Ref: "local-mid", Type: domain.TypeTask, Title: "Local Mid", Status: domain.StatusReady, Priority: domain.PriorityMedium}},
+		Relations: []domain.PlannedRelation{
+			{SourceRef: issueB.ID, TargetRef: "local-mid", Type: domain.RelationTypeBlocks},
+			{SourceRef: "local-mid", TargetRef: issueC.ID, Type: domain.RelationTypeBlocks},
+			// Closes interleaved cycle: A -> B (DB) -> local-mid (plan) -> C (plan) -> D (DB) -> A (plan)
+			{SourceRef: issueD.ID, TargetRef: issueA.ID, Type: domain.RelationTypeBlocks},
+		},
+	}
+	details, err := planRepo.ValidateIssuePlan(ctx, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(details) != 1 || details[0].Code != domain.CodeBlocksCycle || details[0].EntityIndex == nil || *details[0].EntityIndex != 2 {
+		t.Fatalf("interleaved cycle validation details = %#v, want single BLOCKS_CYCLE at index 2", details)
+	}
+}

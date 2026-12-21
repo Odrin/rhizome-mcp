@@ -1150,3 +1150,187 @@ func TestIssueDetailSnapshotEffectiveStatusAcrossLifecycleStates(t *testing.T) {
 		assertStatus(t, detail, domain.EffectiveStatusDone)
 	})
 }
+
+func BenchmarkLoadBoardWatermark(b *testing.B) {
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, filepath.Join(b.TempDir(), "wm.db"), sqlite.Options{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close(ctx)
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	if _, err := migrations.Migrate(ctx, db, clock.NewFakeClock(now)); err != nil {
+		b.Fatal(err)
+	}
+	ts := sqlite.FormatStorageTime(now)
+	leaseExp := sqlite.FormatStorageTime(now.Add(time.Hour))
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		for i := 1; i <= 500; i++ {
+			issueID := fmt.Sprintf("01ARZ3NDEKTSV4RRFFQ61%05d", i)
+			status := "ready"
+			var blockedReason any
+			if i%5 == 0 {
+				status = "blocked"
+				blockedReason = "waiting"
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO issues(id, sequence_no, type, title, status, priority, blocked_reason, version, created_at, updated_at)
+				VALUES (?, ?, 'task', 'bench', ?, 'medium', ?, 1, ?, ?)`, issueID, i, status, blockedReason, ts, ts); err != nil {
+				return err
+			}
+			if i <= 20 {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at)
+					VALUES (?, ?, 'work', 'active', 1, 0, X'01', ?, ?, ?)`, fmt.Sprintf("01ARZ3NDEKTSV4RRFFQ62%05d", i), issueID, leaseExp, ts, ts); err != nil {
+					return err
+				}
+			}
+		}
+		for i := 1; i <= 2000; i++ {
+			issueID := fmt.Sprintf("01ARZ3NDEKTSV4RRFFQ61%05d", (i%500)+1)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO issue_events(issue_id, event_type, payload, created_at, source)
+				VALUES (?, 'issue_updated', '{}', ?, 'issue')`, issueID, ts); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		b.Fatal(err)
+	}
+	repo, err := sqlite.NewBoardSnapshotRepository(db)
+	if err != nil {
+		b.Fatal(err)
+	}
+	// Warm up conn state before timing.
+	if _, err := repo.LoadBoardWatermark(ctx, now); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := repo.LoadBoardWatermark(ctx, now); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestBoardSnapshotWatermarkMultipleConnsNoDoubleBump(t *testing.T) {
+	_, dbPath, _, fakeClock, _ := openBoardSnapshotFixture(t)
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, dbPath, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close(ctx)
+	repo, err := sqlite.NewBoardSnapshotRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w0, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 6 {
+		got, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
+		if err != nil || got != w0 {
+			t.Fatalf("stable read %d = %q, want %q (err=%v)", i, got, w0, err)
+		}
+	}
+	extDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer extDB.Close()
+	if _, err := extDB.ExecContext(ctx, `UPDATE projects SET name = 'external-update'`); err != nil {
+		t.Fatal(err)
+	}
+	w1, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
+	if err != nil || w1 == w0 {
+		t.Fatalf("after external update watermark = %q, want != %q (err=%v)", w1, w0, err)
+	}
+	for i := range 6 {
+		got, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
+		if err != nil || got != w1 {
+			t.Fatalf("post-external read %d = %q, want stable %q (err=%v)", i, got, w1, err)
+		}
+	}
+}
+
+func TestBoardSnapshotBatchedAttemptGatesParity(t *testing.T) {
+	db, _, _, fakeClock, bundle := openBoardSnapshotFixture(t)
+	ctx := context.Background()
+	ac := "done criteria"
+	if _, err := bundle.WorkflowPolicyService.CreatePolicy(ctx, domain.WorkflowPolicyInput{
+		Selector: domain.PolicySelectorInput{IssueTypes: []domain.Type{domain.TypeTask}},
+		Requirements: []domain.PolicyRequirementInput{
+			{Key: "tests", Kind: domain.RequirementKindAttemptEvidence, EvidenceKey: "tests"},
+			{Key: "sec", Kind: domain.RequirementKindReviewApproval, Purpose: "security"},
+		},
+	}, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	issueIDs := make([]string, 0, 12)
+	for i := range 12 {
+		created, err := bundle.IssueService.CreateIssue(ctx, domain.CreateIssueInput{
+			Type: domain.TypeTask, Title: fmt.Sprintf("Batched gate %d", i),
+			AcceptanceCriteria: &ac, Status: domain.StatusReady, Priority: domain.PriorityMedium,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 11 {
+			// Insert an active attempt directly with no frozen snapshot to exercise batched live-policy fallback.
+			if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+				ts := sqlite.FormatStorageTime(fakeClock.Now())
+				exp := sqlite.FormatStorageTime(fakeClock.Now().Add(time.Hour))
+				_, err := tx.ExecContext(ctx, `INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at)
+					VALUES ('01ARZ3NDEKTSV4RRFFQ69G5G99', ?, 'work', 'active', 1, 0, X'99', ?, ?, ?)`, created.ID, exp, ts, ts)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			issueIDs = append(issueIDs, created.ID)
+			continue
+		}
+		claim, err := bundle.AttemptService.ClaimIssue(ctx, domain.ClaimIssueInput{IssueID: created.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 0 {
+			if _, err := bundle.AttemptService.SubmitGateEvidence(ctx, domain.SubmitGateEvidenceInput{
+				AttemptID: claim.Attempt.ID, LeaseToken: claim.LeaseToken, Key: "tests",
+				Result: domain.EvidenceResultSatisfied, Summary: "ok",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		issueIDs = append(issueIDs, created.ID)
+	}
+
+	board, err := bundle.BoardService.GetBoard(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(board.AttemptGates) != 12 {
+		t.Fatalf("len(AttemptGates) = %d, want 12", len(board.AttemptGates))
+	}
+	workCtxRepo, err := sqlite.NewWorkContextRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatesByIssue := make(map[string]domain.WorkContextGateSummary, len(board.AttemptGates))
+	for _, entry := range board.AttemptGates {
+		gatesByIssue[entry.IssueID] = entry.Gates
+	}
+	for _, issueID := range issueIDs {
+		wc, err := workCtxRepo.GetWorkContext(ctx, ports.GetWorkContextCommand{
+			Input: domain.GetWorkContextInput{IssueID: issueID},
+			Now:   fakeClock.Now(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := gatesByIssue[issueID]
+		if !reflect.DeepEqual(got, wc.Gates) {
+			t.Fatalf("issue %s board gates = %#v, want work context gates %#v", issueID, got, wc.Gates)
+		}
+	}
+}

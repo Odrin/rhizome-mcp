@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"rhizome-mcp/internal/domain"
@@ -57,12 +58,22 @@ type DB struct {
 	retry           retryPolicy
 	path            string
 	writerAdmission chan struct{}
+	writeGen        atomic.Uint64
 	mu              sync.Mutex
 	closed          bool
 	active          int
 	closeDone       chan struct{}
 	closeIdle       chan struct{}
 	closeErr        error
+}
+
+// WriteGeneration returns the monotonic count of write transactions committed
+// through this DB handle.
+func (db *DB) WriteGeneration() uint64 {
+	if db == nil {
+		return 0
+	}
+	return db.writeGen.Load()
 }
 
 // Open opens path, configures every pooled connection, and verifies the
