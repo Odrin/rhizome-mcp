@@ -16,3 +16,14 @@ func SetBoardSnapshotAfterFirstReadHookForTest(repository *BoardSnapshotReposito
 func SetPoolMaxOpenConnsForTest(db *DB, maxOpenConns int) {
 	db.pool.SetMaxOpenConns(maxOpenConns)
 }
+
+// ResetWatermarkConnForTest closes and clears the dedicated watermark
+// connection so tests can verify fresh-connection watermark continuity.
+func ResetWatermarkConnForTest(db *DB) {
+	db.watermarkMu.Lock()
+	defer db.watermarkMu.Unlock()
+	if db.watermarkConn != nil {
+		_ = db.watermarkConn.Close()
+		db.watermarkConn = nil
+	}
+}

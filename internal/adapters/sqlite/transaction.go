@@ -201,6 +201,78 @@ func (db *DB) readSnapshot(ctx context.Context, fn func(context.Context, Queryer
 	return nil
 }
 
+// readWatermarkSnapshot executes fn inside a short deferred read transaction on
+// the DB's dedicated read-only watermark connection so PRAGMA data_version
+// maintains a continuous external-writer signal across db.pool rotation without
+// occupying a pool slot or holding an idle transaction between calls.
+func (db *DB) readWatermarkSnapshot(ctx context.Context, fn func(context.Context, Queryer, uint64) error) (retErr error) {
+	if db == nil || db.pool == nil {
+		return errors.New("SQLite database must not be nil")
+	}
+	if fn == nil {
+		return errors.New("SQLite read callback must not be nil")
+	}
+	if ctx == nil {
+		return errors.New("context must not be nil")
+	}
+	if err := db.beginOperation(ctx); err != nil {
+		return err
+	}
+	defer db.endOperation()
+
+	db.watermarkMu.Lock()
+	defer db.watermarkMu.Unlock()
+
+	if db.watermarkPool == nil {
+		pool, err := sql.Open(driverName, watermarkDataSourceName(db.path))
+		if err != nil {
+			return TranslateError(err)
+		}
+		pool.SetMaxOpenConns(1)
+		pool.SetMaxIdleConns(1)
+		pool.SetConnMaxLifetime(0)
+		pool.SetConnMaxIdleTime(0)
+		db.watermarkPool = pool
+	}
+	if db.watermarkConn == nil {
+		conn, err := db.watermarkPool.Conn(ctx)
+		if err != nil {
+			return TranslateError(err)
+		}
+		if db.watermarkConnOpened {
+			db.watermarkConnEpoch++
+		}
+		db.watermarkConnOpened = true
+		db.watermarkConn = conn
+	}
+	conn := db.watermarkConn
+	epoch := db.watermarkConnEpoch
+	dropConn := func() {
+		if db.watermarkConn != nil {
+			_ = db.watermarkConn.Close()
+			db.watermarkConn = nil
+		}
+	}
+
+	if _, err := conn.ExecContext(ctx, "BEGIN DEFERRED"); err != nil {
+		dropConn()
+		return TranslateError(err)
+	}
+	parent, _ := ctx.Value(readContextKey{}).(*readScope)
+	scope := &readScope{db: db, parent: parent}
+	scope.active.Store(true)
+	callbackErr := func() error {
+		defer scope.active.Store(false)
+		return fn(context.WithValue(ctx, readContextKey{}, scope), conn, epoch)
+	}()
+	rollbackErr := rollback(ctx, conn)
+	if callbackErr != nil || rollbackErr != nil {
+		dropConn()
+		return TranslateError(errors.Join(callbackErr, rollbackErr))
+	}
+	return nil
+}
+
 func (db *DB) writeOnce(ctx context.Context, fn func(context.Context, Executor) error) (retErr error) {
 	if err := ctx.Err(); err != nil {
 		return err

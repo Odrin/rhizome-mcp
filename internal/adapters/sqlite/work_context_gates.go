@@ -123,31 +123,38 @@ func loadAttemptEvidenceKeysBatch(ctx context.Context, query Queryer, attemptIDs
 	if len(attemptIDs) == 0 {
 		return result, nil
 	}
-	args := make([]any, len(attemptIDs))
-	for index, id := range attemptIDs {
-		args[index] = id
-	}
-	rows, err := query.QueryContext(ctx,
-		`SELECT attempt_id, key FROM gate_evidence WHERE attempt_id IN (`+graphPlaceholders(len(attemptIDs))+`)`,
-		args...,
-	)
+	err := forEachSQLiteChunk(attemptIDs, func(chunk []string) error {
+		args := make([]any, len(chunk))
+		for index, id := range chunk {
+			args[index] = id
+		}
+		rows, err := query.QueryContext(ctx,
+			`SELECT attempt_id, key FROM gate_evidence WHERE attempt_id IN (`+graphPlaceholders(len(chunk))+`)`,
+			args...,
+		)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var attemptID, key string
+			if err := rows.Scan(&attemptID, &key); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			keys := result[attemptID]
+			if keys == nil {
+				keys = make(map[string]bool)
+				result[attemptID] = keys
+			}
+			keys[key] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		return rows.Close()
+	})
 	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var attemptID, key string
-		if err := rows.Scan(&attemptID, &key); err != nil {
-			return nil, err
-		}
-		keys := result[attemptID]
-		if keys == nil {
-			keys = make(map[string]bool)
-			result[attemptID] = keys
-		}
-		keys[key] = true
-	}
-	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -158,56 +165,68 @@ func loadAttemptGateSnapshotsBatch(ctx context.Context, query Queryer, attemptID
 	if len(attemptIDs) == 0 {
 		return result, nil
 	}
-	args := make([]any, len(attemptIDs))
-	for index, id := range attemptIDs {
-		args[index] = id
-	}
-	rows, err := query.QueryContext(ctx,
-		`SELECT attempt_id, requirements_json, source_policies_json, fingerprint, issue_version, created_at
-		FROM attempt_gate_snapshots WHERE attempt_id IN (`+graphPlaceholders(len(attemptIDs))+`)`,
-		args...,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var attemptID, requirementsJSON, sourcePoliciesJSON, fingerprint, createdAt string
-		var issueVersion int64
-		if err := rows.Scan(&attemptID, &requirementsJSON, &sourcePoliciesJSON, &fingerprint, &issueVersion, &createdAt); err != nil {
-			return nil, err
+	err := forEachSQLiteChunk(attemptIDs, func(chunk []string) error {
+		args := make([]any, len(chunk))
+		for index, id := range chunk {
+			args[index] = id
 		}
-		var requirementsDecoded []snapshotRequirementJSON
-		if err := json.Unmarshal([]byte(requirementsJSON), &requirementsDecoded); err != nil {
-			return nil, workflowPolicyCorruptField(err, "requirements_json", "INVALID_JSON")
+		rows, err := query.QueryContext(ctx,
+			`SELECT attempt_id, requirements_json, source_policies_json, fingerprint, issue_version, created_at
+			FROM attempt_gate_snapshots WHERE attempt_id IN (`+graphPlaceholders(len(chunk))+`)`,
+			args...,
+		)
+		if err != nil {
+			return err
 		}
-		requirements := make([]domain.PolicyRequirement, len(requirementsDecoded))
-		for index, item := range requirementsDecoded {
-			requirements[index] = domain.PolicyRequirement{
-				PolicyID: item.PolicyIDValue, Key: item.Key, Kind: domain.RequirementKind(item.Kind),
-				Field: item.Field, EvidenceKey: item.EvidenceKey, Purpose: item.Purpose, AllowNotApplicable: item.AllowNotApplicable,
+		for rows.Next() {
+			var attemptID, requirementsJSON, sourcePoliciesJSON, fingerprint, createdAt string
+			var issueVersion int64
+			if err := rows.Scan(&attemptID, &requirementsJSON, &sourcePoliciesJSON, &fingerprint, &issueVersion, &createdAt); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			var requirementsDecoded []snapshotRequirementJSON
+			if err := json.Unmarshal([]byte(requirementsJSON), &requirementsDecoded); err != nil {
+				_ = rows.Close()
+				return workflowPolicyCorruptField(err, "requirements_json", "INVALID_JSON")
+			}
+			requirements := make([]domain.PolicyRequirement, len(requirementsDecoded))
+			for index, item := range requirementsDecoded {
+				requirements[index] = domain.PolicyRequirement{
+					PolicyID: item.PolicyIDValue, Key: item.Key, Kind: domain.RequirementKind(item.Kind),
+					Field: item.Field, EvidenceKey: item.EvidenceKey, Purpose: item.Purpose, AllowNotApplicable: item.AllowNotApplicable,
+				}
+			}
+			var sourcePolicies []domain.SourcePolicyRef
+			if err := json.Unmarshal([]byte(sourcePoliciesJSON), &sourcePolicies); err != nil {
+				_ = rows.Close()
+				return workflowPolicyCorruptField(err, "source_policies_json", "INVALID_JSON")
+			}
+			if len(fingerprint) != 64 {
+				_ = rows.Close()
+				return workflowPolicyCorruptField(nil, "fingerprint", "INVALID_VALUE")
+			}
+			if issueVersion < 1 {
+				_ = rows.Close()
+				return workflowPolicyCorruptField(nil, "issue_version", "INVALID_VALUE")
+			}
+			created, err := parseIssueTimestamp("created_at", createdAt)
+			if err != nil {
+				_ = rows.Close()
+				return err
+			}
+			result[attemptID] = domain.GateSnapshot{
+				Requirements: requirements, SourcePolicies: sourcePolicies, Fingerprint: fingerprint,
+				IssueVersion: issueVersion, CreatedAt: created,
 			}
 		}
-		var sourcePolicies []domain.SourcePolicyRef
-		if err := json.Unmarshal([]byte(sourcePoliciesJSON), &sourcePolicies); err != nil {
-			return nil, workflowPolicyCorruptField(err, "source_policies_json", "INVALID_JSON")
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
 		}
-		if len(fingerprint) != 64 {
-			return nil, workflowPolicyCorruptField(nil, "fingerprint", "INVALID_VALUE")
-		}
-		if issueVersion < 1 {
-			return nil, workflowPolicyCorruptField(nil, "issue_version", "INVALID_VALUE")
-		}
-		created, err := parseIssueTimestamp("created_at", createdAt)
-		if err != nil {
-			return nil, err
-		}
-		result[attemptID] = domain.GateSnapshot{
-			Requirements: requirements, SourcePolicies: sourcePolicies, Fingerprint: fingerprint,
-			IssueVersion: issueVersion, CreatedAt: created,
-		}
-	}
-	if err := rows.Err(); err != nil {
+		return rows.Close()
+	})
+	if err != nil {
 		return nil, err
 	}
 	return result, nil

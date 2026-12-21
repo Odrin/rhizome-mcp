@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"rhizome-mcp/internal/domain"
@@ -21,16 +20,6 @@ import (
 type BoardSnapshotRepository struct {
 	db                    *DB
 	afterFirstReadForTest func()
-
-	watermarkMu     sync.Mutex
-	watermarkByConn map[string]boardWatermarkConnState
-	externalEpoch   uint64
-}
-
-type boardWatermarkConnState struct {
-	dataVersion   int64
-	writeGen      uint64
-	externalEpoch uint64
 }
 
 // NewBoardSnapshotRepository returns a single-snapshot board and issue-detail
@@ -53,9 +42,10 @@ WHERE status = 'active' AND lease_expires_at > ?
 
 // LoadBoardWatermark computes a board state watermark within a single SQLite
 // read snapshot anchored at now, combining the DB write generation counter,
-// connection-local PRAGMA data_version, and an indexed active-lease summary so
-// external-process writes and clock-only lease expirations are detected without
-// scanning board-visible tables.
+// the dedicated watermark connection's PRAGMA data_version, and an indexed
+// active-lease summary so external-process writes across pooled connections
+// and clock-only lease expirations are detected without scanning board-visible
+// tables.
 func (repository *BoardSnapshotRepository) LoadBoardWatermark(ctx context.Context, now time.Time) (string, error) {
 	if repository == nil || repository.db == nil {
 		return "", domain.NewError(domain.CodeStorageConfiguration, "board snapshot database is required", false)
@@ -67,11 +57,11 @@ func (repository *BoardSnapshotRepository) LoadBoardWatermark(ctx context.Contex
 		attemptsLiveLeaseMinExpiresAt string
 		dataVersion                   int64
 		writeGen                      uint64
-		connKey                       string
+		connEpoch                     uint64
 	)
-	if err := repository.db.readSnapshot(ctx, func(ctx context.Context, query Queryer) error {
+	if err := repository.db.readWatermarkSnapshot(ctx, func(ctx context.Context, query Queryer, epoch uint64) error {
 		// Query active leases first so SQLite opens the WAL read snapshot before
-		// inspecting connection-local PRAGMA data_version within the same snapshot.
+		// inspecting PRAGMA data_version within the same snapshot.
 		if err := query.QueryRowContext(ctx, loadBoardWatermarkQuery, nowText).Scan(
 			&attemptsLiveLeaseCount,
 			&attemptsLiveLeaseMaxID,
@@ -83,43 +73,23 @@ func (repository *BoardSnapshotRepository) LoadBoardWatermark(ctx context.Contex
 			return err
 		}
 		writeGen = repository.db.WriteGeneration()
-		if conn, ok := query.(*sql.Conn); ok {
-			_ = conn.Raw(func(driverConn any) error {
-				connKey = fmt.Sprintf("%T:%p", driverConn, driverConn)
-				return nil
-			})
-		}
+		connEpoch = epoch
 		return nil
 	}); err != nil {
 		return "", err
 	}
 
-	aliveDigest := fmt.Sprintf("%d/%s/%s", attemptsLiveLeaseCount, attemptsLiveLeaseMaxID, attemptsLiveLeaseMinExpiresAt)
-	return repository.resolveBoardWatermark(connKey, dataVersion, writeGen, aliveDigest), nil
-}
-
-func (repository *BoardSnapshotRepository) resolveBoardWatermark(connKey string, dataVersion int64, writeGen uint64, aliveDigest string) string {
-	repository.watermarkMu.Lock()
-	defer repository.watermarkMu.Unlock()
-
-	if repository.watermarkByConn == nil {
-		repository.watermarkByConn = make(map[string]boardWatermarkConnState)
-	}
-	if connKey != "" {
-		if prev, known := repository.watermarkByConn[connKey]; known {
-			if dataVersion != prev.dataVersion && writeGen == prev.writeGen && prev.externalEpoch == repository.externalEpoch {
-				repository.externalEpoch++
-			}
-		}
-		repository.watermarkByConn[connKey] = boardWatermarkConnState{
-			dataVersion:   dataVersion,
-			writeGen:      writeGen,
-			externalEpoch: repository.externalEpoch,
-		}
-	}
-	combined := fmt.Sprintf("gen=%d|ext=%d|alive=%s", writeGen, repository.externalEpoch, aliveDigest)
+	combined := fmt.Sprintf(
+		"gen=%d|epoch=%d|dv=%d|alive=%d/%s/%s",
+		writeGen,
+		connEpoch,
+		dataVersion,
+		attemptsLiveLeaseCount,
+		attemptsLiveLeaseMaxID,
+		attemptsLiveLeaseMinExpiresAt,
+	)
 	sum := sha256.Sum256([]byte(combined))
-	return hex.EncodeToString(sum[:])
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // LoadBoardSnapshot loads every bounded section of domain.BoardResult inside a
@@ -264,10 +234,56 @@ func (repository *BoardSnapshotRepository) LoadIssueDetailSnapshot(ctx context.C
 }
 
 func loadBoardBlockedIssues(ctx context.Context, query Queryer, now time.Time) ([]domain.IssueProjection, bool, error) {
-	statement := buildIssueProjectionCTE(issueProjectionBaseColumns, ` WHERE issues.archived_at IS NULL`) +
-		` WHERE ` + projectedBlockedExpr + ` = 1
-		ORDER BY priority_rank DESC, is_claimable DESC, sequence_no ASC
-		LIMIT ?`
+	statement := `WITH blocked_ids AS (
+		SELECT id FROM issues
+		WHERE archived_at IS NULL AND status = 'blocked'
+		UNION
+		SELECT blocker_relation.target_issue_id AS id
+		FROM issue_relations AS blocker_relation
+		JOIN issues AS blocker_source ON blocker_source.id = blocker_relation.source_issue_id
+		JOIN issues AS target_issue ON target_issue.id = blocker_relation.target_issue_id
+		WHERE blocker_relation.type = 'blocks'
+			AND blocker_source.archived_at IS NULL
+			AND blocker_source.status NOT IN ('done', 'cancelled')
+			AND target_issue.archived_at IS NULL
+	),
+	selected AS MATERIALIZED (
+		SELECT
+			issues.id AS id,
+			issues.sequence_no AS sequence_no,
+			active_attempt.id AS active_attempt_id,
+			` + issuePriorityRankSQL + ` AS priority_rank
+		FROM blocked_ids
+		JOIN issues ON issues.id = blocked_ids.id
+		LEFT JOIN work_attempts AS active_attempt
+			ON active_attempt.issue_id = issues.id
+			AND active_attempt.status = 'active'
+			AND active_attempt.lease_expires_at > ?
+		ORDER BY priority_rank DESC, issues.sequence_no ASC
+		LIMIT ?
+	),
+	hydrated AS MATERIALIZED (
+		SELECT
+			` + issueProjectionBaseColumns + `,
+			` + issueUnresolvedBlockerCountSQL + ` AS unresolved_blocker_count,
+			selected.active_attempt_id AS active_attempt_id,
+			selected.priority_rank AS priority_rank
+		FROM selected
+		JOIN issues ON issues.id = selected.id
+	)
+	SELECT
+		id, sequence_no, type, title, description, acceptance_criteria,
+		status, priority, parent_id, blocked_reason, version,
+		created_by_session_id, created_at, updated_at, closed_at,
+		archived_at, archived_by_session_id,
+		unresolved_blocker_count,
+		` + projectedBlockedExpr + ` AS is_blocked,
+		` + projectedClaimableExpr + ` AS is_claimable,
+		` + projectedEffectiveStatusExpr + ` AS effective_status,
+		active_attempt_id,
+		priority_rank
+	FROM hydrated
+	ORDER BY priority_rank DESC, is_claimable DESC, sequence_no ASC`
 	rows, err := query.QueryContext(ctx, statement, formatStorageTime(now.UTC()), domain.MaxBoardCollectionLimit+1)
 	if err != nil {
 		return nil, false, err

@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"sort"
 	"time"
 
 	"rhizome-mcp/internal/domain"
@@ -632,29 +631,34 @@ func findReservationConflicts(ctx context.Context, query Queryer, desiredResourc
 		title     string
 	}
 	issueLabels := make(map[string]issueLabel, len(issueIDs))
-	issueArgs := make([]any, len(issueIDs))
-	for index, id := range issueIDs {
-		issueArgs[index] = id
-	}
-	issueRows, err := query.QueryContext(ctx, `SELECT id, sequence_no, title FROM issues WHERE id IN (`+graphPlaceholders(len(issueIDs))+`)`, issueArgs...)
-	if err != nil {
-		return nil, workContextCorrupt(err)
-	}
-	for issueRows.Next() {
-		var id, title string
-		var sequenceNo int64
-		if err := issueRows.Scan(&id, &sequenceNo, &title); err != nil {
-			issueRows.Close()
-			return nil, workContextCorrupt(err)
+	if err := forEachSQLiteChunk(issueIDs, func(chunk []string) error {
+		issueArgs := make([]any, len(chunk))
+		for index, id := range chunk {
+			issueArgs[index] = id
 		}
-		issueLabels[id] = issueLabel{displayID: fmt.Sprintf("ISSUE-%d", sequenceNo), title: title}
-	}
-	if err := issueRows.Err(); err != nil {
-		issueRows.Close()
-		return nil, workContextCorrupt(err)
-	}
-	if err := issueRows.Close(); err != nil {
-		return nil, workContextCorrupt(err)
+		issueRows, err := query.QueryContext(ctx, `SELECT id, sequence_no, title FROM issues WHERE id IN (`+graphPlaceholders(len(chunk))+`)`, issueArgs...)
+		if err != nil {
+			return workContextCorrupt(err)
+		}
+		for issueRows.Next() {
+			var id, title string
+			var sequenceNo int64
+			if err := issueRows.Scan(&id, &sequenceNo, &title); err != nil {
+				issueRows.Close()
+				return workContextCorrupt(err)
+			}
+			issueLabels[id] = issueLabel{displayID: fmt.Sprintf("ISSUE-%d", sequenceNo), title: title}
+		}
+		if err := issueRows.Err(); err != nil {
+			issueRows.Close()
+			return workContextCorrupt(err)
+		}
+		if err := issueRows.Close(); err != nil {
+			return workContextCorrupt(err)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	type attemptConflictInfo struct {
@@ -662,34 +666,39 @@ func findReservationConflicts(ctx context.Context, query Queryer, desiredResourc
 		agentLabel     string
 	}
 	attemptInfos := make(map[string]attemptConflictInfo, len(attemptIDs))
-	attemptArgs := make([]any, len(attemptIDs))
-	for index, id := range attemptIDs {
-		attemptArgs[index] = id
-	}
-	attemptRows, err := query.QueryContext(ctx, `SELECT id, lease_expires_at, agent_label FROM work_attempts WHERE id IN (`+graphPlaceholders(len(attemptIDs))+`)`, attemptArgs...)
-	if err != nil {
-		return nil, workContextCorrupt(err)
-	}
-	for attemptRows.Next() {
-		var id, leaseExpiresAtText string
-		var agentLabel sql.NullString
-		if err := attemptRows.Scan(&id, &leaseExpiresAtText, &agentLabel); err != nil {
-			attemptRows.Close()
-			return nil, workContextCorrupt(err)
+	if err := forEachSQLiteChunk(attemptIDs, func(chunk []string) error {
+		attemptArgs := make([]any, len(chunk))
+		for index, id := range chunk {
+			attemptArgs[index] = id
 		}
-		leaseExpiresAt, err := parseIssueTimestamp("lease_expires_at", leaseExpiresAtText)
+		attemptRows, err := query.QueryContext(ctx, `SELECT id, lease_expires_at, agent_label FROM work_attempts WHERE id IN (`+graphPlaceholders(len(chunk))+`)`, attemptArgs...)
 		if err != nil {
-			attemptRows.Close()
-			return nil, workContextCorrupt(err)
+			return workContextCorrupt(err)
 		}
-		attemptInfos[id] = attemptConflictInfo{leaseExpiresAt: leaseExpiresAt, agentLabel: agentLabel.String}
-	}
-	if err := attemptRows.Err(); err != nil {
-		attemptRows.Close()
-		return nil, workContextCorrupt(err)
-	}
-	if err := attemptRows.Close(); err != nil {
-		return nil, workContextCorrupt(err)
+		for attemptRows.Next() {
+			var id, leaseExpiresAtText string
+			var agentLabel sql.NullString
+			if err := attemptRows.Scan(&id, &leaseExpiresAtText, &agentLabel); err != nil {
+				attemptRows.Close()
+				return workContextCorrupt(err)
+			}
+			leaseExpiresAt, err := parseIssueTimestamp("lease_expires_at", leaseExpiresAtText)
+			if err != nil {
+				attemptRows.Close()
+				return workContextCorrupt(err)
+			}
+			attemptInfos[id] = attemptConflictInfo{leaseExpiresAt: leaseExpiresAt, agentLabel: agentLabel.String}
+		}
+		if err := attemptRows.Err(); err != nil {
+			attemptRows.Close()
+			return workContextCorrupt(err)
+		}
+		if err := attemptRows.Close(); err != nil {
+			return workContextCorrupt(err)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	conflicts := make([]domain.ReservationConflict, 0, len(pending))
@@ -757,40 +766,152 @@ func buildWorkContextIssueWithAttempt(ctx context.Context, query Queryer, issue 
 	}, activeAttemptID.String, nil
 }
 
+const sqliteInClauseBatchSize = 500
+
+func forEachSQLiteChunk[T any](items []T, fn func(chunk []T) error) error {
+	for start := 0; start < len(items); start += sqliteInClauseBatchSize {
+		end := start + sqliteInClauseBatchSize
+		if end > len(items) {
+			end = len(items)
+		}
+		if err := fn(items[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func loadWorkContextIssuesBatch(ctx context.Context, query Queryer, issueIDs []string, now time.Time) (map[string]workContextLoadedIssue, error) {
 	result := make(map[string]workContextLoadedIssue, len(issueIDs))
 	if len(issueIDs) == 0 {
 		return result, nil
 	}
-	args := make([]any, 0, len(issueIDs)+1)
-	args = append(args, formatStorageTime(now))
-	for _, id := range issueIDs {
-		args = append(args, id)
+	nowText := formatStorageTime(now)
+	err := forEachSQLiteChunk(issueIDs, func(chunk []string) error {
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, nowText)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := query.QueryContext(ctx, `SELECT issues.id, issues.sequence_no, issues.type, issues.title, issues.description, issues.acceptance_criteria,
+			issues.parent_id, issues.blocked_reason, issues.status, issues.priority, issues.version,
+			issues.created_by_session_id, issues.created_at, issues.updated_at, issues.closed_at,
+			issues.archived_at, issues.archived_by_session_id,
+			active_attempt.id,
+			`+issueUnresolvedBlockerCountSQL+`
+			FROM issues
+			LEFT JOIN work_attempts AS active_attempt
+				ON active_attempt.issue_id = issues.id
+				AND active_attempt.status = 'active'
+				AND active_attempt.lease_expires_at > ?
+			WHERE issues.id IN (`+graphPlaceholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return workContextCorrupt(err)
+		}
+		for rows.Next() {
+			var (
+				id, issueType, title, status, priority, createdAt, updatedAt                   string
+				description, acceptanceCriteria, parentID, blockedReason                       sql.NullString
+				createdBySessionID, closedAt, archivedAt, archivedBySessionID, activeAttemptID sql.NullString
+				sequenceNo, version, unresolvedBlockerCount                                    int64
+			)
+			if err := rows.Scan(
+				&id, &sequenceNo, &issueType, &title, &description, &acceptanceCriteria,
+				&parentID, &blockedReason, &status, &priority, &version,
+				&createdBySessionID, &createdAt, &updatedAt, &closedAt,
+				&archivedAt, &archivedBySessionID,
+				&activeAttemptID, &unresolvedBlockerCount,
+			); err != nil {
+				_ = rows.Close()
+				return workContextCorrupt(err)
+			}
+			issue, err := parseIssueProjectionColumns(
+				id, sequenceNo, issueType, title, description, acceptanceCriteria,
+				parentID, blockedReason, status, priority, version,
+				createdBySessionID, createdAt, updatedAt, closedAt,
+				archivedAt, archivedBySessionID,
+			)
+			if err != nil {
+				_ = rows.Close()
+				return workContextCorrupt(err)
+			}
+			effectiveStatus, err := domain.EffectiveStatusFor(issue.Status, activeAttemptID.Valid)
+			if err != nil {
+				_ = rows.Close()
+				return err
+			}
+			result[issue.ID] = workContextLoadedIssue{
+				summary: domain.WorkContextIssue{
+					ID:                     issue.ID,
+					DisplayID:              issue.DisplayID,
+					Title:                  issue.Title,
+					Description:            copyOptionalString(issue.Description),
+					AcceptanceCriteria:     copyOptionalString(issue.AcceptanceCriteria),
+					EffectiveStatus:        effectiveStatus,
+					UnresolvedBlockerCount: unresolvedBlockerCount,
+					IsBlocked:              issue.Status == domain.StatusBlocked || unresolvedBlockerCount > 0,
+				},
+				sequenceNo: issue.SequenceNo,
+				status:     issue.Status,
+				archived:   issue.ArchivedAt != nil,
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return workContextCorrupt(err)
+		}
+		if err := rows.Close(); err != nil {
+			return workContextCorrupt(err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	rows, err := query.QueryContext(ctx, `SELECT issues.id, issues.sequence_no, issues.type, issues.title, issues.description, issues.acceptance_criteria,
+	return result, nil
+}
+
+func loadWorkContextBlockers(ctx context.Context, query Queryer, issueID string, now time.Time) ([]domain.WorkContextIssue, error) {
+	rows, err := query.QueryContext(ctx, `SELECT
+		rel.source_issue_id,
+		issues.id, issues.sequence_no, issues.type, issues.title, issues.description, issues.acceptance_criteria,
 		issues.parent_id, issues.blocked_reason, issues.status, issues.priority, issues.version,
 		issues.created_by_session_id, issues.created_at, issues.updated_at, issues.closed_at,
 		issues.archived_at, issues.archived_by_session_id,
 		active_attempt.id,
 		`+issueUnresolvedBlockerCountSQL+`
-		FROM issues
+		FROM issue_relations AS rel
+		LEFT JOIN issues ON issues.id = rel.source_issue_id
 		LEFT JOIN work_attempts AS active_attempt
 			ON active_attempt.issue_id = issues.id
 			AND active_attempt.status = 'active'
 			AND active_attempt.lease_expires_at > ?
-		WHERE issues.id IN (`+graphPlaceholders(len(issueIDs))+`)`, args...)
+		WHERE rel.target_issue_id = ?
+			AND rel.type = 'blocks'
+			AND (
+				issues.id IS NULL
+				OR length(rel.source_issue_id) != 26
+				OR rel.source_issue_id GLOB '*[^0-9A-HJKMNP-TV-Z]*'
+				OR substr(rel.source_issue_id, 1, 1) > '7'
+				OR (issues.archived_at IS NULL AND issues.status NOT IN ('done', 'cancelled'))
+			)
+		ORDER BY issues.sequence_no ASC, rel.source_issue_id ASC`, formatStorageTime(now), issueID)
 	if err != nil {
 		return nil, workContextCorrupt(err)
 	}
 	defer func() { _ = rows.Close() }()
+
+	result := make([]domain.WorkContextIssue, 0)
 	for rows.Next() {
 		var (
-			id, issueType, title, status, priority, createdAt, updatedAt                   string
+			sourceIssueID                                                                  string
+			id, issueType, title, status, priority, createdAt, updatedAt                   sql.NullString
 			description, acceptanceCriteria, parentID, blockedReason                       sql.NullString
 			createdBySessionID, closedAt, archivedAt, archivedBySessionID, activeAttemptID sql.NullString
-			sequenceNo, version, unresolvedBlockerCount                                    int64
+			sequenceNo, version, unresolvedBlockerCount                                    sql.NullInt64
 		)
 		if err := rows.Scan(
+			&sourceIssueID,
 			&id, &sequenceNo, &issueType, &title, &description, &acceptanceCriteria,
 			&parentID, &blockedReason, &status, &priority, &version,
 			&createdBySessionID, &createdAt, &updatedAt, &closedAt,
@@ -799,10 +920,18 @@ func loadWorkContextIssuesBatch(ctx context.Context, query Queryer, issueIDs []s
 		); err != nil {
 			return nil, workContextCorrupt(err)
 		}
+		if _, err := ids.ParseStrict(sourceIssueID); err != nil {
+			return nil, domain.NewError(domain.CodeStorageCorrupt, "stored relation endpoint is invalid", false,
+				domain.Detail{Field: "source_issue_id", Code: "INVALID_ULID"})
+		}
+		if !id.Valid || !sequenceNo.Valid || !issueType.Valid || !title.Valid || !status.Valid ||
+			!priority.Valid || !version.Valid || !createdAt.Valid || !updatedAt.Valid || !unresolvedBlockerCount.Valid {
+			return nil, domain.NewError(domain.CodeStorageCorrupt, "stored relation endpoint is invalid", false)
+		}
 		issue, err := parseIssueProjectionColumns(
-			id, sequenceNo, issueType, title, description, acceptanceCriteria,
-			parentID, blockedReason, status, priority, version,
-			createdBySessionID, createdAt, updatedAt, closedAt,
+			id.String, sequenceNo.Int64, issueType.String, title.String, description, acceptanceCriteria,
+			parentID, blockedReason, status.String, priority.String, version.Int64,
+			createdBySessionID, createdAt.String, updatedAt.String, closedAt,
 			archivedAt, archivedBySessionID,
 		)
 		if err != nil {
@@ -812,89 +941,19 @@ func loadWorkContextIssuesBatch(ctx context.Context, query Queryer, issueIDs []s
 		if err != nil {
 			return nil, err
 		}
-		result[issue.ID] = workContextLoadedIssue{
-			summary: domain.WorkContextIssue{
-				ID:                     issue.ID,
-				DisplayID:              issue.DisplayID,
-				Title:                  issue.Title,
-				Description:            copyOptionalString(issue.Description),
-				AcceptanceCriteria:     copyOptionalString(issue.AcceptanceCriteria),
-				EffectiveStatus:        effectiveStatus,
-				UnresolvedBlockerCount: unresolvedBlockerCount,
-				IsBlocked:              issue.Status == domain.StatusBlocked || unresolvedBlockerCount > 0,
-			},
-			sequenceNo: issue.SequenceNo,
-			status:     issue.Status,
-			archived:   issue.ArchivedAt != nil,
-		}
+		result = append(result, domain.WorkContextIssue{
+			ID:                     issue.ID,
+			DisplayID:              issue.DisplayID,
+			Title:                  issue.Title,
+			Description:            copyOptionalString(issue.Description),
+			AcceptanceCriteria:     copyOptionalString(issue.AcceptanceCriteria),
+			EffectiveStatus:        effectiveStatus,
+			UnresolvedBlockerCount: unresolvedBlockerCount.Int64,
+			IsBlocked:              issue.Status == domain.StatusBlocked || unresolvedBlockerCount.Int64 > 0,
+		})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, workContextCorrupt(err)
-	}
-	return result, nil
-}
-
-func loadWorkContextBlockers(ctx context.Context, query Queryer, issueID string, now time.Time) ([]domain.WorkContextIssue, error) {
-	rows, err := query.QueryContext(ctx, `SELECT source_issue_id FROM issue_relations WHERE target_issue_id = ? AND type = 'blocks' ORDER BY source_issue_id ASC`, issueID)
-	if err != nil {
-		return nil, workContextCorrupt(err)
-	}
-	sourceIDs := make([]string, 0)
-	for rows.Next() {
-		var sourceIssueID string
-		if err := rows.Scan(&sourceIssueID); err != nil {
-			_ = rows.Close()
-			return nil, workContextCorrupt(err)
-		}
-		if _, err := ids.ParseStrict(sourceIssueID); err != nil {
-			_ = rows.Close()
-			return nil, domain.NewError(domain.CodeStorageCorrupt, "stored relation endpoint is invalid", false,
-				domain.Detail{Field: "source_issue_id", Code: "INVALID_ULID"})
-		}
-		sourceIDs = append(sourceIDs, sourceIssueID)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, workContextCorrupt(err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, workContextCorrupt(err)
-	}
-	if len(sourceIDs) == 0 {
-		return []domain.WorkContextIssue{}, nil
-	}
-
-	loaded, err := loadWorkContextIssuesBatch(ctx, query, sourceIDs, now)
-	if err != nil {
-		return nil, err
-	}
-	type blockerIssue struct {
-		issue      domain.WorkContextIssue
-		sequenceNo int64
-		id         string
-	}
-	blockers := make([]blockerIssue, 0, len(sourceIDs))
-	for _, sourceIssueID := range sourceIDs {
-		item, ok := loaded[sourceIssueID]
-		if !ok {
-			return nil, domain.NewError(domain.CodeStorageCorrupt, "stored relation endpoint is invalid", false)
-		}
-		if item.archived || item.status == domain.StatusDone || item.status == domain.StatusCancelled {
-			continue
-		}
-		blockers = append(blockers, blockerIssue{issue: item.summary, sequenceNo: item.sequenceNo, id: sourceIssueID})
-	}
-
-	sort.Slice(blockers, func(i, j int) bool {
-		if blockers[i].sequenceNo != blockers[j].sequenceNo {
-			return blockers[i].sequenceNo < blockers[j].sequenceNo
-		}
-		return blockers[i].id < blockers[j].id
-	})
-
-	result := make([]domain.WorkContextIssue, 0, len(blockers))
-	for _, blocker := range blockers {
-		result = append(result, blocker.issue)
 	}
 	return result, nil
 }

@@ -57,9 +57,14 @@ type DB struct {
 	pool            *sql.DB
 	retry           retryPolicy
 	path            string
-	writerAdmission chan struct{}
-	writeGen        atomic.Uint64
-	mu              sync.Mutex
+	writerAdmission     chan struct{}
+	writeGen            atomic.Uint64
+	watermarkMu         sync.Mutex
+	watermarkPool       *sql.DB
+	watermarkConn       *sql.Conn
+	watermarkConnOpened bool
+	watermarkConnEpoch  uint64
+	mu                  sync.Mutex
 	closed          bool
 	active          int
 	closeDone       chan struct{}
@@ -137,6 +142,24 @@ func dataSourceName(databasePath string) string {
 		"temp_store(MEMORY)",
 		"trusted_schema(OFF)",
 		"wal_autocheckpoint(1000)",
+	} {
+		query.Add("_pragma", pragma)
+	}
+	return (&url.URL{Scheme: "file", Path: uriPath, RawQuery: query.Encode()}).String()
+}
+
+func watermarkDataSourceName(databasePath string) string {
+	uriPath := filepath.ToSlash(databasePath)
+	if len(uriPath) >= 2 && uriPath[1] == ':' && !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+
+	query := url.Values{}
+	for _, pragma := range []string{
+		"query_only(ON)",
+		"busy_timeout(5000)",
+		"temp_store(MEMORY)",
+		"trusted_schema(OFF)",
 	} {
 		query.Add("_pragma", pragma)
 	}
@@ -385,16 +408,28 @@ func (db *DB) Close(ctx context.Context) error {
 	db.mu.Unlock()
 	<-idle
 
+	var watermarkCloseErr error
+	db.watermarkMu.Lock()
+	if db.watermarkConn != nil {
+		watermarkCloseErr = errors.Join(watermarkCloseErr, db.watermarkConn.Close())
+		db.watermarkConn = nil
+	}
+	if db.watermarkPool != nil {
+		watermarkCloseErr = errors.Join(watermarkCloseErr, db.watermarkPool.Close())
+		db.watermarkPool = nil
+	}
+	db.watermarkMu.Unlock()
+
 	if db.pool == nil {
 		db.mu.Lock()
-		db.closeErr = nil
+		db.closeErr = watermarkCloseErr
 		close(done)
 		db.mu.Unlock()
-		return nil
+		return TranslateError(watermarkCloseErr)
 	}
 	_, checkpointErr := db.pool.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
 	closeErr := db.pool.Close()
-	closeResult := TranslateError(errors.Join(checkpointErr, closeErr))
+	closeResult := TranslateError(errors.Join(watermarkCloseErr, checkpointErr, closeErr))
 	db.mu.Lock()
 	db.closeErr = closeResult
 	close(done)

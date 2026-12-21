@@ -1254,6 +1254,163 @@ func TestBoardSnapshotWatermarkMultipleConnsNoDoubleBump(t *testing.T) {
 	}
 }
 
+func TestBoardSnapshotWatermarkPoolRotationAndFreshConn(t *testing.T) {
+	_, dbPath, now, fakeClock, _ := openBoardSnapshotFixture(t)
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, dbPath, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close(ctx)
+	repo, err := sqlite.NewBoardSnapshotRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5F90"
+	if err := seedIssue(t, db, issueID, 1, domain.StatusReady, "title v1", nil, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	w0, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact pool-rotation repro: warm conn A, hold A inside db.Read, warm conn B,
+	// perform external update #1, poll while A is held, release A, perform
+	// external update #2, and confirm the next poll immediately detects it.
+	holdStarted := make(chan struct{})
+	releaseA := make(chan struct{})
+	readErrCh := make(chan error, 1)
+	go func() {
+		readErrCh <- db.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+			var title string
+			if err := query.QueryRowContext(ctx, `SELECT title FROM issues WHERE id = ?`, issueID).Scan(&title); err != nil {
+				return err
+			}
+			close(holdStarted)
+			<-releaseA
+			return nil
+		})
+	}()
+	<-holdStarted
+
+	// Warm conn B on db.pool while A is held.
+	if err := db.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		var count int
+		return query.QueryRowContext(ctx, `SELECT COUNT(*) FROM issues`).Scan(&count)
+	}); err != nil {
+		close(releaseA)
+		t.Fatal(err)
+	}
+
+	extDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		close(releaseA)
+		t.Fatal(err)
+	}
+	defer extDB.Close()
+
+	// External update #1 (version 2) while conn A is held.
+	if _, err := extDB.ExecContext(ctx, `UPDATE issues SET title = 'title v2', version = 2 WHERE id = ?`, issueID); err != nil {
+		close(releaseA)
+		t.Fatal(err)
+	}
+	w1, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
+	if err != nil || w1 == w0 {
+		close(releaseA)
+		t.Fatalf("after external update #1 watermark = %q, want != %q (err=%v)", w1, w0, err)
+	}
+
+	close(releaseA)
+	if err := <-readErrCh; err != nil {
+		t.Fatal(err)
+	}
+
+	// External update #2 (version 3) after conn A is released.
+	if _, err := extDB.ExecContext(ctx, `UPDATE issues SET title = 'title v3', version = 3 WHERE id = ?`, issueID); err != nil {
+		t.Fatal(err)
+	}
+	w2, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
+	if err != nil || w2 == w1 {
+		t.Fatalf("after external update #2 watermark = %q, want != %q (err=%v)", w2, w1, err)
+	}
+	for i := range 6 {
+		got, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
+		if err != nil || got != w2 {
+			t.Fatalf("post-update-#2 read %d = %q, want stable %q (err=%v)", i, got, w2, err)
+		}
+	}
+
+	// Fresh watermark connection must advance epoch so an external commit cannot be masked.
+	sqlite.ResetWatermarkConnForTest(db)
+	if _, err := extDB.ExecContext(ctx, `UPDATE issues SET title = 'title v4', version = 4 WHERE id = ?`, issueID); err != nil {
+		t.Fatal(err)
+	}
+	w3, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
+	if err != nil || w3 == w2 {
+		t.Fatalf("after watermark conn reset + external update watermark = %q, want != %q (err=%v)", w3, w2, err)
+	}
+	for i := range 6 {
+		got, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
+		if err != nil || got != w3 {
+			t.Fatalf("post-reset read %d = %q, want stable %q (err=%v)", i, got, w3, err)
+		}
+	}
+
+	// Single-connection pool non-starvation: holding the sole db.pool conn must not block LoadBoardWatermark.
+	singleDB, err := sqlite.Open(ctx, dbPath, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer singleDB.Close(ctx)
+	sqlite.SetPoolMaxOpenConnsForTest(singleDB, 1)
+	singleRepo, err := sqlite.NewBoardSnapshotRepository(singleDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s0, err := singleRepo.LoadBoardWatermark(ctx, fakeClock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	singleHoldStarted := make(chan struct{})
+	singleRelease := make(chan struct{})
+	singleReadErr := make(chan error, 1)
+	go func() {
+		singleReadErr <- singleDB.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+			var count int
+			if err := query.QueryRowContext(ctx, `SELECT COUNT(*) FROM issues`).Scan(&count); err != nil {
+				return err
+			}
+			close(singleHoldStarted)
+			<-singleRelease
+			return nil
+		})
+	}()
+	<-singleHoldStarted
+
+	pollCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if _, err := extDB.ExecContext(pollCtx, `UPDATE issues SET title = 'title v5', version = 5 WHERE id = ?`, issueID); err != nil {
+		close(singleRelease)
+		t.Fatal(err)
+	}
+	s1, err := singleRepo.LoadBoardWatermark(pollCtx, fakeClock.Now())
+	close(singleRelease)
+	if readErr := <-singleReadErr; readErr != nil {
+		t.Fatal(readErr)
+	}
+	if err != nil || s1 == s0 {
+		t.Fatalf("single-conn concurrent watermark = %q, want != %q (err=%v)", s1, s0, err)
+	}
+
+	// Backup (PRAGMA wal_checkpoint(FULL)) after LoadBoardWatermark must succeed without contention.
+	backupPath := filepath.Join(t.TempDir(), "after-watermark.db")
+	if _, err := singleDB.Backup(ctx, backupPath); err != nil {
+		t.Fatalf("Backup() after LoadBoardWatermark error = %v", err)
+	}
+}
+
 func TestBoardSnapshotBatchedAttemptGatesParity(t *testing.T) {
 	db, _, _, fakeClock, bundle := openBoardSnapshotFixture(t)
 	ctx := context.Background()

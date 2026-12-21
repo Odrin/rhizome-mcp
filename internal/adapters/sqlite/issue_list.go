@@ -37,15 +37,25 @@ const (
 			AND blocker_relation.target_issue_id = issues.id
 			AND blocker_source.archived_at IS NULL
 			AND blocker_source.status NOT IN ('done', 'cancelled'))`
-	issueBlockedSQL = `(CASE
-		WHEN issues.status = 'blocked' OR ` + issueUnresolvedBlockerCountSQL + ` > 0
+	issueUnresolvedBlockerExistsSQL = `EXISTS (SELECT 1
+		FROM issue_relations AS blocker_relation
+		JOIN issues AS blocker_source ON blocker_source.id = blocker_relation.source_issue_id
+		WHERE blocker_relation.type = 'blocks'
+			AND blocker_relation.target_issue_id = issues.id
+			AND blocker_source.archived_at IS NULL
+			AND blocker_source.status NOT IN ('done', 'cancelled'))`
+	issueBlockedJoinedSQL = `(CASE
+		WHEN issues.status = 'blocked' OR ` + issueUnresolvedBlockerExistsSQL + `
 		THEN 1 ELSE 0 END)`
-	issueClaimableSQL = `(CASE
+	issueClaimableJoinedSQL = `(CASE
 		WHEN issues.archived_at IS NULL
 			AND issues.type IN ('task', 'bug')
 			AND issues.status IN ('ready', 'review')
-			AND ` + issueUnresolvedBlockerCountSQL + ` = 0
+			AND active_attempt.id IS NULL
+			AND NOT ` + issueUnresolvedBlockerExistsSQL + `
 		THEN 1 ELSE 0 END)`
+	issueEffectiveStatusJoinedSQL = `(CASE
+		WHEN active_attempt.id IS NOT NULL THEN 'in_progress' ELSE issues.status END)`
 )
 
 const (
@@ -170,59 +180,89 @@ func (repository *IssueRepository) ListIssues(ctx context.Context, command ports
 	now := command.Now.UTC()
 	err = repository.db.readSnapshot(ctx, func(ctx context.Context, query Queryer) error {
 		nowText := formatStorageTime(now)
-		baseWhere := []string{"1 = 1"}
-		baseArgs := make([]any, 0, 12)
-		outerWhere := []string{"1 = 1"}
-		outerArgs := make([]any, 0, 12)
+		where := []string{"1 = 1"}
+		whereArgs := make([]any, 0, 16)
 		if !input.IncludeArchived {
-			baseWhere = append(baseWhere, "issues.archived_at IS NULL")
+			where = append(where, "issues.archived_at IS NULL")
 		}
-		appendIssueListInFilter(&baseWhere, &baseArgs, "issues.type", input.Types)
-		appendIssueListInFilter(&baseWhere, &baseArgs, "issues.status", input.Statuses)
-		appendIssueListInFilter(&outerWhere, &outerArgs, projectedEffectiveStatusExpr, input.EffectiveStatuses)
-		appendIssueListInFilter(&baseWhere, &baseArgs, "issues.priority", input.Priorities)
+		appendIssueListInFilter(&where, &whereArgs, "issues.type", input.Types)
+		appendIssueListInFilter(&where, &whereArgs, "issues.status", input.Statuses)
+		appendIssueListInFilter(&where, &whereArgs, issueEffectiveStatusJoinedSQL, input.EffectiveStatuses)
+		appendIssueListInFilter(&where, &whereArgs, "issues.priority", input.Priorities)
 		if input.ParentIssueID != nil {
 			identifier, err := domain.ParseIssueIdentifier(*input.ParentIssueID)
 			if err != nil {
 				return err
 			}
 			if identifier.Kind == domain.IssueIdentifierInternalID {
-				baseWhere = append(baseWhere, "issues.parent_id = ?")
-				baseArgs = append(baseArgs, identifier.Value)
+				where = append(where, "issues.parent_id = ?")
+				whereArgs = append(whereArgs, identifier.Value)
 			} else {
-				baseWhere = append(baseWhere, "issues.parent_id = (SELECT id FROM issues WHERE sequence_no = ?)")
-				baseArgs = append(baseArgs, identifier.SequenceNo)
+				where = append(where, "issues.parent_id = (SELECT id FROM issues WHERE sequence_no = ?)")
+				whereArgs = append(whereArgs, identifier.SequenceNo)
 			}
 		}
 		if input.IsBlocked != nil {
-			outerWhere = append(outerWhere, projectedBlockedExpr+" = ?")
-			outerArgs = append(outerArgs, boolInt(*input.IsBlocked))
+			where = append(where, issueBlockedJoinedSQL+" = ?")
+			whereArgs = append(whereArgs, boolInt(*input.IsBlocked))
 		}
 		if input.IsClaimable != nil {
-			outerWhere = append(outerWhere, projectedClaimableExpr+" = ?")
-			outerArgs = append(outerArgs, boolInt(*input.IsClaimable))
+			where = append(where, issueClaimableJoinedSQL+" = ?")
+			whereArgs = append(whereArgs, boolInt(*input.IsClaimable))
 		}
 		if len(input.Labels) > 0 {
 			conditions := make([]string, len(input.Labels))
 			for index, label := range input.Labels {
 				conditions[index] = "labels.name = ? COLLATE NOCASE"
-				baseArgs = append(baseArgs, label)
+				whereArgs = append(whereArgs, label)
 			}
-			baseWhere = append(baseWhere, "EXISTS (SELECT 1 FROM issue_labels JOIN labels ON labels.id = issue_labels.label_id "+
+			where = append(where, "EXISTS (SELECT 1 FROM issue_labels JOIN labels ON labels.id = issue_labels.label_id "+
 				"WHERE issue_labels.issue_id = issues.id AND ("+strings.Join(conditions, " OR ")+"))")
 		}
-		orderBySQL, cursorPredicate, cursorArgs := issueListOrderAndCursorClause(input.Sort, after)
+		innerOrderBySQL, outerOrderBySQL, cursorPredicate, cursorArgs := issueListOrderAndCursorClause(input.Sort, after)
 		if cursorPredicate != "" {
-			outerWhere = append(outerWhere, cursorPredicate)
-			outerArgs = append(outerArgs, cursorArgs...)
+			where = append(where, cursorPredicate)
+			whereArgs = append(whereArgs, cursorArgs...)
 		}
 
-		statement := buildIssueProjectionCTE(issueProjectionBaseColumns, ` WHERE `+strings.Join(baseWhere, " AND ")) +
-			` WHERE ` + strings.Join(outerWhere, " AND ") + orderBySQL
-		args := make([]any, 0, 1+len(baseArgs)+len(outerArgs)+1)
+		selectedColumns := `issues.id AS id,
+			issues.sequence_no AS sequence_no,
+			active_attempt.id AS active_attempt_id,
+			` + issuePriorityRankSQL + ` AS priority_rank`
+		if input.Sort == "" || input.Sort == domain.IssueSortPriority {
+			selectedColumns += `, ` + issueClaimableJoinedSQL + ` AS is_claimable`
+		}
+		statement := `WITH selected AS MATERIALIZED (
+			SELECT ` + selectedColumns + `
+			FROM issues
+			LEFT JOIN work_attempts AS active_attempt
+				ON active_attempt.issue_id = issues.id
+				AND active_attempt.status = 'active'
+				AND active_attempt.lease_expires_at > ?
+			WHERE ` + strings.Join(where, " AND ") + innerOrderBySQL + `
+		),
+		hydrated AS MATERIALIZED (
+			SELECT ` + issueProjectionBaseColumns + `,
+				` + issueUnresolvedBlockerCountSQL + ` AS unresolved_blocker_count,
+				selected.active_attempt_id AS active_attempt_id,
+				selected.priority_rank AS priority_rank
+			FROM selected
+			JOIN issues ON issues.id = selected.id
+		)
+		SELECT id, sequence_no, type, title, description, acceptance_criteria,
+			status, priority, parent_id, blocked_reason, version,
+			created_by_session_id, created_at, updated_at, closed_at,
+			archived_at, archived_by_session_id,
+			unresolved_blocker_count,
+			` + projectedBlockedExpr + ` AS is_blocked,
+			` + projectedClaimableExpr + ` AS is_claimable,
+			` + projectedEffectiveStatusExpr + ` AS effective_status,
+			active_attempt_id,
+			priority_rank
+		FROM hydrated` + outerOrderBySQL
+		args := make([]any, 0, 1+len(whereArgs)+1)
 		args = append(args, nowText)
-		args = append(args, baseArgs...)
-		args = append(args, outerArgs...)
+		args = append(args, whereArgs...)
 		args = append(args, input.Limit+1)
 		rows, err := query.QueryContext(ctx, statement, args...)
 		if err != nil {
@@ -473,33 +513,33 @@ func decodeAndValidateIssueCursor(encoded string, effectiveSort domain.IssueSort
 	return &decoded, nil
 }
 
-func issueListOrderAndCursorClause(sortOrder domain.IssueSortOrder, after *issueCursor) (orderBy string, predicate string, args []any) {
+func issueListOrderAndCursorClause(sortOrder domain.IssueSortOrder, after *issueCursor) (innerOrderBy string, outerOrderBy string, predicate string, args []any) {
 	switch sortOrder {
 	case domain.IssueSortCreatedDesc:
 		if after != nil {
-			predicate = "(created_at < ? OR (created_at = ? AND sequence_no < ?))"
+			predicate = "(issues.created_at < ? OR (issues.created_at = ? AND issues.sequence_no < ?))"
 			args = []any{after.CreatedAt, after.CreatedAt, after.SequenceNo}
 		}
-		return " ORDER BY created_at DESC, sequence_no DESC LIMIT ?", predicate, args
+		return " ORDER BY issues.created_at DESC, issues.sequence_no DESC LIMIT ?", " ORDER BY created_at DESC, sequence_no DESC", predicate, args
 	case domain.IssueSortUpdatedDesc:
 		if after != nil {
-			predicate = "(updated_at < ? OR (updated_at = ? AND sequence_no < ?))"
+			predicate = "(issues.updated_at < ? OR (issues.updated_at = ? AND issues.sequence_no < ?))"
 			args = []any{after.UpdatedAt, after.UpdatedAt, after.SequenceNo}
 		}
-		return " ORDER BY updated_at DESC, sequence_no DESC LIMIT ?", predicate, args
+		return " ORDER BY issues.updated_at DESC, issues.sequence_no DESC LIMIT ?", " ORDER BY updated_at DESC, sequence_no DESC", predicate, args
 	case domain.IssueSortSequenceDesc:
 		if after != nil {
-			predicate = "sequence_no < ?"
+			predicate = "issues.sequence_no < ?"
 			args = []any{after.SequenceNo}
 		}
-		return " ORDER BY sequence_no DESC LIMIT ?", predicate, args
+		return " ORDER BY issues.sequence_no DESC LIMIT ?", " ORDER BY sequence_no DESC", predicate, args
 	default:
 		if after != nil {
-			predicate = "(priority_rank < ? OR (priority_rank = ? AND (" +
-				projectedClaimableExpr + " < ? OR (" + projectedClaimableExpr + " = ? AND sequence_no > ?))))"
+			predicate = "(" + issuePriorityRankSQL + " < ? OR (" + issuePriorityRankSQL + " = ? AND (" +
+				issueClaimableJoinedSQL + " < ? OR (" + issueClaimableJoinedSQL + " = ? AND issues.sequence_no > ?))))"
 			args = []any{after.PriorityRank, after.PriorityRank, boolInt(after.IsClaimable),
 				boolInt(after.IsClaimable), after.SequenceNo}
 		}
-		return " ORDER BY priority_rank DESC, is_claimable DESC, sequence_no ASC LIMIT ?", predicate, args
+		return " ORDER BY priority_rank DESC, is_claimable DESC, issues.sequence_no ASC LIMIT ?", " ORDER BY priority_rank DESC, is_claimable DESC, sequence_no ASC", predicate, args
 	}
 }

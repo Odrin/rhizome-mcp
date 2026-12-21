@@ -1373,29 +1373,6 @@ func loadIssueReviewApprovalPurposesBatch(ctx context.Context, query Queryer, is
 	if len(issueIDs) == 0 {
 		return result, nil
 	}
-	args := make([]any, len(issueIDs))
-	for index, id := range issueIDs {
-		args[index] = id
-	}
-	rows, err := query.QueryContext(ctx, `SELECT approval.issue_id, approval.target_event_id, approval.purpose, request.purposes_json
-		FROM review_approvals AS approval
-		JOIN review_requests AS request ON request.id = approval.request_id
-		JOIN review_targets AS target ON target.id = approval.target_id
-		JOIN work_attempts AS attempt ON attempt.id = approval.attempt_id
-		WHERE approval.issue_id IN (`+graphPlaceholders(len(issueIDs))+`)
-		AND request.status = 'approved'
-		AND request.issue_id = approval.issue_id
-		AND request.target_id = approval.target_id
-		AND target.issue_id = approval.issue_id
-		AND attempt.issue_id = approval.issue_id
-		AND request.approval_stale = 0
-		AND NOT EXISTS (SELECT 1 FROM review_approval_staleness WHERE approval_id = approval.id)
-		AND NOT `+
-		invalidReviewTargetPositionSQL("request.issue_id", "request.target_event_id", "request.id")+
-		` ORDER BY approval.issue_id ASC, approval.target_event_id ASC`, args...)
-	if err != nil {
-		return nil, err
-	}
 	type candidateApproval struct {
 		issueID       string
 		targetEventID int64
@@ -1404,65 +1381,96 @@ func loadIssueReviewApprovalPurposesBatch(ctx context.Context, query Queryer, is
 	var candidates []candidateApproval
 	issueHasCandidates := make(map[string]bool)
 	var candidateIssueIDs []string
-	for rows.Next() {
-		var issueID, purpose string
-		var targetEventID int64
-		var purposesJSON []byte
-		if err := rows.Scan(&issueID, &targetEventID, &purpose, &purposesJSON); err != nil {
-			rows.Close()
-			return nil, err
+	if err := forEachSQLiteChunk(issueIDs, func(chunk []string) error {
+		args := make([]any, len(chunk))
+		for index, id := range chunk {
+			args[index] = id
 		}
-		requestPurposes, err := unmarshalReviewPurposes(purposesJSON)
+		rows, err := query.QueryContext(ctx, `SELECT approval.issue_id, approval.target_event_id, approval.purpose, request.purposes_json
+			FROM review_approvals AS approval
+			JOIN review_requests AS request ON request.id = approval.request_id
+			JOIN review_targets AS target ON target.id = approval.target_id
+			JOIN work_attempts AS attempt ON attempt.id = approval.attempt_id
+			WHERE approval.issue_id IN (`+graphPlaceholders(len(chunk))+`)
+			AND request.status = 'approved'
+			AND request.issue_id = approval.issue_id
+			AND request.target_id = approval.target_id
+			AND target.issue_id = approval.issue_id
+			AND attempt.issue_id = approval.issue_id
+			AND request.approval_stale = 0
+			AND NOT EXISTS (SELECT 1 FROM review_approval_staleness WHERE approval_id = approval.id)
+			AND NOT `+
+			invalidReviewTargetPositionSQL("request.issue_id", "request.target_event_id", "request.id")+
+			` ORDER BY approval.issue_id ASC, approval.target_event_id ASC`, args...)
 		if err != nil {
-			rows.Close()
-			return nil, err
+			return err
 		}
-		if !slices.Contains(requestPurposes, purpose) {
-			continue
+		for rows.Next() {
+			var issueID, purpose string
+			var targetEventID int64
+			var purposesJSON []byte
+			if err := rows.Scan(&issueID, &targetEventID, &purpose, &purposesJSON); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			requestPurposes, err := unmarshalReviewPurposes(purposesJSON)
+			if err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if !slices.Contains(requestPurposes, purpose) {
+				continue
+			}
+			candidates = append(candidates, candidateApproval{
+				issueID: issueID, targetEventID: targetEventID, purpose: purpose,
+			})
+			if !issueHasCandidates[issueID] {
+				issueHasCandidates[issueID] = true
+				candidateIssueIDs = append(candidateIssueIDs, issueID)
+			}
 		}
-		candidates = append(candidates, candidateApproval{
-			issueID: issueID, targetEventID: targetEventID, purpose: purpose,
-		})
-		if !issueHasCandidates[issueID] {
-			issueHasCandidates[issueID] = true
-			candidateIssueIDs = append(candidateIssueIDs, issueID)
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
 		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
+		return rows.Close()
+	}); err != nil {
 		return nil, err
 	}
 	if len(candidates) == 0 {
 		return result, nil
 	}
 
-	headArgs := make([]any, len(candidateIssueIDs))
-	for index, id := range candidateIssueIDs {
-		headArgs[index] = id
-	}
-	headRows, err := query.QueryContext(ctx, `SELECT event.issue_id, COALESCE(MAX(event.id), 0)
-		FROM issue_events AS event
-		WHERE event.issue_id IN (`+graphPlaceholders(len(candidateIssueIDs))+`)
-		AND `+reviewedWorkEventScopeSQL+`
-		AND NOT (`+priorityOnlyIssueUpdateSQL+`)
-		GROUP BY event.issue_id`, headArgs...)
-	if err != nil {
-		return nil, err
-	}
-	defer headRows.Close()
 	maxChangedEventID := make(map[string]int64, len(candidateIssueIDs))
-	for headRows.Next() {
-		var issueID string
-		var maxID int64
-		if err := headRows.Scan(&issueID, &maxID); err != nil {
-			return nil, err
+	if err := forEachSQLiteChunk(candidateIssueIDs, func(chunk []string) error {
+		headArgs := make([]any, len(chunk))
+		for index, id := range chunk {
+			headArgs[index] = id
 		}
-		maxChangedEventID[issueID] = maxID
-	}
-	if err := headRows.Err(); err != nil {
+		headRows, err := query.QueryContext(ctx, `SELECT event.issue_id, COALESCE(MAX(event.id), 0)
+			FROM issue_events AS event
+			WHERE event.issue_id IN (`+graphPlaceholders(len(chunk))+`)
+			AND `+reviewedWorkEventScopeSQL+`
+			AND NOT (`+priorityOnlyIssueUpdateSQL+`)
+			GROUP BY event.issue_id`, headArgs...)
+		if err != nil {
+			return err
+		}
+		for headRows.Next() {
+			var issueID string
+			var maxID int64
+			if err := headRows.Scan(&issueID, &maxID); err != nil {
+				_ = headRows.Close()
+				return err
+			}
+			maxChangedEventID[issueID] = maxID
+		}
+		if err := headRows.Err(); err != nil {
+			_ = headRows.Close()
+			return err
+		}
+		return headRows.Close()
+	}); err != nil {
 		return nil, err
 	}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"path/filepath"
@@ -2554,5 +2555,235 @@ func TestWorkContextBatchedBlockersRelatedAndConflictsParity(t *testing.T) {
 	}
 	if result.ReservationConflicts[0].SessionLabel == nil || *result.ReservationConflicts[0].SessionLabel != "agent-0" {
 		t.Fatalf("conflict[0] session label = %#v, want agent-0", result.ReservationConflicts[0].SessionLabel)
+	}
+}
+
+func TestWorkContextManyClosedBlockers(t *testing.T) {
+	db, _, now, target := newWorkContextTestFixture(t)
+	ctx := context.Background()
+	repository, err := sqlite.NewWorkContextRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const totalClosedBlockers = 32766
+	ts := sqlite.FormatStorageTime(now)
+	generator := newTestULIDGenerator(t, now)
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		const batchSize = 500
+		for start := 0; start < totalClosedBlockers; start += batchSize {
+			end := start + batchSize
+			if end > totalClosedBlockers {
+				end = totalClosedBlockers
+			}
+			count := end - start
+			issueVals := make([]byte, 0, count*80)
+			relVals := make([]byte, 0, count*80)
+			issueArgs := make([]any, 0, count*5)
+			relArgs := make([]any, 0, count*4)
+			for i := start; i < end; i++ {
+				blockerID, err := generator.New()
+				if err != nil {
+					return err
+				}
+				relID, err := generator.New()
+				if err != nil {
+					return err
+				}
+				if i > start {
+					issueVals = append(issueVals, ',')
+					relVals = append(relVals, ',')
+				}
+				issueVals = append(issueVals, "(?,?,'task','closed blocker','done','medium',1,?,?,?)"...)
+				issueArgs = append(issueArgs, blockerID, int64(100+i), ts, ts, ts)
+				relVals = append(relVals, "(?,?,?,'blocks',?)"...)
+				relArgs = append(relArgs, relID, blockerID, target.ID, ts)
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO issues(id, sequence_no, type, title, status, priority, version, created_at, updated_at, closed_at) VALUES `+string(issueVals),
+				issueArgs...,
+			); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO issue_relations(id, source_issue_id, target_issue_id, type, created_at) VALUES `+string(relVals),
+				relArgs...,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed %d closed blockers: %v", totalClosedBlockers, err)
+	}
+
+	result, err := repository.GetWorkContext(ctx, ports.GetWorkContextCommand{
+		Input: domain.GetWorkContextInput{IssueID: target.ID},
+		Now:   now,
+	})
+	if err != nil {
+		t.Fatalf("GetWorkContext() with %d closed blockers error = %v", totalClosedBlockers, err)
+	}
+	if len(result.Blockers) != 0 || result.Issue.UnresolvedBlockerCount != 0 || result.Issue.IsBlocked {
+		t.Fatalf("expected 0 blockers and unblocked target, got len=%d count=%d isBlocked=%v",
+			len(result.Blockers), result.Issue.UnresolvedBlockerCount, result.Issue.IsBlocked)
+	}
+}
+
+func TestWorkContextBlockersCorruptEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		sourceIssueID string
+		wantField     string
+		wantCode      string
+	}{
+		{
+			name:          "dangling source issue",
+			sourceIssueID: "01ARZ3NDEKTSV4RRFFQ69G5Z99",
+		},
+		{
+			name:          "invalid ULID source issue",
+			sourceIssueID: "not-a-valid-ulid",
+			wantField:     "source_issue_id",
+			wantCode:      "INVALID_ULID",
+		},
+		{
+			name:          "overflow ULID first character",
+			sourceIssueID: "81ARZ3NDEKTSV4RRFFQ69G5Z99",
+			wantField:     "source_issue_id",
+			wantCode:      "INVALID_ULID",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, dbPath, now, target := newWorkContextTestFixture(t)
+			ctx := context.Background()
+			repository, err := sqlite.NewWorkContextRepository(db)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			raw, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			conn, err := raw.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.ExecContext(ctx,
+				`INSERT INTO issue_relations(id, source_issue_id, target_issue_id, type, created_at) VALUES (?, ?, ?, 'blocks', ?)`,
+				"01ARZ3NDEKTSV4RRFFQ69G5Z01", tc.sourceIssueID, target.ID, sqlite.FormatStorageTime(now),
+			); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = repository.GetWorkContext(ctx, ports.GetWorkContextCommand{
+				Input: domain.GetWorkContextInput{IssueID: target.ID},
+				Now:   now,
+			})
+			var domainErr *domain.Error
+			if !errors.As(err, &domainErr) || domainErr.Code != domain.CodeStorageCorrupt {
+				t.Fatalf("GetWorkContext() error = %v, want %s", err, domain.CodeStorageCorrupt)
+			}
+			if tc.wantField != "" {
+				if len(domainErr.Details) != 1 || domainErr.Details[0].Field != tc.wantField || domainErr.Details[0].Code != tc.wantCode {
+					t.Fatalf("error details = %#v, want field=%q code=%q", domainErr.Details, tc.wantField, tc.wantCode)
+				}
+			}
+		})
+	}
+}
+
+func TestWorkContextReservationConflictsExceedsChunkSize(t *testing.T) {
+	db, _, now, target := newWorkContextTestFixture(t)
+	ctx := context.Background()
+	repository, err := sqlite.NewWorkContextRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const totalConflicts = 600
+	ts := sqlite.FormatStorageTime(now)
+	exp := sqlite.FormatStorageTime(now.Add(time.Hour))
+	generator := newTestULIDGenerator(t, now)
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		for i := range totalConflicts {
+			issueID, err := generator.New()
+			if err != nil {
+				return err
+			}
+			attemptID, err := generator.New()
+			if err != nil {
+				return err
+			}
+			resID, err := generator.New()
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO issues(id, sequence_no, type, title, status, priority, version, created_at, updated_at) VALUES (?, ?, 'task', ?, 'ready', 'medium', 1, ?, ?)`,
+				issueID, int64(100+i), fmt.Sprintf("conflict-issue-%d", i), ts, ts,
+			); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO work_attempts(id, issue_id, agent_label, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at) VALUES (?, ?, ?, 'work', 'active', 1, 0, X'01', ?, ?, ?)`,
+				attemptID, issueID, fmt.Sprintf("agent-%d", i), exp, ts, ts,
+			); err != nil {
+				return err
+			}
+			path := fmt.Sprintf("pkg/file-%04d.go", i)
+			normalized, err := domain.Normalize(domain.Resource{Kind: domain.ResourceKindFile, Path: path})
+			if err != nil {
+				return err
+			}
+			normalizedJSON := fmt.Sprintf(`{"path":%q}`, normalized.Display())
+			if _, err := tx.ExecContext(ctx,
+				`INSERT INTO resource_reservations(id, issue_id, attempt_id, kind, display_value, comparison_value, normalized_json, status, version, created_at) VALUES (?, ?, ?, 'file', ?, ?, ?, 'active', 1, ?)`,
+				resID, issueID, attemptID, normalized.Display(), normalized.Key(), normalizedJSON, ts,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed %d reservation conflicts: %v", totalConflicts, err)
+	}
+
+	result, err := repository.GetWorkContext(ctx, ports.GetWorkContextCommand{
+		Input: domain.GetWorkContextInput{
+			IssueID: target.ID,
+			Include: []domain.WorkContextInclude{domain.WorkContextIncludeReservationConflicts},
+			Limits: map[domain.WorkContextInclude]int{
+				domain.WorkContextIncludeReservationConflicts: 20,
+			},
+			DesiredResources: []domain.Resource{
+				{Kind: domain.ResourceKindGlob, Path: "pkg/**"},
+			},
+		},
+		Now: now,
+	})
+	if err != nil {
+		t.Fatalf("GetWorkContext() error = %v", err)
+	}
+	if result.ConflictCount != totalConflicts {
+		t.Fatalf("ConflictCount = %d, want %d", result.ConflictCount, totalConflicts)
+	}
+	if len(result.ReservationConflicts) != 20 {
+		t.Fatalf("len(ReservationConflicts) = %d, want 20", len(result.ReservationConflicts))
+	}
+	if !result.Truncated {
+		t.Fatal("expected Truncated = true when conflicts exceed limit")
+	}
+	for i := 1; i < len(result.ReservationConflicts); i++ {
+		if result.ReservationConflicts[i-1].Existing.ID >= result.ReservationConflicts[i].Existing.ID {
+			t.Fatalf("conflicts not sorted by existing reservation id at index %d: %q >= %q",
+				i, result.ReservationConflicts[i-1].Existing.ID, result.ReservationConflicts[i].Existing.ID)
+		}
 	}
 }

@@ -159,30 +159,37 @@ func validatePlanAgainstStore(ctx context.Context, query Queryer, plan domain.Is
 	byID := make(map[string]resolvedPlanIssue, len(ulids))
 	bySeq := make(map[int64]resolvedPlanIssue, len(seqs))
 	loadBatch := func(whereCol string, args []any) error {
-		rows, err := query.QueryContext(ctx,
-			`SELECT id, sequence_no, type, archived_at FROM issues WHERE `+whereCol+` IN (`+graphPlaceholders(len(args))+`)`,
-			args...,
-		)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var id, rawType string
-			var sequenceNo int64
-			var archivedAt sql.NullString
-			if err := rows.Scan(&id, &sequenceNo, &rawType, &archivedAt); err != nil {
+		return forEachSQLiteChunk(args, func(chunk []any) error {
+			rows, err := query.QueryContext(ctx,
+				`SELECT id, sequence_no, type, archived_at FROM issues WHERE `+whereCol+` IN (`+graphPlaceholders(len(chunk))+`)`,
+				chunk...,
+			)
+			if err != nil {
 				return err
 			}
-			parsedType, err := domain.ParseType(rawType)
-			if err != nil {
-				return wrapProjectionCorrupt(err, "stored issue projection is invalid")
+			for rows.Next() {
+				var id, rawType string
+				var sequenceNo int64
+				var archivedAt sql.NullString
+				if err := rows.Scan(&id, &sequenceNo, &rawType, &archivedAt); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				parsedType, err := domain.ParseType(rawType)
+				if err != nil {
+					_ = rows.Close()
+					return wrapProjectionCorrupt(err, "stored issue projection is invalid")
+				}
+				entry := resolvedPlanIssue{id: id, issueType: parsedType, archived: archivedAt.Valid}
+				byID[id] = entry
+				bySeq[sequenceNo] = entry
 			}
-			entry := resolvedPlanIssue{id: id, issueType: parsedType, archived: archivedAt.Valid}
-			byID[id] = entry
-			bySeq[sequenceNo] = entry
-		}
-		return rows.Err()
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			return rows.Close()
+		})
 	}
 	if len(ulids) > 0 {
 		args := make([]any, len(ulids))
@@ -296,30 +303,32 @@ func validatePlanAgainstStore(ctx context.Context, query Queryer, plan domain.Is
 
 	existingRelations := make(map[string]bool)
 	if len(dbSources) > 0 {
-		args := make([]any, len(dbSources))
-		for i, id := range dbSources {
-			args[i] = id
-		}
-		rows, err := query.QueryContext(ctx,
-			`SELECT source_issue_id, target_issue_id, type FROM issue_relations WHERE source_issue_id IN (`+graphPlaceholders(len(dbSources))+`)`,
-			args...,
-		)
-		if err != nil {
-			return nil, nil, err
-		}
-		for rows.Next() {
-			var source, target, relType string
-			if err := rows.Scan(&source, &target, &relType); err != nil {
-				rows.Close()
-				return nil, nil, err
+		if err := forEachSQLiteChunk(dbSources, func(chunk []string) error {
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
 			}
-			existingRelations[relType+"\x00"+source+"\x00"+target] = true
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, nil, err
-		}
-		if err := rows.Close(); err != nil {
+			rows, err := query.QueryContext(ctx,
+				`SELECT source_issue_id, target_issue_id, type FROM issue_relations WHERE source_issue_id IN (`+graphPlaceholders(len(chunk))+`)`,
+				args...,
+			)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var source, target, relType string
+				if err := rows.Scan(&source, &target, &relType); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				existingRelations[relType+"\x00"+source+"\x00"+target] = true
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			return rows.Close()
+		}); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -390,48 +399,55 @@ func planBlocksPathExists(ctx context.Context, query Queryer, start, sought stri
 			}
 		}
 		if len(dbSeeds) > 0 {
-			args := make([]any, len(dbSeeds))
-			for i, id := range dbSeeds {
-				args[i] = id
-			}
-			rows, err := query.QueryContext(ctx, `WITH RECURSIVE reachable(issue_id) AS (
-				SELECT target_issue_id
-				FROM issue_relations
-				WHERE type = 'blocks' AND source_issue_id IN (`+graphPlaceholders(len(dbSeeds))+`)
-				UNION
-				SELECT relation.target_issue_id
-				FROM issue_relations AS relation
-				JOIN reachable ON relation.source_issue_id = reachable.issue_id
-				WHERE relation.type = 'blocks'
-			)
-			SELECT issue_id FROM reachable`, args...)
-			if err != nil {
-				return false, err
-			}
-			for rows.Next() {
-				var reachableID string
-				if err := rows.Scan(&reachableID); err != nil {
-					rows.Close()
+			for start := 0; start < len(dbSeeds); start += sqliteInClauseBatchSize {
+				end := start + sqliteInClauseBatchSize
+				if end > len(dbSeeds) {
+					end = len(dbSeeds)
+				}
+				chunk := dbSeeds[start:end]
+				args := make([]any, len(chunk))
+				for i, id := range chunk {
+					args[i] = id
+				}
+				rows, err := query.QueryContext(ctx, `WITH RECURSIVE reachable(issue_id) AS (
+					SELECT target_issue_id
+					FROM issue_relations
+					WHERE type = 'blocks' AND source_issue_id IN (`+graphPlaceholders(len(chunk))+`)
+					UNION
+					SELECT relation.target_issue_id
+					FROM issue_relations AS relation
+					JOIN reachable ON relation.source_issue_id = reachable.issue_id
+					WHERE relation.type = 'blocks'
+				)
+				SELECT issue_id FROM reachable`, args...)
+				if err != nil {
 					return false, err
 				}
-				if reachableID == sought {
-					rows.Close()
-					return true, nil
-				}
-				dbExpanded[reachableID] = true
-				if !visited[reachableID] {
-					visited[reachableID] = true
-					if len(proposedAdj[reachableID]) > 0 {
-						nextFrontier = append(nextFrontier, reachableID)
+				for rows.Next() {
+					var reachableID string
+					if err := rows.Scan(&reachableID); err != nil {
+						_ = rows.Close()
+						return false, err
+					}
+					if reachableID == sought {
+						_ = rows.Close()
+						return true, nil
+					}
+					dbExpanded[reachableID] = true
+					if !visited[reachableID] {
+						visited[reachableID] = true
+						if len(proposedAdj[reachableID]) > 0 {
+							nextFrontier = append(nextFrontier, reachableID)
+						}
 					}
 				}
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return false, err
-			}
-			if err := rows.Close(); err != nil {
-				return false, err
+				if err := rows.Err(); err != nil {
+					_ = rows.Close()
+					return false, err
+				}
+				if err := rows.Close(); err != nil {
+					return false, err
+				}
 			}
 		}
 		frontier = nextFrontier
