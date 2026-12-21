@@ -281,3 +281,83 @@ func TestBoardTableFormatHidesTruncationMarkerWhenNotTruncated(t *testing.T) {
 		t.Fatalf("expected RetainedNodeCount to be 2, got %d", response.PlanningGraph.RetainedNodeCount)
 	}
 }
+
+func TestBoardStaticAndServedViewModelsShareCommonContentAndLinkBehavior(t *testing.T) {
+	now := time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC)
+	reason := "waiting on upstream"
+	label := "agent-a"
+	board := domain.BoardResult{
+		GeneratedAt:  now,
+		StatusCounts: []domain.EffectiveStatusCount{{EffectiveStatus: domain.EffectiveStatusInProgress, Count: 1}, {EffectiveStatus: domain.EffectiveStatusBlocked, Count: 1}},
+		ActiveAttempts: []domain.ActiveAttemptSummary{{
+			AttemptID: "att-1", IssueID: "id-1", IssueDisplayID: "ISSUE-1", IssueTitle: "Active work",
+			Kind: domain.AttemptKindWork, SessionLabel: &label, StartedAt: now, LeaseExpiresAt: now.Add(time.Hour),
+		}},
+		AttemptGates: []domain.AttemptGateProgress{{
+			AttemptID: "att-1", IssueID: "id-1", IssueDisplayID: "ISSUE-1",
+			Gates: domain.WorkContextGateSummary{
+				Point: domain.EnforcementPointCompleteWorkToDone, RequirementCount: 2, SatisfiedCount: 1,
+				Unmet: []domain.WorkContextUnmetRequirement{{RequirementKey: "tests", Reason: "missing evidence"}},
+			},
+		}},
+		ActiveReservations: []domain.Reservation{
+			{ID: "res-1", IssueID: "id-1", AttemptID: "att-1", Kind: domain.ResourceKindFile, DisplayValue: "a.go", Status: domain.ReservationStatusActive, Version: 1},
+			{ID: "res-2", IssueID: "id-9", AttemptID: "att-9", Kind: domain.ResourceKindFile, DisplayValue: "outside.go", Status: domain.ReservationStatusActive, Version: 1},
+		},
+		BlockedIssues: []domain.IssueProjection{{
+			Issue: domain.Issue{ID: "id-2", DisplayID: "ISSUE-2", Title: "Blocked work", BlockedReason: &reason},
+		}},
+		ReviewRequests: []domain.ReviewRequest{{
+			ID: "rev-1", IssueID: "id-3", Status: domain.ReviewRequestStatusOpen, TargetIssueVersion: 2, CreatedAt: now,
+		}},
+		IssueDisplayIDs: map[string]string{"id-3": "ISSUE-3", "id-9": "ISSUE-9"},
+		PlanningGraph: domain.GraphResult{
+			Nodes:     []domain.IssueProjection{{Issue: domain.Issue{ID: "id-1", DisplayID: "ISSUE-1"}, EffectiveStatus: domain.EffectiveStatusInProgress}},
+			Summary:   domain.GraphSummary{NodeCount: 1},
+			Truncated: true,
+		},
+		Truncation: domain.BoardTruncation{BlockedIssues: true},
+	}
+
+	staticVM := newBoardStaticPageViewModel(board)
+	servedVM := newBoardServedPageViewModel(board, servedBoardSearchState{})
+
+	if len(staticVM.StatusCounts) != len(servedVM.StatusCounts) || staticVM.ActiveReservationCount != servedVM.ActiveReservationCount {
+		t.Fatalf("shared counts mismatch: static=%+v served=%+v", staticVM.StatusCounts, servedVM.StatusCounts)
+	}
+	if staticVM.PlanningGraphSummary != servedVM.PlanningGraphSummary || staticVM.PlanningGraphMermaid != servedVM.PlanningGraphMermaid {
+		t.Fatalf("graph summary/mermaid mismatch")
+	}
+	if staticVM.BlockedIssuesTruncated != servedVM.BlockedIssuesTruncated || !staticVM.BlockedIssuesTruncated {
+		t.Fatalf("truncation flag mismatch: static=%v served=%v", staticVM.BlockedIssuesTruncated, servedVM.BlockedIssuesTruncated)
+	}
+	if staticVM.ActiveAttempts[0].HasIssueLink || !servedVM.ActiveAttempts[0].HasIssueLink || servedVM.ActiveAttempts[0].IssueHref != "/issues/ISSUE-1" {
+		t.Fatalf("attempt link mismatch: static=%+v served=%+v", staticVM.ActiveAttempts[0], servedVM.ActiveAttempts[0])
+	}
+	if staticVM.BlockedIssues[0].HasIssueLink || !servedVM.BlockedIssues[0].HasIssueLink || servedVM.BlockedIssues[0].IssueHref != "/issues/ISSUE-2" {
+		t.Fatalf("blocked link mismatch: static=%+v served=%+v", staticVM.BlockedIssues[0], servedVM.BlockedIssues[0])
+	}
+	if staticVM.ReviewRequests[0].HasIssueLink || !servedVM.ReviewRequests[0].HasIssueLink || servedVM.ReviewRequests[0].IssueHref != "/issues/ISSUE-3" {
+		t.Fatalf("review link mismatch: static=%+v served=%+v", staticVM.ReviewRequests[0], servedVM.ReviewRequests[0])
+	}
+	if len(staticVM.UnlistedReservations) != 1 || staticVM.UnlistedReservations[0].IssueLabel != "ISSUE-9" || servedVM.UnlistedReservations[0].IssueLabel != "ISSUE-9" {
+		t.Fatalf("unlisted reservation mismatch: static=%+v served=%+v", staticVM.UnlistedReservations, servedVM.UnlistedReservations)
+	}
+
+	staticHTML, err := renderBoardHTML(board)
+	if err != nil {
+		t.Fatalf("renderBoardHTML() error = %v", err)
+	}
+	if strings.Contains(staticHTML, "<script") || strings.Contains(staticHTML, "href=\"/issues/") {
+		t.Fatalf("static HTML must remain self-contained without scripts or served links")
+	}
+	servedHTML, err := renderServedBoardHTML(board)
+	if err != nil {
+		t.Fatalf("renderServedBoardHTML() error = %v", err)
+	}
+	for _, want := range []string{`href="/issues/ISSUE-1"`, `href="/issues/ISSUE-2"`, `href="/issues/ISSUE-3"`, "ISSUE-9", "outside.go", "1/2 satisfied", "tests: missing evidence"} {
+		if !strings.Contains(servedHTML, want) {
+			t.Fatalf("served HTML missing %q", want)
+		}
+	}
+}

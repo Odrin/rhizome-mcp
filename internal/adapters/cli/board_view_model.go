@@ -9,7 +9,7 @@ import (
 	"rhizome-mcp/internal/domain"
 )
 
-type boardStaticPageViewModel struct {
+type boardCommonViewModel struct {
 	Title                       string
 	GeneratedAt                 string
 	Style                       template.CSS
@@ -28,34 +28,23 @@ type boardStaticPageViewModel struct {
 	ReviewRequestsTruncated     bool
 }
 
+type boardStaticPageViewModel struct {
+	boardCommonViewModel
+}
+
 type boardServedPageViewModel struct {
-	Title                       string
-	GeneratedAt                 string
-	Style                       template.CSS
-	LiveRefreshScript           template.JS
-	SearchScript                template.JS
-	SearchQuery                 string
-	SelectedEntityType          string
-	SearchStatusMessage         string
-	SearchResults               []boardSearchResultViewModel
-	SearchHasResults            bool
-	SearchHasMore               bool
-	SearchInvalid               bool
-	SearchError                 bool
-	SearchIsInitial             bool
-	StatusCounts                []boardStatusCountViewModel
-	ActiveAttempts              []boardActiveAttemptViewModel
-	ActiveReservationCount      int
-	UnlistedReservations        []boardUnlistedReservationViewModel
-	BlockedIssues               []boardIssueRowViewModel
-	ReviewRequests              []boardReviewRequestViewModel
-	PlanningGraphSVG            template.HTML
-	PlanningGraphSummary        string
-	PlanningGraphMermaid        string
-	ActiveAttemptsTruncated     bool
-	ActiveReservationsTruncated bool
-	BlockedIssuesTruncated      bool
-	ReviewRequestsTruncated     bool
+	boardCommonViewModel
+	LiveRefreshScript   template.JS
+	SearchScript        template.JS
+	SearchQuery         string
+	SelectedEntityType  string
+	SearchStatusMessage string
+	SearchResults       []boardSearchResultViewModel
+	SearchHasResults    bool
+	SearchHasMore       bool
+	SearchInvalid       bool
+	SearchError         bool
+	SearchIsInitial     bool
 }
 
 type boardSearchResultViewModel struct {
@@ -231,11 +220,15 @@ type issueDetailActivityItemViewModel struct {
 	HasDate    bool
 }
 
-func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewModel {
+func newBoardCommonViewModel(result domain.BoardResult, includeIssueLinks bool) boardCommonViewModel {
 	mapping := issueDisplayIDMap(result.PlanningGraph.Nodes)
 	reviewMapping := boardIssueDisplayIDMapping(result)
 	byAttempt := boardAttemptIssueDisplayIDMap(result.ActiveAttempts)
-	vm := boardStaticPageViewModel{
+	graphSVG := renderBoardGraphSVG(result.PlanningGraph)
+	if includeIssueLinks {
+		graphSVG = renderServedBoardGraphSVG(result.PlanningGraph)
+	}
+	vm := boardCommonViewModel{
 		Title:                       "Rhizome status board",
 		GeneratedAt:                 result.GeneratedAt.Format(time.RFC3339),
 		Style:                       template.CSS(boardHTMLStyle),
@@ -245,7 +238,7 @@ func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewM
 		UnlistedReservations:        boardUnlistedReservations(result.ActiveReservations, result.ActiveAttempts, reviewMapping, byAttempt),
 		BlockedIssues:               make([]boardIssueRowViewModel, 0, len(result.BlockedIssues)),
 		ReviewRequests:              make([]boardReviewRequestViewModel, 0, len(result.ReviewRequests)),
-		PlanningGraphSVG:            template.HTML(renderBoardGraphSVG(result.PlanningGraph)),
+		PlanningGraphSVG:            template.HTML(graphSVG),
 		PlanningGraphSummary:        buildPlanningGraphSummary(result.PlanningGraph),
 		PlanningGraphMermaid:        renderMermaid(result.PlanningGraph),
 		ActiveAttemptsTruncated:     result.Truncation.ActiveAttempts,
@@ -261,9 +254,10 @@ func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewM
 	for _, attempt := range result.ActiveAttempts {
 		reservations := reservationsByAttempt[attempt.AttemptID]
 		gates, hasGates := gatesByAttempt[attempt.AttemptID]
-		vm.ActiveAttempts = append(vm.ActiveAttempts, boardActiveAttemptViewModel{
+		label := issueDisplayLabel(attempt.IssueID, attempt.IssueDisplayID, mapping)
+		row := boardActiveAttemptViewModel{
 			AttemptID:       attempt.AttemptID,
-			IssueLabel:      issueDisplayLabel(attempt.IssueID, attempt.IssueDisplayID, mapping),
+			IssueLabel:      label,
 			IssueTitle:      attempt.IssueTitle,
 			Kind:            string(attempt.Kind),
 			SessionLabel:    sessionLabel(attempt.SessionLabel),
@@ -274,107 +268,65 @@ func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewM
 			GateProgress:    boardGateProgressText(gates, hasGates),
 			GateUnmet:       boardGateUnmetLines(gates),
 			HasGateUnmet:    len(gates.Unmet) > 0,
-		})
+		}
+		if includeIssueLinks {
+			row.IssueHref = boardIssuePath(attempt.IssueID, label)
+			row.HasIssueLink = true
+		}
+		vm.ActiveAttempts = append(vm.ActiveAttempts, row)
 	}
 	for _, issue := range result.BlockedIssues {
-		vm.BlockedIssues = append(vm.BlockedIssues, boardIssueRowViewModel{
-			Label:         issueDisplayLabel(issue.Issue.ID, issue.Issue.DisplayID, mapping),
+		label := issueDisplayLabel(issue.Issue.ID, issue.Issue.DisplayID, mapping)
+		row := boardIssueRowViewModel{
+			Label:         label,
 			Title:         issue.Title,
 			BlockedReason: blockedReasonValue(issue.BlockedReason),
-		})
+		}
+		if includeIssueLinks {
+			row.IssueHref = boardIssuePath(issue.Issue.ID, label)
+			row.HasIssueLink = true
+		}
+		vm.BlockedIssues = append(vm.BlockedIssues, row)
 	}
 	for _, request := range result.ReviewRequests {
-		vm.ReviewRequests = append(vm.ReviewRequests, boardReviewRequestViewModel{
+		label := issueDisplayLabel(request.IssueID, "", reviewMapping)
+		row := boardReviewRequestViewModel{
 			ID:            request.ID,
-			IssueLabel:    issueDisplayLabel(request.IssueID, "", reviewMapping),
+			IssueLabel:    label,
 			Status:        string(request.Status),
 			TargetVersion: int(request.TargetIssueVersion),
 			CreatedAt:     request.CreatedAt.Format(time.RFC3339),
-		})
+		}
+		if includeIssueLinks {
+			row.IssueHref = boardIssuePath(request.IssueID, label)
+			row.HasIssueLink = true
+		}
+		vm.ReviewRequests = append(vm.ReviewRequests, row)
 	}
 	return vm
 }
 
+func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewModel {
+	return boardStaticPageViewModel{
+		boardCommonViewModel: newBoardCommonViewModel(result, false),
+	}
+}
+
 func newBoardServedPageViewModel(result domain.BoardResult, state servedBoardSearchState) boardServedPageViewModel {
-	mapping := issueDisplayIDMap(result.PlanningGraph.Nodes)
-	reviewMapping := boardIssueDisplayIDMapping(result)
-	byAttempt := boardAttemptIssueDisplayIDMap(result.ActiveAttempts)
 	vm := boardServedPageViewModel{
-		Title:                       "Rhizome status board",
-		GeneratedAt:                 result.GeneratedAt.Format(time.RFC3339),
-		Style:                       template.CSS(boardHTMLStyle),
-		LiveRefreshScript:           template.JS(boardLiveRefreshScript),
-		SearchScript:                template.JS(boardSearchScript),
-		SearchQuery:                 state.Query,
-		SelectedEntityType:          state.EntityType,
-		SearchStatusMessage:         state.StatusMessage,
-		SearchHasResults:            len(state.Results) > 0,
-		SearchHasMore:               state.HasMore,
-		SearchInvalid:               state.Invalid,
-		SearchError:                 state.Error,
-		SearchIsInitial:             state.Query == "",
-		StatusCounts:                make([]boardStatusCountViewModel, 0, len(result.StatusCounts)),
-		ActiveAttempts:              make([]boardActiveAttemptViewModel, 0, len(result.ActiveAttempts)),
-		ActiveReservationCount:      len(result.ActiveReservations),
-		UnlistedReservations:        boardUnlistedReservations(result.ActiveReservations, result.ActiveAttempts, reviewMapping, byAttempt),
-		BlockedIssues:               make([]boardIssueRowViewModel, 0, len(result.BlockedIssues)),
-		ReviewRequests:              make([]boardReviewRequestViewModel, 0, len(result.ReviewRequests)),
-		PlanningGraphSVG:            template.HTML(renderServedBoardGraphSVG(result.PlanningGraph)),
-		PlanningGraphSummary:        buildPlanningGraphSummary(result.PlanningGraph),
-		PlanningGraphMermaid:        renderMermaid(result.PlanningGraph),
-		ActiveAttemptsTruncated:     result.Truncation.ActiveAttempts,
-		ActiveReservationsTruncated: result.Truncation.ActiveReservations,
-		BlockedIssuesTruncated:      result.Truncation.BlockedIssues,
-		ReviewRequestsTruncated:     result.Truncation.ReviewRequests,
+		boardCommonViewModel: newBoardCommonViewModel(result, true),
+		LiveRefreshScript:    template.JS(boardLiveRefreshScript),
+		SearchScript:         template.JS(boardSearchScript),
+		SearchQuery:          state.Query,
+		SelectedEntityType:   state.EntityType,
+		SearchStatusMessage:  state.StatusMessage,
+		SearchHasResults:     len(state.Results) > 0,
+		SearchHasMore:        state.HasMore,
+		SearchInvalid:        state.Invalid,
+		SearchError:          state.Error,
+		SearchIsInitial:      state.Query == "",
+		SearchResults:        make([]boardSearchResultViewModel, 0, len(state.Results)),
 	}
-	for _, count := range result.StatusCounts {
-		vm.StatusCounts = append(vm.StatusCounts, boardStatusCountViewModel{Status: string(count.EffectiveStatus), Count: int(count.Count)})
-	}
-	reservationsByAttempt := boardReservationsByAttempt(result.ActiveReservations)
-	gatesByAttempt := boardGatesByAttempt(result.AttemptGates)
-	for _, attempt := range result.ActiveAttempts {
-		reservations := reservationsByAttempt[attempt.AttemptID]
-		gates, hasGates := gatesByAttempt[attempt.AttemptID]
-		vm.ActiveAttempts = append(vm.ActiveAttempts, boardActiveAttemptViewModel{
-			AttemptID:       attempt.AttemptID,
-			IssueLabel:      issueDisplayLabel(attempt.IssueID, attempt.IssueDisplayID, mapping),
-			IssueHref:       boardIssuePath(attempt.IssueID, issueDisplayLabel(attempt.IssueID, attempt.IssueDisplayID, mapping)),
-			HasIssueLink:    true,
-			IssueTitle:      attempt.IssueTitle,
-			Kind:            string(attempt.Kind),
-			SessionLabel:    sessionLabel(attempt.SessionLabel),
-			StartedAt:       attempt.StartedAt.Format(time.RFC3339),
-			LeaseExpiresAt:  attempt.LeaseExpiresAt.Format(time.RFC3339),
-			Reservations:    reservations,
-			HasReservations: len(reservations) > 0,
-			GateProgress:    boardGateProgressText(gates, hasGates),
-			GateUnmet:       boardGateUnmetLines(gates),
-			HasGateUnmet:    len(gates.Unmet) > 0,
-		})
-	}
-	for _, issue := range result.BlockedIssues {
-		label := issueDisplayLabel(issue.Issue.ID, issue.Issue.DisplayID, mapping)
-		vm.BlockedIssues = append(vm.BlockedIssues, boardIssueRowViewModel{
-			Label:         label,
-			Title:         issue.Title,
-			BlockedReason: blockedReasonValue(issue.BlockedReason),
-			IssueHref:     boardIssuePath(issue.Issue.ID, label),
-			HasIssueLink:  true,
-		})
-	}
-	for _, request := range result.ReviewRequests {
-		label := issueDisplayLabel(request.IssueID, "", reviewMapping)
-		vm.ReviewRequests = append(vm.ReviewRequests, boardReviewRequestViewModel{
-			ID:            request.ID,
-			IssueLabel:    label,
-			IssueHref:     boardIssuePath(request.IssueID, label),
-			HasIssueLink:  true,
-			Status:        string(request.Status),
-			TargetVersion: int(request.TargetIssueVersion),
-			CreatedAt:     request.CreatedAt.Format(time.RFC3339),
-		})
-	}
-	vm.SearchResults = make([]boardSearchResultViewModel, 0, len(state.Results))
 	for _, result := range state.Results {
 		issueLabel := ""
 		issueHref := ""

@@ -1,0 +1,60 @@
+{{define "boardStatusCountsSection"}}<section>
+<h2>Status counts</h2>
+{{if .StatusCounts}}
+<div class="table-scroll"><table>
+<thead><tr><th>Effective status</th><th>Count</th></tr></thead>
+<tbody>
+{{range .StatusCounts}}<tr><td>{{.Status}}</td><td>{{.Count}}</td></tr>
+{{end}}</tbody>
+</table></div>
+{{else}}<p class="empty">No issues yet.</p>
+{{end}}
+</section>{{end}}
+{{define "boardActiveAttemptsSection"}}<section>
+<h2>Active (leased) attempts</h2>
+<p class="generated">{{.ActiveReservationCount}} active resource reservation{{if ne .ActiveReservationCount 1}}s{{end}}, shown grouped under the attempt that holds each one.</p>
+{{if .ActiveAttempts}}
+<div class="table-scroll"><table>
+<thead><tr><th>Attempt</th><th>Issue</th><th>Title</th><th>Kind</th><th>Session label</th><th>Started</th><th>Lease expires</th><th>Reservations</th><th>Gates</th></tr></thead>
+<tbody>
+{{range .ActiveAttempts}}<tr><td>{{.AttemptID}}</td><td>{{if .HasIssueLink}}<a href="{{.IssueHref}}">{{.IssueLabel}}</a>{{else}}{{.IssueLabel}}{{end}}</td><td>{{.IssueTitle}}</td><td>{{.Kind}}</td><td>{{.SessionLabel}}</td><td>{{.StartedAt}}</td><td>{{.LeaseExpiresAt}}</td><td>{{if .HasReservations}}<ul class="reservations">{{range .Reservations}}<li>{{.Kind}}: {{.DisplayValue}}</li>
+{{end}}</ul>{{else}}—{{end}}</td><td>{{.GateProgress}}{{if .HasGateUnmet}}<ul class="gates">{{range .GateUnmet}}<li>{{.}}</li>
+{{end}}</ul>{{end}}</td></tr>
+{{end}}</tbody>
+</table></div>
+{{else}}<p class="empty">No active attempts.</p>
+{{end}}
+{{if .UnlistedReservations}}<h3>Reservations for other active attempts</h3>
+<div class="table-scroll"><table>
+<thead><tr><th>Attempt</th><th>Issue</th><th>Reservations</th></tr></thead>
+<tbody>{{range .UnlistedReservations}}<tr><td>{{.AttemptID}}</td><td>{{.IssueLabel}}</td><td><ul class="reservations">{{range .Reservations}}<li>{{.Kind}}: {{.DisplayValue}}</li>{{end}}</ul></td></tr>{{end}}</tbody>
+</table></div>{{end}}
+{{if .ActiveAttemptsTruncated}}<p class="empty">Showing the first 100 active attempts; more exist.</p>{{end}}
+{{if .ActiveReservationsTruncated}}<p class="empty">Showing the first 100 resource reservations; more exist.</p>{{end}}
+</section>{{end}}
+{{define "boardBlockedIssuesSection"}}<section>
+<h2>Blocked issues</h2>
+{{if .BlockedIssues}}
+<div class="table-scroll"><table>
+<thead><tr><th>Issue</th><th>Title</th><th>Blocked reason</th></tr></thead>
+<tbody>
+{{range .BlockedIssues}}<tr><td>{{if .HasIssueLink}}<a href="{{.IssueHref}}">{{.Label}}</a>{{else}}{{.Label}}{{end}}</td><td>{{.Title}}</td><td>{{.BlockedReason}}</td></tr>
+{{end}}</tbody>
+</table></div>
+{{else}}<p class="empty">No blocked issues.</p>
+{{end}}
+{{if .BlockedIssuesTruncated}}<p class="empty">Showing the first 100 blocked issues; more exist.</p>{{end}}
+</section>{{end}}
+{{define "boardReviewRequestsSection"}}<section>
+<h2>Open review requests</h2>
+{{if .ReviewRequests}}
+<div class="table-scroll"><table>
+<thead><tr><th>Request</th><th>Issue</th><th>Status</th><th>Target version</th><th>Created</th></tr></thead>
+<tbody>
+{{range .ReviewRequests}}<tr><td>{{.ID}}</td><td>{{if .HasIssueLink}}<a href="{{.IssueHref}}">{{.IssueLabel}}</a>{{else}}{{.IssueLabel}}{{end}}</td><td>{{.Status}}</td><td>{{.TargetVersion}}</td><td>{{.CreatedAt}}</td></tr>
+{{end}}</tbody>
+</table></div>
+{{else}}<p class="empty">No open review requests.</p>
+{{end}}
+{{if .ReviewRequestsTruncated}}<p class="empty">Showing the first 100 open review requests; more exist.</p>{{end}}
+</section>{{end}}
