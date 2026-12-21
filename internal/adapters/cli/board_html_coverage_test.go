@@ -204,33 +204,76 @@ func tableRowFor(t *testing.T, html, marker string) string {
 	return html[rowStart : index+rowEnd+len("</tr>")]
 }
 
-func TestEffectiveStatusForIssueUsesOnlyUnexpiredActiveAttempts(t *testing.T) {
+func TestEffectiveStatusForIssueUsesSnapshotAndOperationTimeNeverWallClockOrHistory(t *testing.T) {
 	now := time.Now()
+	issue := domain.Issue{ID: "issue-1", Status: domain.StatusReady}
 	tests := []struct {
-		name    string
-		attempt *domain.WorkAttempt
-		want    domain.EffectiveStatus
+		name   string
+		detail domain.IssueDetail
+		want   domain.EffectiveStatus
 	}{
-		{name: "no attempt", want: domain.EffectiveStatusReady},
-		{name: "completed", attempt: &domain.WorkAttempt{Status: domain.AttemptStatusCompleted, LeaseExpiresAt: now.Add(time.Hour)}, want: domain.EffectiveStatusReady},
-		{name: "expired", attempt: &domain.WorkAttempt{Status: domain.AttemptStatusActive, LeaseExpiresAt: now.Add(-time.Hour)}, want: domain.EffectiveStatusReady},
-		{name: "active", attempt: &domain.WorkAttempt{Status: domain.AttemptStatusActive, LeaseExpiresAt: now.Add(time.Hour)}, want: domain.EffectiveStatusInProgress},
+		{
+			name:   "matching root fast path",
+			detail: domain.IssueDetail{Issue: issue, RootIssueProjection: &domain.IssueProjection{Issue: issue, EffectiveStatus: domain.EffectiveStatusInProgress}, LatestAttempt: &domain.WorkAttempt{Status: domain.AttemptStatusCompleted}},
+			want:   domain.EffectiveStatusInProgress,
+		},
+		{
+			name:   "missing root uses live status",
+			detail: domain.IssueDetail{Issue: issue, LiveEffectiveStatus: domain.EffectiveStatusInProgress},
+			want:   domain.EffectiveStatusInProgress,
+		},
+		{
+			name:   "invalid root falls back to live status",
+			detail: domain.IssueDetail{Issue: issue, RootIssueProjection: &domain.IssueProjection{Issue: issue, EffectiveStatus: domain.EffectiveStatus("invalid")}, LiveEffectiveStatus: domain.EffectiveStatusInProgress},
+			want:   domain.EffectiveStatusInProgress,
+		},
+		{
+			name:   "mismatched root falls back to matching graph node",
+			detail: domain.IssueDetail{Issue: issue, RootIssueProjection: &domain.IssueProjection{Issue: domain.Issue{ID: "other"}, EffectiveStatus: domain.EffectiveStatusBlocked}, Graph: domain.GraphResult{Nodes: []domain.IssueProjection{{Issue: issue, EffectiveStatus: domain.EffectiveStatusInProgress}}}},
+			want:   domain.EffectiveStatusInProgress,
+		},
+		{
+			name:   "unexpired LatestAttempt alone never triggers wall-clock in_progress",
+			detail: domain.IssueDetail{Issue: issue, LatestAttempt: &domain.WorkAttempt{Status: domain.AttemptStatusActive, LeaseExpiresAt: now.Add(time.Hour)}},
+			want:   domain.EffectiveStatusReady,
+		},
+		{
+			name:   "completed attempt falls back to stored status",
+			detail: domain.IssueDetail{Issue: issue, LatestAttempt: &domain.WorkAttempt{Status: domain.AttemptStatusCompleted, LeaseExpiresAt: now.Add(time.Hour)}},
+			want:   domain.EffectiveStatusReady,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			detail := domain.IssueDetail{Issue: domain.Issue{Status: domain.StatusReady}, LatestAttempt: tt.attempt}
-			if got := EffectiveStatusForIssue(detail); got != tt.want {
+			if got := EffectiveStatusForIssue(tt.detail); got != tt.want {
 				t.Fatalf("effective status = %q, want %q", got, tt.want)
 			}
 		})
 	}
-	detail := domain.IssueDetail{
-		Issue:               domain.Issue{ID: "issue", Status: domain.StatusReady},
-		RootIssueProjection: &domain.IssueProjection{Issue: domain.Issue{ID: "issue"}, EffectiveStatus: domain.EffectiveStatusInProgress},
-		LatestAttempt:       &domain.WorkAttempt{Status: domain.AttemptStatusCompleted},
+
+	// HTML rendering uses precomputed LiveEffectiveStatus even without root projection or attempt history.
+	archivedAt := time.Date(2026, 8, 6, 14, 0, 0, 0, time.UTC)
+	outOfWindow := domain.IssueDetail{
+		Issue:               domain.Issue{ID: "issue-2", DisplayID: "ISSUE-2", Title: "Out of window", Status: domain.StatusReady, Type: domain.TypeTask, Priority: domain.PriorityMedium, Version: 1, CreatedAt: archivedAt, UpdatedAt: archivedAt},
+		LiveEffectiveStatus: domain.EffectiveStatusInProgress,
 	}
-	if got := EffectiveStatusForIssue(detail); got != domain.EffectiveStatusInProgress {
-		t.Fatalf("snapshot effective status = %q, want in_progress", got)
+	html, err := renderIssueDetailHTML(outOfWindow)
+	if err != nil {
+		t.Fatalf("renderIssueDetailHTML(outOfWindow): %v", err)
+	}
+	if !strings.Contains(html, "Effective status: in_progress") {
+		t.Fatalf("out-of-window active HTML missing effective status in_progress:\n%s", html)
+	}
+	archived := domain.IssueDetail{
+		Issue:               domain.Issue{ID: "issue-3", DisplayID: "ISSUE-3", Title: "Archived", Status: domain.StatusDone, Type: domain.TypeTask, Priority: domain.PriorityLow, Version: 2, CreatedAt: archivedAt, UpdatedAt: archivedAt, ArchivedAt: &archivedAt},
+		LiveEffectiveStatus: domain.EffectiveStatusDone,
+	}
+	archivedHTML, err := renderIssueDetailHTML(archived)
+	if err != nil {
+		t.Fatalf("renderIssueDetailHTML(archived): %v", err)
+	}
+	if !strings.Contains(archivedHTML, "Effective status: done") {
+		t.Fatalf("archived HTML missing effective status done:\n%s", archivedHTML)
 	}
 }
 

@@ -1873,10 +1873,10 @@ type BoardGraph struct {
 }
 
 func boardReservationIssueDisplayID(byIssue, byAttempt map[string]string, reservation domain.Reservation) string {
-	if displayID := byIssue[reservation.IssueID]; displayID != "" {
+	if displayID := strings.TrimSpace(byIssue[reservation.IssueID]); displayID != "" {
 		return displayID
 	}
-	return byAttempt[reservation.AttemptID]
+	return strings.TrimSpace(byAttempt[reservation.AttemptID])
 }
 
 func boardResponseFromDomain(result domain.BoardResult) BoardResponse {
@@ -1892,15 +1892,13 @@ func boardResponseFromDomain(result domain.BoardResult) BoardResponse {
 			StartedAt: item.StartedAt.UTC(), LeaseExpiresAt: item.LeaseExpiresAt.UTC(),
 		}
 	}
-	issueDisplayIDByAttempt := make(map[string]string, len(result.ActiveAttempts))
-	for _, attempt := range result.ActiveAttempts {
-		issueDisplayIDByAttempt[attempt.AttemptID] = attempt.IssueDisplayID
-	}
+	issueDisplayIDs := boardIssueDisplayIDMapping(result)
+	issueDisplayIDByAttempt := boardAttemptIssueDisplayIDMap(result.ActiveAttempts)
 	attemptGates := boardAttemptGatesFromDomain(result.AttemptGates)
 	reservations := make([]BoardReservation, len(result.ActiveReservations))
 	for index, item := range result.ActiveReservations {
 		reservations[index] = BoardReservation{
-			ID: item.ID, IssueID: item.IssueID, IssueDisplayID: boardReservationIssueDisplayID(result.IssueDisplayIDs, issueDisplayIDByAttempt, item),
+			ID: item.ID, IssueID: item.IssueID, IssueDisplayID: boardReservationIssueDisplayID(issueDisplayIDs, issueDisplayIDByAttempt, item),
 			AttemptID: item.AttemptID, Kind: string(item.Kind), DisplayValue: item.DisplayValue,
 		}
 	}

@@ -69,17 +69,7 @@ func buildBoardSearchStatusMessage(query string, count int, hasMore bool, invali
 }
 
 func EffectiveStatusForIssue(detail domain.IssueDetail) domain.EffectiveStatus {
-	if root := detail.RootIssueProjection; root != nil && root.ID == detail.Issue.ID && root.EffectiveStatus.Valid() {
-		return root.EffectiveStatus
-	}
-	active := detail.LatestAttempt != nil &&
-		detail.LatestAttempt.Status == domain.AttemptStatusActive &&
-		detail.LatestAttempt.LeaseExpiresAt.After(time.Now())
-	status, err := domain.EffectiveStatusFor(detail.Issue.Status, active)
-	if err != nil {
-		return domain.EffectiveStatus(detail.Issue.Status)
-	}
-	return status
+	return domain.ResolveIssueDetailEffectiveStatus(detail)
 }
 
 func formatIssueDetailTimestamp(value time.Time) string {

@@ -496,14 +496,25 @@ func semanticBoardETag(result domain.BoardResult) string {
 	for index, item := range result.ActiveAttempts {
 		payload.ActiveAttempts[index] = boardETagActiveAttempt{AttemptID: item.AttemptID, IssueID: item.IssueID, IssueDisplayID: item.IssueDisplayID, IssueTitle: item.IssueTitle, Kind: string(item.Kind), SessionID: copyOptionalString(item.SessionID), SessionLabel: copyOptionalString(item.SessionLabel), StartedAt: item.StartedAt.UTC(), LeaseExpiresAt: item.LeaseExpiresAt.UTC()}
 	}
+	issueDisplayIDs := boardIssueDisplayIDMapping(result)
+	issueDisplayIDByAttempt := boardAttemptIssueDisplayIDMap(result.ActiveAttempts)
 	for index, item := range result.ActiveReservations {
-		payload.ActiveReservations[index] = boardETagReservation{ID: item.ID, IssueID: item.IssueID, AttemptID: item.AttemptID, Kind: string(item.Kind), DisplayValue: item.DisplayValue, Status: string(item.Status), Version: item.Version}
+		payload.ActiveReservations[index] = boardETagReservation{
+			ID:             item.ID,
+			IssueID:        item.IssueID,
+			IssueDisplayID: boardReservationIssueDisplayID(issueDisplayIDs, issueDisplayIDByAttempt, item),
+			AttemptID:      item.AttemptID,
+			Kind:           string(item.Kind),
+			DisplayValue:   item.DisplayValue,
+			Status:         string(item.Status),
+			Version:        item.Version,
+		}
 	}
 	for index, item := range result.BlockedIssues {
 		payload.BlockedIssues[index] = issueFromDomainProjection(item)
 	}
 	for index, item := range result.ReviewRequests {
-		payload.ReviewRequests[index] = boardETagReviewRequest{ID: item.ID, IssueID: item.IssueID, IssueDisplayID: result.IssueDisplayIDs[item.IssueID], Status: string(item.Status), TargetIssueVersion: item.TargetIssueVersion, CreatedAt: item.CreatedAt.UTC()}
+		payload.ReviewRequests[index] = boardETagReviewRequest{ID: item.ID, IssueID: item.IssueID, IssueDisplayID: issueDisplayIDs[item.IssueID], Status: string(item.Status), TargetIssueVersion: item.TargetIssueVersion, CreatedAt: item.CreatedAt.UTC()}
 	}
 	for index, item := range result.PlanningGraph.Nodes {
 		payload.PlanningGraph.Nodes[index] = issueFromDomainProjection(item)
@@ -588,13 +599,14 @@ type boardETagPayload struct {
 }
 
 type boardETagReservation struct {
-	ID           string `json:"id"`
-	IssueID      string `json:"issue_id"`
-	AttemptID    string `json:"attempt_id"`
-	Kind         string `json:"kind"`
-	DisplayValue string `json:"display_value"`
-	Status       string `json:"status"`
-	Version      int64  `json:"version"`
+	ID             string `json:"id"`
+	IssueID        string `json:"issue_id"`
+	IssueDisplayID string `json:"issue_display_id,omitempty"`
+	AttemptID      string `json:"attempt_id"`
+	Kind           string `json:"kind"`
+	DisplayValue   string `json:"display_value"`
+	Status         string `json:"status"`
+	Version        int64  `json:"version"`
 }
 
 type boardETagStatusCount struct {

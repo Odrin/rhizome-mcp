@@ -233,15 +233,8 @@ type issueDetailActivityItemViewModel struct {
 
 func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewModel {
 	mapping := issueDisplayIDMap(result.PlanningGraph.Nodes)
-	reviewMapping := make(map[string]string, len(mapping)+len(result.IssueDisplayIDs))
-	for issueID, displayID := range mapping {
-		reviewMapping[issueID] = displayID
-	}
-	for issueID, displayID := range result.IssueDisplayIDs {
-		if candidate := strings.TrimSpace(displayID); candidate != "" {
-			reviewMapping[issueID] = candidate
-		}
-	}
+	reviewMapping := boardIssueDisplayIDMapping(result)
+	byAttempt := boardAttemptIssueDisplayIDMap(result.ActiveAttempts)
 	vm := boardStaticPageViewModel{
 		Title:                       "Rhizome status board",
 		GeneratedAt:                 result.GeneratedAt.Format(time.RFC3339),
@@ -249,7 +242,7 @@ func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewM
 		StatusCounts:                make([]boardStatusCountViewModel, 0, len(result.StatusCounts)),
 		ActiveAttempts:              make([]boardActiveAttemptViewModel, 0, len(result.ActiveAttempts)),
 		ActiveReservationCount:      len(result.ActiveReservations),
-		UnlistedReservations:        boardUnlistedReservations(result.ActiveReservations, result.ActiveAttempts, reviewMapping),
+		UnlistedReservations:        boardUnlistedReservations(result.ActiveReservations, result.ActiveAttempts, reviewMapping, byAttempt),
 		BlockedIssues:               make([]boardIssueRowViewModel, 0, len(result.BlockedIssues)),
 		ReviewRequests:              make([]boardReviewRequestViewModel, 0, len(result.ReviewRequests)),
 		PlanningGraphSVG:            template.HTML(renderBoardGraphSVG(result.PlanningGraph)),
@@ -304,15 +297,8 @@ func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewM
 
 func newBoardServedPageViewModel(result domain.BoardResult, state servedBoardSearchState) boardServedPageViewModel {
 	mapping := issueDisplayIDMap(result.PlanningGraph.Nodes)
-	reviewMapping := make(map[string]string, len(mapping)+len(result.IssueDisplayIDs))
-	for issueID, displayID := range mapping {
-		reviewMapping[issueID] = displayID
-	}
-	for issueID, displayID := range result.IssueDisplayIDs {
-		if candidate := strings.TrimSpace(displayID); candidate != "" {
-			reviewMapping[issueID] = candidate
-		}
-	}
+	reviewMapping := boardIssueDisplayIDMapping(result)
+	byAttempt := boardAttemptIssueDisplayIDMap(result.ActiveAttempts)
 	vm := boardServedPageViewModel{
 		Title:                       "Rhizome status board",
 		GeneratedAt:                 result.GeneratedAt.Format(time.RFC3339),
@@ -330,7 +316,7 @@ func newBoardServedPageViewModel(result domain.BoardResult, state servedBoardSea
 		StatusCounts:                make([]boardStatusCountViewModel, 0, len(result.StatusCounts)),
 		ActiveAttempts:              make([]boardActiveAttemptViewModel, 0, len(result.ActiveAttempts)),
 		ActiveReservationCount:      len(result.ActiveReservations),
-		UnlistedReservations:        boardUnlistedReservations(result.ActiveReservations, result.ActiveAttempts, reviewMapping),
+		UnlistedReservations:        boardUnlistedReservations(result.ActiveReservations, result.ActiveAttempts, reviewMapping, byAttempt),
 		BlockedIssues:               make([]boardIssueRowViewModel, 0, len(result.BlockedIssues)),
 		ReviewRequests:              make([]boardReviewRequestViewModel, 0, len(result.ReviewRequests)),
 		PlanningGraphSVG:            template.HTML(renderServedBoardGraphSVG(result.PlanningGraph)),
@@ -599,7 +585,31 @@ func boardReservationsByAttempt(reservations []domain.Reservation) map[string][]
 	return grouped
 }
 
-func boardUnlistedReservations(reservations []domain.Reservation, attempts []domain.ActiveAttemptSummary, mapping map[string]string) []boardUnlistedReservationViewModel {
+func boardIssueDisplayIDMapping(result domain.BoardResult) map[string]string {
+	mapping := issueDisplayIDMap(result.PlanningGraph.Nodes)
+	combined := make(map[string]string, len(mapping)+len(result.IssueDisplayIDs))
+	for issueID, displayID := range mapping {
+		combined[issueID] = displayID
+	}
+	for issueID, displayID := range result.IssueDisplayIDs {
+		if candidate := strings.TrimSpace(displayID); candidate != "" {
+			combined[issueID] = candidate
+		}
+	}
+	return combined
+}
+
+func boardAttemptIssueDisplayIDMap(attempts []domain.ActiveAttemptSummary) map[string]string {
+	byAttempt := make(map[string]string, len(attempts))
+	for _, attempt := range attempts {
+		if displayID := strings.TrimSpace(attempt.IssueDisplayID); displayID != "" {
+			byAttempt[attempt.AttemptID] = displayID
+		}
+	}
+	return byAttempt
+}
+
+func boardUnlistedReservations(reservations []domain.Reservation, attempts []domain.ActiveAttemptSummary, byIssue, byAttempt map[string]string) []boardUnlistedReservationViewModel {
 	visible := make(map[string]bool, len(attempts))
 	for _, attempt := range attempts {
 		visible[attempt.AttemptID] = true
@@ -616,7 +626,7 @@ func boardUnlistedReservations(reservations []domain.Reservation, attempts []dom
 			indexes[reservation.AttemptID] = index
 			groups = append(groups, boardUnlistedReservationViewModel{
 				AttemptID:  reservation.AttemptID,
-				IssueLabel: issueDisplayLabel(reservation.IssueID, "", mapping),
+				IssueLabel: issueDisplayLabel(reservation.IssueID, boardReservationIssueDisplayID(byIssue, byAttempt, reservation), nil),
 			})
 		}
 		groups[index].Reservations = append(groups[index].Reservations, boardReservationRowViewModel{

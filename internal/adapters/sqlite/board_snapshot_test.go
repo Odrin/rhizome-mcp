@@ -1018,3 +1018,135 @@ func TestBoardSnapshotWatermarkDetectsClockOnlyLeaseExpiry(t *testing.T) {
 		t.Fatalf("service.GetBoardWatermark() = %q, want %q, err=%v", serviceWAfter, wAfterExpiry, err)
 	}
 }
+
+func TestIssueDetailSnapshotEffectiveStatusAcrossLifecycleStates(t *testing.T) {
+	_, _, _, fakeClock, bundle := openBoardSnapshotFixture(t)
+	ctx := context.Background()
+
+	assertStatus := func(t *testing.T, detail domain.IssueDetail, want domain.EffectiveStatus) {
+		t.Helper()
+		if got := detail.RootIssueProjection.EffectiveStatus; got != want {
+			t.Fatalf("RootIssueProjection.EffectiveStatus = %q, want %q", got, want)
+		}
+		if got := detail.LiveEffectiveStatus; got != want {
+			t.Fatalf("LiveEffectiveStatus = %q, want %q", got, want)
+		}
+		if got := domain.ResolveIssueDetailEffectiveStatus(detail); got != want {
+			t.Fatalf("ResolveIssueDetailEffectiveStatus(fast) = %q, want %q", got, want)
+		}
+		for _, tc := range []struct {
+			name string
+			root *domain.IssueProjection
+		}{
+			{name: "missing", root: nil},
+			{name: "invalid", root: &domain.IssueProjection{Issue: detail.Issue, EffectiveStatus: domain.EffectiveStatus("invalid")}},
+			{name: "mismatched", root: &domain.IssueProjection{Issue: domain.Issue{ID: "01ARZ3NDEKTSV4RRFFQ69G5FZZ"}, EffectiveStatus: domain.EffectiveStatusCancelled}},
+		} {
+			copyDetail := detail
+			copyDetail.RootIssueProjection = tc.root
+			if got := domain.ResolveIssueDetailEffectiveStatus(copyDetail); got != want {
+				t.Fatalf("%s root fallback = %q, want %q", tc.name, got, want)
+			}
+		}
+	}
+
+	t.Run("finished attempt", func(t *testing.T) {
+		issue, err := bundle.IssueService.CreateIssue(ctx, domain.CreateIssueInput{
+			Type: domain.TypeTask, Title: "Finished detail", Status: domain.StatusReady, Priority: domain.PriorityMedium,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		claim, err := bundle.AttemptService.ClaimIssue(ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := domain.StatusDone
+		if _, err := bundle.AttemptService.FinishAttempt(ctx, domain.FinishAttemptInput{
+			AttemptID: claim.Attempt.ID, LeaseToken: claim.LeaseToken, Outcome: domain.AttemptOutcomeCompleted,
+			ResultSummary: "done", TargetIssueStatus: &done,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		detail, err := bundle.IssueDetailService.GetIssueDetail(ctx, issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertStatus(t, detail, domain.EffectiveStatusDone)
+	})
+
+	t.Run("expired lease before cleanup", func(t *testing.T) {
+		issue, err := bundle.IssueService.CreateIssue(ctx, domain.CreateIssueInput{
+			Type: domain.TypeTask, Title: "Expired detail", Status: domain.StatusReady, Priority: domain.PriorityMedium,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaseSeconds := 60
+		if _, err := bundle.AttemptService.ClaimIssue(ctx, domain.ClaimIssueInput{
+			IssueID: issue.ID, LeaseSeconds: &leaseSeconds,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fakeClock.Advance(2 * time.Minute)
+		detail, err := bundle.IssueDetailService.GetIssueDetail(ctx, issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if detail.LatestAttempt == nil || detail.LatestAttempt.Status != domain.AttemptStatusActive {
+			t.Fatalf("expected un-swept active row in LatestAttempt, got %#v", detail.LatestAttempt)
+		}
+		assertStatus(t, detail, domain.EffectiveStatusReady)
+	})
+
+	t.Run("active attempt outside latest 20 activity items", func(t *testing.T) {
+		issue, err := bundle.IssueService.CreateIssue(ctx, domain.CreateIssueInput{
+			Type: domain.TypeTask, Title: "Old active attempt", Status: domain.StatusReady, Priority: domain.PriorityMedium,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaseSeconds := 3600
+		if _, err := bundle.AttemptService.ClaimIssue(ctx, domain.ClaimIssueInput{
+			IssueID: issue.ID, LeaseSeconds: &leaseSeconds,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 25 {
+			fakeClock.Advance(time.Second)
+			if _, err := bundle.CommentService.AddComment(ctx, domain.AddCommentInput{
+				IssueID: issue.ID, Content: fmt.Sprintf("comment %d", i),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		detail, err := bundle.IssueDetailService.GetIssueDetail(ctx, issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if detail.LatestAttempt != nil {
+			t.Fatalf("expected LatestAttempt outside 20-row window to be nil, got %#v", detail.LatestAttempt)
+		}
+		assertStatus(t, detail, domain.EffectiveStatusInProgress)
+	})
+
+	t.Run("archived issue", func(t *testing.T) {
+		issue, err := bundle.IssueService.CreateIssue(ctx, domain.CreateIssueInput{
+			Type: domain.TypeTask, Title: "Archived detail", Status: domain.StatusDone, Priority: domain.PriorityLow,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fakeClock.Advance(time.Second)
+		if _, err := bundle.IssueService.ArchiveIssue(ctx, domain.ArchiveIssueInput{
+			IssueID: issue.ID, ExpectedVersion: issue.Issue.Version,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		detail, err := bundle.IssueDetailService.GetIssueDetail(ctx, issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertStatus(t, detail, domain.EffectiveStatusDone)
+	})
+}

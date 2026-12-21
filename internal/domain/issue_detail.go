@@ -12,6 +12,7 @@ package domain
 type IssueDetail struct {
 	Issue               Issue
 	RootIssueProjection *IssueProjection
+	LiveEffectiveStatus EffectiveStatus `json:"-"`
 	Graph               GraphResult
 	Activity            IssueActivity
 	LatestAttempt       *WorkAttempt
@@ -65,6 +66,7 @@ func AssembleIssueDetail(issue Issue, graph GraphResult, activity IssueActivity,
 	return IssueDetail{
 		Issue:               issue,
 		RootIssueProjection: rootProjection,
+		LiveEffectiveStatus: rootProjection.EffectiveStatus,
 		Graph:               graph,
 		Activity:            activity,
 		LatestAttempt:       latestAttempt,
@@ -74,4 +76,29 @@ func AssembleIssueDetail(issue Issue, graph GraphResult, activity IssueActivity,
 		HasMoreReservations: hasMoreReservations,
 		Gates:               gates,
 	}, nil
+}
+
+// ResolveIssueDetailEffectiveStatus returns the issue's effective status using
+// the matching-root projection fast path, then any matching graph node, then
+// the precomputed live status snapshot, and finally the stored status. It never
+// reads wall-clock time or derives live state from bounded attempt history.
+func ResolveIssueDetailEffectiveStatus(detail IssueDetail) EffectiveStatus {
+	if root := detail.RootIssueProjection; root != nil && root.ID == detail.Issue.ID && root.EffectiveStatus.Valid() {
+		return root.EffectiveStatus
+	}
+	if detail.Issue.ID != "" {
+		for _, node := range detail.Graph.Nodes {
+			if node.ID == detail.Issue.ID && node.EffectiveStatus.Valid() {
+				return node.EffectiveStatus
+			}
+		}
+	}
+	if detail.LiveEffectiveStatus.Valid() {
+		return detail.LiveEffectiveStatus
+	}
+	status, err := EffectiveStatusFor(detail.Issue.Status, false)
+	if err != nil {
+		return EffectiveStatus(detail.Issue.Status)
+	}
+	return status
 }

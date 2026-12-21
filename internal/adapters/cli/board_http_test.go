@@ -633,6 +633,83 @@ func TestBoardPageXBoardETagUsesExactRenderedResult(t *testing.T) {
 	}
 }
 
+func TestBoardOutOfBoundReservationDisplayIDUpdatesJSONHTMLAndETagTogether(t *testing.T) {
+	boardA := boardResultFixture()
+	boardA.ActiveAttempts = nil
+	boardA.PlanningGraph = domain.GraphResult{Nodes: []domain.IssueProjection{}, Edges: []domain.GraphEdge{}}
+	boardA.ActiveReservations = []domain.Reservation{{
+		ID:           "res-1",
+		IssueID:      "issue-outside-bounds",
+		AttemptID:    "attempt-outside-bounds",
+		Kind:         domain.ResourceKindFile,
+		DisplayValue: "outside.go",
+		Status:       domain.ReservationStatusActive,
+		Version:      1,
+	}}
+	boardA.IssueDisplayIDs = map[string]string{"issue-outside-bounds": "ISSUE-100"}
+
+	boardB := boardA
+	boardB.IssueDisplayIDs = map[string]string{"issue-outside-bounds": "ISSUE-200"}
+
+	handlerA := NewBoardHTTPHandler(&stubBoardService{board: boardA})
+	handlerB := NewBoardHTTPHandler(&stubBoardService{board: boardB})
+
+	fetch := func(handler http.Handler) (jsonLabel, htmlBody, apiETag, pageETag string) {
+		t.Helper()
+		apiRec := httptest.NewRecorder()
+		handler.ServeHTTP(apiRec, httptest.NewRequest(http.MethodGet, "/api/board", nil))
+		if apiRec.Code != http.StatusOK {
+			t.Fatalf("GET /api/board status = %d, want 200", apiRec.Code)
+		}
+		var resp BoardResponse
+		if err := json.Unmarshal(apiRec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode /api/board: %v", err)
+		}
+		if len(resp.ActiveReservations) != 1 {
+			t.Fatalf("len(ActiveReservations) = %d, want 1", len(resp.ActiveReservations))
+		}
+		pageRec := httptest.NewRecorder()
+		handler.ServeHTTP(pageRec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if pageRec.Code != http.StatusOK {
+			t.Fatalf("GET / status = %d, want 200", pageRec.Code)
+		}
+		return resp.ActiveReservations[0].IssueDisplayID, pageRec.Body.String(), apiRec.Header().Get("ETag"), pageRec.Header().Get("X-Board-ETag")
+	}
+
+	jsonA, htmlA, apiETagA, pageETagA := fetch(handlerA)
+	jsonB, htmlB, apiETagB, pageETagB := fetch(handlerB)
+
+	if jsonA != "ISSUE-100" || jsonB != "ISSUE-200" {
+		t.Fatalf("JSON reservation labels = %q / %q, want ISSUE-100 / ISSUE-200", jsonA, jsonB)
+	}
+	if !strings.Contains(htmlA, "ISSUE-100") || strings.Contains(htmlA, "ISSUE-200") {
+		t.Fatalf("HTML A missing ISSUE-100 or leaked ISSUE-200")
+	}
+	if !strings.Contains(htmlB, "ISSUE-200") || strings.Contains(htmlB, "ISSUE-100") {
+		t.Fatalf("HTML B missing ISSUE-200 or leaked ISSUE-100")
+	}
+	if apiETagA != pageETagA || apiETagA != semanticBoardETag(boardA) {
+		t.Fatalf("ETag mismatch for A: api=%q page=%q semantic=%q", apiETagA, pageETagA, semanticBoardETag(boardA))
+	}
+	if apiETagB != pageETagB || apiETagB != semanticBoardETag(boardB) {
+		t.Fatalf("ETag mismatch for B: api=%q page=%q semantic=%q", apiETagB, pageETagB, semanticBoardETag(boardB))
+	}
+	if apiETagA == apiETagB {
+		t.Fatalf("ETag did not change when out-of-bound reservation display ID changed: %q", apiETagA)
+	}
+
+	// GeneratedAt remains excluded from the semantic ETag and still yields 304.
+	boardATick := boardA
+	boardATick.GeneratedAt = boardA.GeneratedAt.Add(15 * time.Minute)
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Header.Set("If-None-Match", apiETagA)
+	rec304 := httptest.NewRecorder()
+	NewBoardHTTPHandler(&stubBoardService{board: boardATick}).ServeHTTP(rec304, req)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET after GeneratedAt change = %d, want 304", rec304.Code)
+	}
+}
+
 type boardRequestContextKey struct{}
 
 type contextTrackingBoardService struct {
