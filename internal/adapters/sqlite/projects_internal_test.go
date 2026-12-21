@@ -3,7 +3,9 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -359,4 +361,165 @@ func TestReviewTargetStaleUsesSingleQueryAndRetryLocalHead(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type recordingImportExecutor struct {
+	inner   Executor
+	queries []string
+}
+
+func (e *recordingImportExecutor) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	e.queries = append(e.queries, query)
+	return e.inner.ExecContext(ctx, query, args...)
+}
+
+func (e *recordingImportExecutor) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	e.queries = append(e.queries, query)
+	return e.inner.QueryContext(ctx, query, args...)
+}
+
+func (e *recordingImportExecutor) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	e.queries = append(e.queries, query)
+	return e.inner.QueryRowContext(ctx, query, args...)
+}
+
+func TestImportLogicalGatesReadsDestinationEventHeadOnceForMultipleFutureOffsets(t *testing.T) {
+	const (
+		issueID      = "01ARZ3NDEKTSV4RRFFQ69G5FJ0"
+		attemptID    = "01ARZ3NDEKTSV4RRFFQ69G5FJ1"
+		targetID     = "01ARZ3NDEKTSV4RRFFQ69G5FJ2"
+		requestID    = "01ARZ3NDEKTSV4RRFFQ69G5FJ3"
+		approvalSec  = "01ARZ3NDEKTSV4RRFFQ69G5FJ4"
+		approvalComp = "01ARZ3NDEKTSV4RRFFQ69G5FJ5"
+		headQuery    = "SELECT COALESCE(MAX(id), 0) FROM issue_events"
+	)
+
+	seed := func(t *testing.T) (*DB, string) {
+		t.Helper()
+		db, now := openMigratedInternalTestDB(t)
+		ctx := context.Background()
+		if err := db.Write(ctx, func(ctx context.Context, tx Executor) error {
+			stmts := []struct {
+				q    string
+				args []any
+			}{
+				{`INSERT INTO issues(id, sequence_no, type, title, status, priority, version, created_at, updated_at) VALUES (?, 1, 'task', 'Future offsets', 'review', 'medium', 1, ?, ?)`, []any{issueID, now, now}},
+				{`INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at, finished_at) VALUES (?, ?, 'work', 'completed', 1, 0, X'01', ?, ?, ?, ?)`, []any{attemptID, issueID, now, now, now, now}},
+				{`INSERT INTO issue_events(id, issue_id, event_type, payload, created_at, source) VALUES (1, ?, 'issue_created', '{}', ?, 'issue')`, []any{issueID, now}},
+				{`INSERT INTO issue_events(id, issue_id, event_type, payload, created_at, source) VALUES (2, ?, 'issue_updated', '{"changed_fields":["title"]}', ?, 'issue')`, []any{issueID, now}},
+				{`INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at) VALUES (?, ?, 1, 1, '[]', '["security","compliance"]', 1, ?)`, []any{targetID, issueID, now}},
+				{`INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, version, created_at, resolved_at) VALUES (?, ?, ?, 1, 1, '[]', '["security","compliance"]', 'approved', 1, ?, ?)`, []any{requestID, targetID, issueID, now, now}},
+			}
+			for _, s := range stmts {
+				if _, err := tx.ExecContext(ctx, s.q, s.args...); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return db, now
+	}
+
+	buildDoc := func(t *testing.T, now string, approvals []domain.LogicalReviewApproval) (domain.LogicalProjectDocument, domain.LogicalProjectImportDestinationIDs) {
+		t.Helper()
+		payload, err := json.Marshal(domain.LogicalGatesExtension{
+			Version:         domain.LogicalGatesExtensionVersion,
+			ReviewApprovals: approvals,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := domain.LogicalProjectDocument{
+			Version:    4,
+			Extensions: map[string]json.RawMessage{domain.LogicalGatesExtensionKey: payload},
+		}
+		destIDs := domain.LogicalProjectImportDestinationIDs{
+			IssueIDs:          map[string]string{issueID: issueID},
+			AttemptIDs:        map[string]string{attemptID: attemptID},
+			ArtifactIDs:       map[string]string{},
+			ReviewTargetIDs:   map[string]string{targetID: targetID},
+			ReviewRequestIDs:  map[string]string{requestID: requestID},
+			WorkflowPolicyIDs: map[string]string{},
+			GateEvidenceIDs:   map[string]string{},
+			ReviewApprovalIDs: map[string]string{},
+		}
+		for _, a := range approvals {
+			destIDs.ReviewApprovalIDs[a.ID] = a.ID
+		}
+		return doc, destIDs
+	}
+
+	countHeadQueries := func(queries []string) int {
+		count := 0
+		for _, q := range queries {
+			if strings.TrimSpace(q) == headQuery {
+				count++
+			}
+		}
+		return count
+	}
+
+	t.Run("multiple future offsets share one head read", func(t *testing.T) {
+		db, now := seed(t)
+		ctx := context.Background()
+		doc, destIDs := buildDoc(t, now, []domain.LogicalReviewApproval{
+			{ID: approvalSec, IssueID: issueID, TargetID: targetID, RequestID: requestID, AttemptID: attemptID, Purpose: "security", TargetIssueVersion: 1, TargetEventID: 3, Version: 1, CreatedAt: now, FutureCursorOffset: 1},
+			{ID: approvalComp, IssueID: issueID, TargetID: targetID, RequestID: requestID, AttemptID: attemptID, Purpose: "compliance", TargetIssueVersion: 1, TargetEventID: 6, Version: 1, CreatedAt: now, FutureCursorOffset: 4},
+		})
+		var recorder *recordingImportExecutor
+		if err := db.Write(ctx, func(ctx context.Context, tx Executor) error {
+			recorder = &recordingImportExecutor{inner: tx}
+			return importLogicalGates(ctx, recorder, doc, destIDs, domain.NewLogicalEventCursorMapping(nil))
+		}); err != nil {
+			t.Fatalf("importLogicalGates() error = %v", err)
+		}
+		if got := countHeadQueries(recorder.queries); got != 1 {
+			t.Fatalf("destination event head query ran %d times, want 1", got)
+		}
+		gotTargets := map[string]int64{}
+		if err := db.Read(ctx, func(ctx context.Context, query Queryer) error {
+			rows, err := query.QueryContext(ctx, `SELECT purpose, target_event_id FROM review_approvals`)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var purpose string
+				var targetEventID int64
+				if err := rows.Scan(&purpose, &targetEventID); err != nil {
+					return err
+				}
+				gotTargets[purpose] = targetEventID
+			}
+			return rows.Err()
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if gotTargets["security"] != 3 || gotTargets["compliance"] != 6 {
+			t.Fatalf("persisted target_event_id values = %v, want security=3 compliance=6", gotTargets)
+		}
+	})
+
+	t.Run("overflow rejected against shared destination head", func(t *testing.T) {
+		db, now := seed(t)
+		ctx := context.Background()
+		doc, destIDs := buildDoc(t, now, []domain.LogicalReviewApproval{
+			{ID: approvalSec, IssueID: issueID, TargetID: targetID, RequestID: requestID, AttemptID: attemptID, Purpose: "security", TargetIssueVersion: 1, TargetEventID: 3, Version: 1, CreatedAt: now, FutureCursorOffset: 1},
+			{ID: approvalComp, IssueID: issueID, TargetID: targetID, RequestID: requestID, AttemptID: attemptID, Purpose: "compliance", TargetIssueVersion: 1, TargetEventID: math.MaxInt64, Version: 1, CreatedAt: now, FutureCursorOffset: math.MaxInt64 - 1},
+		})
+		var recorder *recordingImportExecutor
+		err := db.Write(ctx, func(ctx context.Context, tx Executor) error {
+			recorder = &recordingImportExecutor{inner: tx}
+			return importLogicalGates(ctx, recorder, doc, destIDs, domain.NewLogicalEventCursorMapping(nil))
+		})
+		var domainErr *domain.Error
+		if !errors.As(err, &domainErr) || domainErr.Code != domain.CodeLimitExceeded {
+			t.Fatalf("overflow importLogicalGates() error = %v, want LIMIT_EXCEEDED", err)
+		}
+		if got := countHeadQueries(recorder.queries); got != 1 {
+			t.Fatalf("destination event head query ran %d times on overflow, want 1", got)
+		}
+	})
 }

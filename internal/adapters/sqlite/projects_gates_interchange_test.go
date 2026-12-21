@@ -1333,3 +1333,287 @@ func TestExportLogicalProjectVersionMatchesDomainSerializer(t *testing.T) {
 		})
 	}
 }
+
+func TestLogicalProjectTwoSuccessiveRoundTripsAndMidImportRollback(t *testing.T) {
+	ctx := context.Background()
+	db, now := openProjectDatabase(t, "r7-roundtrip", "Round trip instructions")
+	timestamp := sqlite.FormatStorageTime(now)
+
+	const (
+		issueID         = "01ARZ3NDEKTSV4RRFFQ69G5FK0"
+		otherIssueID    = "01ARZ3NDEKTSV4RRFFQ69G5FK1"
+		attemptID       = "01ARZ3NDEKTSV4RRFFQ69G5FK2"
+		activeAttemptID = "01ARZ3NDEKTSV4RRFFQ69G5FK3"
+		policyID        = "01ARZ3NDEKTSV4RRFFQ69G5FK4"
+		targetID        = "01ARZ3NDEKTSV4RRFFQ69G5FK5"
+		requestID       = "01ARZ3NDEKTSV4RRFFQ69G5FK6"
+		approvalSecID   = "01ARZ3NDEKTSV4RRFFQ69G5FK7"
+		approvalCompID  = "01ARZ3NDEKTSV4RRFFQ69G5FK8"
+		approvalAuditID = "01ARZ3NDEKTSV4RRFFQ69G5FK9"
+	)
+
+	opaquePayload := fmt.Sprintf(`{"changed_fields":["priority"],"opaque_issue_ref":"%s","request_id":"%s"}`, issueID, requestID)
+	reviewEventPayload := fmt.Sprintf(`{"request_id":"%s","target_id":"%s"}`, requestID, targetID)
+	requirementsJSON := `[{"key":"sec","kind":"review_approval","purpose":"security"},{"key":"comp","kind":"review_approval","purpose":"compliance"},{"key":"aud","kind":"review_approval","purpose":"audit"}]`
+
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		stmts := []struct {
+			q    string
+			args []any
+		}{
+			{`INSERT INTO issues(id, sequence_no, type, title, status, priority, version, created_at, updated_at) VALUES (?, 1, 'task', 'Round trip target', 'ready', 'medium', 1, ?, ?)`, []any{issueID, timestamp, timestamp}},
+			{`INSERT INTO issues(id, sequence_no, type, title, status, priority, version, created_at, updated_at) VALUES (?, 2, 'task', 'Active work holder', 'ready', 'low', 1, ?, ?)`, []any{otherIssueID, timestamp, timestamp}},
+			{`INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at, finished_at) VALUES (?, ?, 'work', 'completed', 1, 0, X'01', ?, ?, ?, ?)`, []any{attemptID, issueID, timestamp, timestamp, timestamp, timestamp}},
+			{`INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at) VALUES (?, ?, 'work', 'active', 1, 0, X'02', ?, ?, ?)`, []any{activeAttemptID, otherIssueID, timestamp, timestamp, timestamp}},
+			// Sparse event IDs: 2, 7, 9 (omitted active-attempt event), and 11 (priority-only opaque issue payload).
+			{`INSERT INTO issue_events(id, issue_id, attempt_id, event_type, payload, created_at, source) VALUES (2, ?, NULL, 'issue_updated', '{"changed_fields":["title"]}', ?, 'issue')`, []any{issueID, timestamp}},
+			{`INSERT INTO issue_events(id, issue_id, attempt_id, event_type, payload, created_at, source) VALUES (7, ?, NULL, 'review_requested', ?, ?, 'review')`, []any{issueID, reviewEventPayload, timestamp}},
+			{`INSERT INTO issue_events(id, issue_id, attempt_id, event_type, payload, created_at, source) VALUES (9, ?, ?, 'issue_updated', '{"changed_fields":["description"]}', ?, 'issue')`, []any{otherIssueID, activeAttemptID, timestamp}},
+			{`INSERT INTO issue_events(id, issue_id, attempt_id, event_type, payload, created_at, source) VALUES (11, ?, NULL, 'issue_updated', ?, ?, 'issue')`, []any{issueID, opaquePayload, timestamp}},
+			{`INSERT INTO workflow_policies(id, selector_json, requirements_json, status, version, created_at, updated_at) VALUES (?, '{"issue_types":["task"]}', ?, 'active', 1, ?, ?)`, []any{policyID, requirementsJSON, timestamp, timestamp}},
+			{`INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at) VALUES (?, ?, 1, 2, '[]', '["audit","compliance","security"]', 1, ?)`, []any{targetID, issueID, timestamp}},
+			{`INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, version, created_at, resolved_at) VALUES (?, ?, ?, 1, 2, '[]', '["audit","compliance","security"]', 'approved', 1, ?, ?)`, []any{requestID, targetID, issueID, timestamp, timestamp}},
+			// Two future approvals sharing source head 11 (offsets 1 and 3), plus one explicitly stale approval.
+			{`INSERT INTO review_approvals(id, issue_id, target_id, request_id, attempt_id, purpose, target_issue_version, target_event_id, version, created_at) VALUES (?, ?, ?, ?, ?, 'security', 1, 12, 1, ?)`, []any{approvalSecID, issueID, targetID, requestID, attemptID, timestamp}},
+			{`INSERT INTO review_approvals(id, issue_id, target_id, request_id, attempt_id, purpose, target_issue_version, target_event_id, version, created_at) VALUES (?, ?, ?, ?, ?, 'compliance', 1, 14, 1, ?)`, []any{approvalCompID, issueID, targetID, requestID, attemptID, timestamp}},
+			{`INSERT INTO review_approvals(id, issue_id, target_id, request_id, attempt_id, purpose, target_issue_version, target_event_id, version, created_at) VALUES (?, ?, ?, ?, ?, 'audit', 1, 2, 1, ?)`, []any{approvalAuditID, issueID, targetID, requestID, attemptID, timestamp}},
+			{`INSERT INTO review_approval_staleness(approval_id) VALUES (?)`, []any{approvalAuditID}},
+		}
+		for _, s := range stmts {
+			if _, err := tx.ExecContext(ctx, s.q, s.args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed round-trip fixture: %v", err)
+	}
+
+	inspectState := func(database *sqlite.DB, targetIssueID string) (domain.GateEvaluation, domain.GateEvidence, bool, string, string) {
+		t.Helper()
+		policies, err := sqlite.NewWorkflowPolicyRepository(database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issues, err := sqlite.NewIssueRepository(database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		identifier, err := domain.ParseIssueIdentifier(targetIssueID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		diagnostic, err := policies.LoadGateDiagnostic(ctx, ports.GateDiagnosticCommand{
+			Identifier: identifier,
+			Point:      domain.EnforcementPointCompleteWorkToDone,
+		})
+		if err != nil {
+			t.Fatalf("LoadGateDiagnostic() error = %v", err)
+		}
+		evaluation, err := domain.EvaluateGate(domain.EnforcementPointCompleteWorkToDone, diagnostic.Requirements, diagnostic.Evidence)
+		if err != nil {
+			t.Fatalf("EvaluateGate() error = %v", err)
+		}
+		claimableFilter := true
+		claimableList, err := issues.ListIssues(ctx, ports.ListIssuesCommand{
+			Input: domain.ListIssuesInput{IsClaimable: &claimableFilter},
+			Now:   now,
+		})
+		if err != nil {
+			t.Fatalf("ListIssues() error = %v", err)
+		}
+		isClaimable := false
+		for _, item := range claimableList.Items {
+			if item.ID == targetIssueID {
+				isClaimable = true
+			}
+		}
+		var gotOpaque, gotReview string
+		if err := database.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+			if err := query.QueryRowContext(ctx, `SELECT payload FROM issue_events WHERE source = 'issue' AND payload LIKE '%opaque_issue_ref%'`).Scan(&gotOpaque); err != nil {
+				return err
+			}
+			return query.QueryRowContext(ctx, `SELECT payload FROM issue_events WHERE source = 'review' AND event_type = 'review_requested'`).Scan(&gotReview)
+		}); err != nil {
+			t.Fatalf("read event payloads: %v", err)
+		}
+		return evaluation, diagnostic.Evidence, isClaimable, gotOpaque, gotReview
+	}
+
+	sourceEval, sourceEvidence, sourceClaimable, sourceOpaque, _ := inspectState(db, issueID)
+	if sourceEval.Passed() || !sourceEvidence.ReviewApprovalPurposes["security"] || !sourceEvidence.ReviewApprovalPurposes["compliance"] || sourceEvidence.ReviewApprovalPurposes["audit"] {
+		t.Fatalf("source evaluation = %#v evidence = %#v, want passed=false security=true compliance=true audit=false", sourceEval, sourceEvidence)
+	}
+	if !sourceClaimable {
+		t.Fatal("source target issue should be claimable")
+	}
+
+	sourceRepo, _ := sqlite.NewProjectRepository(db)
+	export1, err := sourceRepo.ExportLogicalProject(ctx)
+	if err != nil {
+		t.Fatalf("export1 error = %v", err)
+	}
+	if export1.Version != 4 {
+		t.Fatalf("export1.Version = %d, want 4", export1.Version)
+	}
+	if len(export1.Events) != 3 {
+		t.Fatalf("len(export1.Events) = %d, want 3 (active-attempt event omitted)", len(export1.Events))
+	}
+	wire1, err := domain.MarshalLogicalProjectDocument(export1)
+	if err != nil {
+		t.Fatalf("marshal export1: %v", err)
+	}
+
+	roundTrip := func(name string, wire []byte) (*sqlite.DB, domain.LogicalProjectDocument, domain.LogicalProjectImportDestinationIDs) {
+		t.Helper()
+		plan, err := domain.ParseLogicalProjectImportPlan(wire)
+		if err != nil {
+			t.Fatalf("%s parse error = %v", name, err)
+		}
+		plan = assignImportDestinationIDs(t, plan)
+		dest, _ := openProjectDatabase(t, name, "Empty")
+		repo, _ := sqlite.NewProjectRepository(dest)
+		if _, err := repo.ApplyLogicalProjectImport(ctx, plan); err != nil {
+			t.Fatalf("%s apply error = %v", name, err)
+		}
+		exported, err := repo.ExportLogicalProject(ctx)
+		if err != nil {
+			t.Fatalf("%s re-export error = %v", name, err)
+		}
+		return dest, exported, plan.DestinationIDs
+	}
+
+	compactJSON := func(t *testing.T, raw string) string {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, []byte(raw)); err != nil {
+			t.Fatalf("compact JSON %q: %v", raw, err)
+		}
+		return buf.String()
+	}
+
+	dest1, export2, dest1IDs := roundTrip("r7-dest1", wire1)
+	dest1Eval, dest1Evidence, dest1Claimable, dest1Opaque, dest1Review := inspectState(dest1, dest1IDs.IssueIDs[issueID])
+	if dest1Eval.Passed() != sourceEval.Passed() || !reflect.DeepEqual(dest1Evidence.ReviewApprovalPurposes, sourceEvidence.ReviewApprovalPurposes) {
+		t.Fatalf("dest1 diagnostic mismatch: eval=%#v evidence=%#v, want eval=%#v evidence=%#v", dest1Eval, dest1Evidence, sourceEval, sourceEvidence)
+	}
+	if dest1Claimable != sourceClaimable {
+		t.Fatalf("dest1 claimable = %t, want %t", dest1Claimable, sourceClaimable)
+	}
+	if compactJSON(t, dest1Opaque) != compactJSON(t, sourceOpaque) {
+		t.Fatalf("dest1 opaque issue payload mutated: got %s, want %s", dest1Opaque, sourceOpaque)
+	}
+	wantDest1Review := fmt.Sprintf(`{"request_id":"%s","target_id":"%s"}`, dest1IDs.ReviewRequestIDs[requestID], dest1IDs.ReviewTargetIDs[targetID])
+	if compactJSON(t, dest1Review) != compactJSON(t, wantDest1Review) {
+		t.Fatalf("dest1 review payload = %s, want %s", dest1Review, wantDest1Review)
+	}
+
+	wire2, err := domain.MarshalLogicalProjectDocument(export2)
+	if err != nil {
+		t.Fatalf("marshal export2: %v", err)
+	}
+	dest2, export3, dest2IDs := roundTrip("r7-dest2", wire2)
+	dest2Eval, dest2Evidence, dest2Claimable, dest2Opaque, dest2Review := inspectState(dest2, dest2IDs.IssueIDs[dest1IDs.IssueIDs[issueID]])
+	if dest2Eval.Passed() != sourceEval.Passed() || !reflect.DeepEqual(dest2Evidence.ReviewApprovalPurposes, sourceEvidence.ReviewApprovalPurposes) {
+		t.Fatalf("dest2 diagnostic mismatch: eval=%#v evidence=%#v, want eval=%#v evidence=%#v", dest2Eval, dest2Evidence, sourceEval, sourceEvidence)
+	}
+	if dest2Claimable != sourceClaimable {
+		t.Fatalf("dest2 claimable = %t, want %t", dest2Claimable, sourceClaimable)
+	}
+	if compactJSON(t, dest2Opaque) != compactJSON(t, sourceOpaque) {
+		t.Fatalf("dest2 opaque issue payload mutated: got %s, want %s", dest2Opaque, sourceOpaque)
+	}
+	wantDest2Review := fmt.Sprintf(`{"request_id":"%s","target_id":"%s"}`, dest2IDs.ReviewRequestIDs[dest1IDs.ReviewRequestIDs[requestID]], dest2IDs.ReviewTargetIDs[dest1IDs.ReviewTargetIDs[targetID]])
+	if compactJSON(t, dest2Review) != compactJSON(t, wantDest2Review) {
+		t.Fatalf("dest2 review payload = %s, want %s", dest2Review, wantDest2Review)
+	}
+
+	// Verify export2 and export3 normalize identically for version, counts, offsets, and stale flags.
+	assertApprovalMetadata := func(label string, doc domain.LogicalProjectDocument) {
+		t.Helper()
+		if doc.Version != 4 {
+			t.Fatalf("%s version = %d, want 4", label, doc.Version)
+		}
+		if len(doc.Events) != 3 || len(doc.Issues) != 2 || len(doc.ReviewRequests) != 1 {
+			t.Fatalf("%s unexpected counts: events=%d issues=%d requests=%d", label, len(doc.Events), len(doc.Issues), len(doc.ReviewRequests))
+		}
+		gates, err := doc.DecodeGatesExtension()
+		if err != nil {
+			t.Fatalf("%s DecodeGatesExtension() error = %v", label, err)
+		}
+		offsets := map[string]int64{}
+		stale := map[string]bool{}
+		for _, a := range gates.ReviewApprovals {
+			offsets[a.Purpose] = a.FutureCursorOffset
+			stale[a.Purpose] = a.KnownStale
+		}
+		if offsets["security"] != 1 || offsets["compliance"] != 3 || offsets["audit"] != 0 {
+			t.Fatalf("%s future cursor offsets = %v, want security=1 compliance=3 audit=0", label, offsets)
+		}
+		if stale["security"] || stale["compliance"] || !stale["audit"] {
+			t.Fatalf("%s known_stale flags = %v, want security=false compliance=false audit=true", label, stale)
+		}
+	}
+	assertApprovalMetadata("export2", export2)
+	assertApprovalMetadata("export3", export3)
+
+	// Injected mid-import failure must roll back every write and leave projects unchanged.
+	rollbackDB, _ := openProjectDatabase(t, "r7-rollback-initial", "Initial instructions")
+	var initialName, initialInstructions, initialCreatedAt, initialUpdatedAt string
+	var initialNextSeq int64
+	if err := rollbackDB.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		return query.QueryRowContext(ctx, `SELECT name, instructions, next_issue_number, created_at, updated_at FROM projects`).Scan(
+			&initialName, &initialInstructions, &initialNextSeq, &initialCreatedAt, &initialUpdatedAt,
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rollbackDB.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `CREATE TRIGGER fail_mid_import BEFORE INSERT ON review_approvals BEGIN SELECT RAISE(ABORT, 'injected mid-import failure'); END;`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rollbackPlan, err := domain.ParseLogicalProjectImportPlan(wire1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rollbackPlan = assignImportDestinationIDs(t, rollbackPlan)
+	rollbackRepo, _ := sqlite.NewProjectRepository(rollbackDB)
+	if _, err := rollbackRepo.ApplyLogicalProjectImport(ctx, rollbackPlan); err == nil {
+		t.Fatal("ApplyLogicalProjectImport() succeeded despite injected mid-import failure trigger")
+	}
+	hasContent, err := rollbackRepo.HasLogicalProjectImportDestinationContent(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasContent {
+		t.Fatal("destination still has durable content after mid-import failure rollback")
+	}
+	for _, table := range []string{"issues", "issue_events", "review_requests", "workflow_policies", "review_approvals"} {
+		var count int
+		if err := rollbackDB.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+			return query.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&count)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if count != 0 {
+			t.Fatalf("table %s has %d rows after rollback, want 0", table, count)
+		}
+	}
+	var afterName, afterInstructions, afterCreatedAt, afterUpdatedAt string
+	var afterNextSeq int64
+	if err := rollbackDB.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
+		return query.QueryRowContext(ctx, `SELECT name, instructions, next_issue_number, created_at, updated_at FROM projects`).Scan(
+			&afterName, &afterInstructions, &afterNextSeq, &afterCreatedAt, &afterUpdatedAt,
+		)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if afterName != initialName || afterInstructions != initialInstructions || afterNextSeq != initialNextSeq ||
+		afterCreatedAt != initialCreatedAt || afterUpdatedAt != initialUpdatedAt {
+		t.Fatalf("projects row changed after rollback: got (%q, %q, %d, %q, %q), want (%q, %q, %d, %q, %q)",
+			afterName, afterInstructions, afterNextSeq, afterCreatedAt, afterUpdatedAt,
+			initialName, initialInstructions, initialNextSeq, initialCreatedAt, initialUpdatedAt)
+	}
+}

@@ -43,7 +43,7 @@ var allowedIssueWriteSites = map[string]string{
 	"issues.go:CreateIssue":                                   "gated: enforcementPointForCreateStatus + evaluateGateAgainstLivePolicies",
 	"planning.go:applyPlan":                                   "gated per entry: enforcementPointForCreateStatus + evaluateGateAgainstLivePolicies",
 	"issues.go:UpdateIssue":                                   "ungated by design: domain.ApplyIssuePatch (internal/domain/issue_patch.go) rejects a status patch to review/done unconditionally, before this file runs, so no gated status can reach here (docs/02 §17.1)",
-	"projects.go:ApplyLogicalProjectImport":                   "ungated by design: import is exempt from gate evaluation (docs/02 §17.1, ISSUE-201); it still runs domain.CreateIssueInput{}.Validate() on every imported issue",
+	"project_import.go:importLogicalIssues":                   "ungated by design: import is exempt from gate evaluation (docs/02 §17.1, ISSUE-201); it still runs domain.CreateIssueInput{}.Validate() on every imported issue",
 	"issue_timestamp_maintenance.go:NormalizeIssueTimestamps": "maintenance only: normalizes timestamp representations after a backup; never changes status or version",
 }
 
