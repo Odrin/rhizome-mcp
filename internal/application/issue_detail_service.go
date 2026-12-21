@@ -24,68 +24,82 @@ type issueDetailReservationLister interface {
 	ListReservations(context.Context, domain.ListResourceReservationsInput) (domain.ReservationList, error)
 }
 
-// IssueDetailService composes the bounded issue-detail use case from the
-// existing issue, graph, activity, reservation, and workflow-policy services.
+// IssueDetailService serves the bounded issue-detail aggregate from an
+// injected single-snapshot loader and clock.
 type IssueDetailService struct {
+	snapshotLoader ports.IssueDetailSnapshotLoader
+	clock          clock.Clock
+}
+
+// NewIssueDetailService constructs an IssueDetailService with an explicit
+// snapshot loader and clock.
+func NewIssueDetailService(snapshotLoader ports.IssueDetailSnapshotLoader, source clock.Clock) (*IssueDetailService, error) {
+	if snapshotLoader == nil {
+		return nil, domain.NewError(domain.CodeInvalidArgument, "issue detail snapshot loader is required", false)
+	}
+	if source == nil {
+		return nil, domain.NewError(domain.CodeInvalidArgument, "issue detail clock is required", false)
+	}
+	return &IssueDetailService{
+		snapshotLoader: snapshotLoader,
+		clock:          source,
+	}, nil
+}
+
+// GetIssueDetail returns a bounded detail projection for one issue anchored at
+// the service clock's current UTC instant.
+func (service *IssueDetailService) GetIssueDetail(ctx context.Context, identifier string) (domain.IssueDetail, error) {
+	if service == nil {
+		return domain.IssueDetail{}, domain.NewError(domain.CodeStorageConfiguration, "issue detail service is required", false)
+	}
+	parsed, err := domain.ParseIssueIdentifier(identifier)
+	if err != nil {
+		return domain.IssueDetail{}, err
+	}
+	return service.snapshotLoader.LoadIssueDetailSnapshot(ctx, ports.LoadIssueDetailSnapshotCommand{
+		Identifier: parsed,
+		Now:        service.clock.Now().UTC(),
+	})
+}
+
+// composedIssueDetailSnapshotLoader is the independent multi-service reference
+// implementation of ports.IssueDetailSnapshotLoader retained for parity and
+// unit tests.
+type composedIssueDetailSnapshotLoader struct {
 	issueService       issueGetter
 	graphService       graphGetter
 	activityService    activityGetter
 	reservationService issueDetailReservationLister
 	gateService        issueGateSummaryGetter
-	snapshotLoader     ports.IssueDetailSnapshotLoader
-	clock              clock.Clock
 }
 
-// NewIssueDetailService composes issue detail reads from the existing bounded services.
-func NewIssueDetailService(issueService issueGetter, graphService graphGetter, activityService activityGetter, reservationService issueDetailReservationLister, gateService issueGateSummaryGetter) (*IssueDetailService, error) {
+// NewComposedIssueDetailSnapshotLoader returns a ports.IssueDetailSnapshotLoader
+// that composes issue detail from individual bounded services.
+func NewComposedIssueDetailSnapshotLoader(issueService issueGetter, graphService graphGetter, activityService activityGetter, reservationService issueDetailReservationLister, gateService issueGateSummaryGetter) (ports.IssueDetailSnapshotLoader, error) {
 	if issueService == nil || graphService == nil || activityService == nil || reservationService == nil || gateService == nil {
 		return nil, domain.NewError(domain.CodeInvalidArgument, "issue detail dependencies are required", false)
 	}
-	return &IssueDetailService{
+	return &composedIssueDetailSnapshotLoader{
 		issueService:       issueService,
 		graphService:       graphService,
 		activityService:    activityService,
 		reservationService: reservationService,
 		gateService:        gateService,
-		clock:              clock.RealClock{},
 	}, nil
 }
 
-// WithSnapshotLoader configures an optional single-snapshot loader so
-// GetIssueDetail reads every section within one consistent snapshot.
-func (service *IssueDetailService) WithSnapshotLoader(loader ports.IssueDetailSnapshotLoader) *IssueDetailService {
-	if service != nil {
-		service.snapshotLoader = loader
+// NewComposedIssueDetailService constructs an IssueDetailService backed by the
+// independent multi-service composed loader.
+func NewComposedIssueDetailService(issueService issueGetter, graphService graphGetter, activityService activityGetter, reservationService issueDetailReservationLister, gateService issueGateSummaryGetter, source clock.Clock) (*IssueDetailService, error) {
+	loader, err := NewComposedIssueDetailSnapshotLoader(issueService, graphService, activityService, reservationService, gateService)
+	if err != nil {
+		return nil, err
 	}
-	return service
+	return NewIssueDetailService(loader, source)
 }
 
-// WithClock configures the clock passed to snapshot detail reads.
-func (service *IssueDetailService) WithClock(source clock.Clock) *IssueDetailService {
-	if service != nil && source != nil {
-		service.clock = source
-	}
-	return service
-}
-
-// GetIssueDetail returns a bounded detail projection for one issue.
-func (service *IssueDetailService) GetIssueDetail(ctx context.Context, identifier string) (domain.IssueDetail, error) {
-	if service.snapshotLoader != nil {
-		parsed, err := domain.ParseIssueIdentifier(identifier)
-		if err != nil {
-			return domain.IssueDetail{}, err
-		}
-		currentClock := service.clock
-		if currentClock == nil {
-			currentClock = clock.RealClock{}
-		}
-		return service.snapshotLoader.LoadIssueDetailSnapshot(ctx, ports.LoadIssueDetailSnapshotCommand{
-			Identifier: parsed,
-			Now:        currentClock.Now().UTC(),
-		})
-	}
-
-	issue, err := service.issueService.GetIssue(ctx, identifier)
+func (loader *composedIssueDetailSnapshotLoader) LoadIssueDetailSnapshot(ctx context.Context, command ports.LoadIssueDetailSnapshotCommand) (domain.IssueDetail, error) {
+	issue, err := loader.issueService.GetIssue(ctx, command.Identifier.Value)
 	if err != nil {
 		return domain.IssueDetail{}, err
 	}
@@ -101,18 +115,18 @@ func (service *IssueDetailService) GetIssueDetail(ctx context.Context, identifie
 			Edges:       []domain.GraphEdge{},
 		}
 	} else {
-		graph, err = service.graphService.GetIssueGraph(ctx, domain.GetIssueGraphInput{RootIssueID: issue.ID, Depth: nil, Direction: domain.GraphDirectionBoth, RelationTypes: nil, IncludeHierarchy: nil, IncludeTerminal: nil, MaxNodes: nil, View: "compact"})
+		graph, err = loader.graphService.GetIssueGraph(ctx, domain.GetIssueGraphInput{RootIssueID: issue.ID, Depth: nil, Direction: domain.GraphDirectionBoth, RelationTypes: nil, IncludeHierarchy: nil, IncludeTerminal: nil, MaxNodes: nil, View: "compact"})
 		if err != nil {
 			return domain.IssueDetail{}, err
 		}
 	}
 
-	activity, err := service.activityService.GetIssueActivity(ctx, domain.GetIssueActivityInput{IssueID: issue.ID, Limit: 20, Order: domain.ActivityOrderNewestFirst})
+	activity, err := loader.activityService.GetIssueActivity(ctx, domain.GetIssueActivityInput{IssueID: issue.ID, Limit: 20, Order: domain.ActivityOrderNewestFirst})
 	if err != nil {
 		return domain.IssueDetail{}, err
 	}
 
-	reservationPage, err := service.reservationService.ListReservations(ctx, domain.ListResourceReservationsInput{
+	reservationPage, err := loader.reservationService.ListReservations(ctx, domain.ListResourceReservationsInput{
 		IssueID: &issue.ID,
 		Limit:   domain.DefaultReservationHistoryLimit,
 	})
@@ -120,7 +134,7 @@ func (service *IssueDetailService) GetIssueDetail(ctx context.Context, identifie
 		return domain.IssueDetail{}, err
 	}
 
-	gates, err := service.gateService.IssueGateSummary(ctx, issue.ID)
+	gates, err := loader.gateService.IssueGateSummary(ctx, issue.ID)
 	if err != nil {
 		return domain.IssueDetail{}, err
 	}

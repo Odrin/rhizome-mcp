@@ -54,15 +54,7 @@ func newBoardReservationLifecycleFixture(t *testing.T) (*application.BoardServic
 	if err != nil {
 		t.Fatal(err)
 	}
-	reservationRepository, err := sqlite.NewReservationRepository(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reviewRepository, err := sqlite.NewReviewRepository(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	graphRepository, err := sqlite.NewGraphRepository(db)
+	snapshotRepository, err := sqlite.NewBoardSnapshotRepository(db)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,27 +67,7 @@ func newBoardReservationLifecycleFixture(t *testing.T) (*application.BoardServic
 	if err != nil {
 		t.Fatal(err)
 	}
-	reservationService, err := application.NewReservationService(reservationRepository)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reviewService, err := application.NewReviewService(reviewRepository, issueRepository, source, generator)
-	if err != nil {
-		t.Fatal(err)
-	}
-	graphService, err := application.NewGraphService(graphRepository, source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	workflowPolicyRepository, err := sqlite.NewWorkflowPolicyRepository(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	workflowPolicyService, err := application.NewWorkflowPolicyService(workflowPolicyRepository, source, generator)
-	if err != nil {
-		t.Fatal(err)
-	}
-	boardService, err := application.NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, workflowPolicyService, source)
+	boardService, err := application.NewBoardService(snapshotRepository, snapshotRepository, source)
 	if err != nil {
 		t.Fatal(err)
 	}

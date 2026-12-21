@@ -207,17 +207,14 @@ func NewServices(project *runtime.Project, source clock.Clock) (*Services, error
 	if err != nil {
 		return nil, err
 	}
-	boardSnapshotRepository.WithClock(source)
-	boardService, err := application.NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, workflowPolicyService, source)
+	boardService, err := application.NewBoardService(boardSnapshotRepository, boardSnapshotRepository, source)
 	if err != nil {
 		return nil, err
 	}
-	boardService.WithSnapshotLoader(boardSnapshotRepository)
-	issueDetailService, err := application.NewIssueDetailService(issueService, graphService, activityService, reservationService, workflowPolicyService)
+	issueDetailService, err := application.NewIssueDetailService(boardSnapshotRepository, source)
 	if err != nil {
 		return nil, err
 	}
-	issueDetailService.WithSnapshotLoader(boardSnapshotRepository).WithClock(source)
 
 	return &Services{
 		project: project,

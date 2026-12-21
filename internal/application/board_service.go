@@ -21,66 +21,29 @@ type issueGateSummaryGetter interface {
 	IssueGateSummary(context.Context, string) (domain.WorkContextGateSummary, error)
 }
 
-// BoardService composes the bounded, read-only project status board from
-// existing issue, attempt, reservation, review, graph, and workflow-policy
-// services. It introduces no new business rules; it only aggregates
-// already-bounded projections for human-facing local status reporting (see
-// the `board` CLI command).
+// BoardService serves the bounded, read-only project status board from an
+// injected single-snapshot loader, optional watermark loader, and clock.
 type BoardService struct {
-	issueService       *IssueService
-	attemptService     *AttemptService
-	reservationService *ReservationService
-	reviewService      *ReviewService
-	graphService       *GraphService
-	gateService        issueGateSummaryGetter
-	snapshotLoader     ports.BoardSnapshotLoader
-	watermarkLoader    ports.BoardWatermarkLoader
-	clock              clock.Clock
+	snapshotLoader  ports.BoardSnapshotLoader
+	watermarkLoader ports.BoardWatermarkLoader
+	clock           clock.Clock
 }
 
-// NewBoardService composes the board use case from the services it aggregates.
-func NewBoardService(issueService *IssueService, attemptService *AttemptService, reservationService *ReservationService, reviewService *ReviewService, graphService *GraphService, gateService issueGateSummaryGetter, source clock.Clock) (*BoardService, error) {
-	if issueService == nil || attemptService == nil || reservationService == nil || reviewService == nil || graphService == nil || gateService == nil {
-		return nil, domain.NewError(domain.CodeInvalidArgument, "board dependencies are required", false)
+// NewBoardService constructs a BoardService with explicit snapshot loader,
+// optional watermark loader (nil falls back to a deterministic digest of
+// GetBoard ignoring GeneratedAt), and clock.
+func NewBoardService(snapshotLoader ports.BoardSnapshotLoader, watermarkLoader ports.BoardWatermarkLoader, source clock.Clock) (*BoardService, error) {
+	if snapshotLoader == nil {
+		return nil, domain.NewError(domain.CodeInvalidArgument, "board snapshot loader is required", false)
 	}
 	if source == nil {
 		return nil, domain.NewError(domain.CodeInvalidArgument, "board clock is required", false)
 	}
 	return &BoardService{
-		issueService: issueService, attemptService: attemptService, reservationService: reservationService,
-		reviewService: reviewService, graphService: graphService, gateService: gateService, clock: source,
+		snapshotLoader:  snapshotLoader,
+		watermarkLoader: watermarkLoader,
+		clock:           source,
 	}, nil
-}
-
-// WithSnapshotLoader configures an optional single-snapshot loader so
-// GetBoard reads every board section and attempt gate in one snapshot.
-// When loader also implements ports.BoardWatermarkLoader, it is used for
-// fast change-detection watermarks unless overridden by WithWatermarkLoader.
-func (service *BoardService) WithSnapshotLoader(loader ports.BoardSnapshotLoader) *BoardService {
-	if service != nil {
-		service.snapshotLoader = loader
-		if watermarkLoader, ok := loader.(ports.BoardWatermarkLoader); ok {
-			service.watermarkLoader = watermarkLoader
-			if clockAware, ok := watermarkLoader.(interface{ EnsureClock(clock.Clock) }); ok {
-				clockAware.EnsureClock(service.clock)
-			}
-		} else {
-			service.watermarkLoader = nil
-		}
-	}
-	return service
-}
-
-// WithWatermarkLoader configures an optional lightweight watermark loader used
-// by GetBoardWatermark to detect board state changes without full snapshots.
-func (service *BoardService) WithWatermarkLoader(loader ports.BoardWatermarkLoader) *BoardService {
-	if service != nil {
-		service.watermarkLoader = loader
-		if clockAware, ok := loader.(interface{ EnsureClock(clock.Clock) }); ok {
-			clockAware.EnsureClock(service.clock)
-		}
-	}
-	return service
 }
 
 // GetBoardWatermark returns an opaque board state watermark suitable for live
@@ -91,7 +54,7 @@ func (service *BoardService) GetBoardWatermark(ctx context.Context) (string, err
 		return "", domain.NewError(domain.CodeStorageConfiguration, "board service is required", false)
 	}
 	if service.watermarkLoader != nil {
-		return service.watermarkLoader.LoadBoardWatermark(ctx)
+		return service.watermarkLoader.LoadBoardWatermark(ctx, service.clock.Now().UTC())
 	}
 	result, err := service.GetBoard(ctx)
 	if err != nil {
@@ -106,20 +69,62 @@ func (service *BoardService) GetBoardWatermark(ctx context.Context) (string, err
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// GetBoard returns the current bounded status board: issue counts by
-// effective status, currently leased attempts, blocked issues with their
-// reasons, open review requests, and the project-wide planning graph.
+// GetBoard returns the current bounded status board anchored at the service
+// clock's current UTC instant.
 func (service *BoardService) GetBoard(ctx context.Context) (domain.BoardResult, error) {
-	if service.snapshotLoader != nil {
-		return service.snapshotLoader.LoadBoardSnapshot(ctx, service.clock.Now().UTC())
+	if service == nil {
+		return domain.BoardResult{}, domain.NewError(domain.CodeStorageConfiguration, "board service is required", false)
 	}
-	statusCounts, err := service.issueService.CountIssuesByEffectiveStatus(ctx)
+	return service.snapshotLoader.LoadBoardSnapshot(ctx, service.clock.Now().UTC())
+}
+
+// composedBoardSnapshotLoader is the independent multi-service reference
+// implementation of ports.BoardSnapshotLoader retained for parity and unit
+// tests.
+type composedBoardSnapshotLoader struct {
+	issueService       *IssueService
+	attemptService     *AttemptService
+	reservationService *ReservationService
+	reviewService      *ReviewService
+	graphService       *GraphService
+	gateService        issueGateSummaryGetter
+}
+
+// NewComposedBoardSnapshotLoader returns a ports.BoardSnapshotLoader that
+// composes the board aggregate from individual domain services.
+func NewComposedBoardSnapshotLoader(issueService *IssueService, attemptService *AttemptService, reservationService *ReservationService, reviewService *ReviewService, graphService *GraphService, gateService issueGateSummaryGetter) (ports.BoardSnapshotLoader, error) {
+	if issueService == nil || attemptService == nil || reservationService == nil || reviewService == nil || graphService == nil || gateService == nil {
+		return nil, domain.NewError(domain.CodeInvalidArgument, "board dependencies are required", false)
+	}
+	return &composedBoardSnapshotLoader{
+		issueService:       issueService,
+		attemptService:     attemptService,
+		reservationService: reservationService,
+		reviewService:      reviewService,
+		graphService:       graphService,
+		gateService:        gateService,
+	}, nil
+}
+
+// NewComposedBoardService constructs a BoardService backed by the independent
+// multi-service composed loader and no lightweight watermark loader.
+func NewComposedBoardService(issueService *IssueService, attemptService *AttemptService, reservationService *ReservationService, reviewService *ReviewService, graphService *GraphService, gateService issueGateSummaryGetter, source clock.Clock) (*BoardService, error) {
+	loader, err := NewComposedBoardSnapshotLoader(issueService, attemptService, reservationService, reviewService, graphService, gateService)
+	if err != nil {
+		return nil, err
+	}
+	return NewBoardService(loader, nil, source)
+}
+
+func (loader *composedBoardSnapshotLoader) LoadBoardSnapshot(ctx context.Context, now time.Time) (domain.BoardResult, error) {
+	now = now.UTC()
+	statusCounts, err := loader.issueService.CountIssuesByEffectiveStatus(ctx)
 	if err != nil {
 		return domain.BoardResult{}, err
 	}
 
 	blocked := true
-	blockedPage, err := service.issueService.ListIssues(ctx, domain.ListIssuesInput{
+	blockedPage, err := loader.issueService.ListIssues(ctx, domain.ListIssuesInput{
 		IsBlocked: &blocked,
 		Limit:     domain.MaxBoardCollectionLimit,
 	})
@@ -127,13 +132,13 @@ func (service *BoardService) GetBoard(ctx context.Context) (domain.BoardResult, 
 		return domain.BoardResult{}, err
 	}
 
-	activeAttemptList, err := service.attemptService.ListActiveAttempts(ctx, domain.MaxBoardCollectionLimit)
+	activeAttemptList, err := loader.attemptService.ListActiveAttempts(ctx, domain.MaxBoardCollectionLimit)
 	if err != nil {
 		return domain.BoardResult{}, err
 	}
 	activeAttempts := activeAttemptList.Items
 
-	reservationPage, err := service.reservationService.listBoardReservations(ctx, service.clock.Now().UTC())
+	reservationPage, err := loader.reservationService.listBoardReservations(ctx, now)
 	if err != nil {
 		return domain.BoardResult{}, err
 	}
@@ -145,7 +150,7 @@ func (service *BoardService) GetBoard(ctx context.Context) (domain.BoardResult, 
 	// other issue's summary is one click away on its detail page.
 	attemptGates := make([]domain.AttemptGateProgress, 0, len(activeAttempts))
 	for _, attempt := range activeAttempts {
-		summary, err := service.gateService.IssueGateSummary(ctx, attempt.IssueID)
+		summary, err := loader.gateService.IssueGateSummary(ctx, attempt.IssueID)
 		if err != nil {
 			return domain.BoardResult{}, err
 		}
@@ -158,7 +163,7 @@ func (service *BoardService) GetBoard(ctx context.Context) (domain.BoardResult, 
 	}
 
 	openStatus := string(domain.ReviewRequestStatusOpen)
-	reviewPage, err := service.reviewService.ListReviewRequests(ctx, ListReviewRequestsInput{
+	reviewPage, err := loader.reviewService.ListReviewRequests(ctx, ListReviewRequestsInput{
 		Status: &openStatus,
 		Limit:  domain.MaxBoardCollectionLimit,
 	})
@@ -185,7 +190,7 @@ func (service *BoardService) GetBoard(ctx context.Context) (domain.BoardResult, 
 		addIssueID(reservation.IssueID)
 	}
 	for _, issueID := range issueIDs {
-		issue, err := service.issueService.GetIssue(ctx, issueID)
+		issue, err := loader.issueService.GetIssue(ctx, issueID)
 		if err != nil {
 			return domain.BoardResult{}, err
 		}
@@ -205,7 +210,7 @@ func (service *BoardService) GetBoard(ctx context.Context) (domain.BoardResult, 
 	// The board answers "what can I work on", so finished work (done/cancelled)
 	// must not consume the node budget. Request the graph without terminal nodes.
 	includeTerminal := false
-	planningGraph, err := service.graphService.GetPlanningGraph(ctx, domain.GetPlanningGraphInput{
+	planningGraph, err := loader.graphService.GetPlanningGraph(ctx, domain.GetPlanningGraphInput{
 		IncludeTerminal: &includeTerminal,
 	})
 	if err != nil {
@@ -213,7 +218,7 @@ func (service *BoardService) GetBoard(ctx context.Context) (domain.BoardResult, 
 	}
 
 	return domain.BoardResult{
-		GeneratedAt:        service.clock.Now().UTC(),
+		GeneratedAt:        now,
 		StatusCounts:       statusCounts,
 		ActiveAttempts:     activeAttempts,
 		AttemptGates:       attemptGates,

@@ -21,9 +21,10 @@ type BoardSnapshotLoader interface {
 }
 
 // BoardWatermarkLoader reads a monotonic or state-derived board watermark within
-// a single storage snapshot so live event streams can detect state changes cheaply.
+// a single storage snapshot at now so live event streams can detect state
+// changes cheaply, including clock-only lease expirations.
 type BoardWatermarkLoader interface {
-	LoadBoardWatermark(ctx context.Context) (string, error)
+	LoadBoardWatermark(ctx context.Context, now time.Time) (string, error)
 }
 
 // IssueDetailSnapshotLoader reads one issue's full bounded detail aggregate

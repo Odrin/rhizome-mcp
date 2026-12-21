@@ -37,9 +37,9 @@ func TestNewBoardServiceRejectsNilDependencies(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := NewBoardService(tt.issue, tt.attempt, tt.reservation, tt.review, tt.graph, &stubGateSummaryService{}, tt.source)
+			_, err := NewComposedBoardService(tt.issue, tt.attempt, tt.reservation, tt.review, tt.graph, &stubGateSummaryService{}, tt.source)
 			if !errors.Is(err, &domain.Error{Code: tt.wantCode}) {
-				t.Fatalf("NewBoardService() error = %v, want %q", err, tt.wantCode)
+				t.Fatalf("NewComposedBoardService() error = %v, want %q", err, tt.wantCode)
 			}
 		})
 	}
@@ -57,9 +57,9 @@ func TestBoardServiceGetBoardAggregatesBoundedCollectionsAndGraph(t *testing.T) 
 	graphRepo := &boardRecordingGraphRepository{snapshot: domain.GraphSnapshot{RootIssueID: boardStringPointer("issue-1"), Nodes: []domain.IssueProjection{{Issue: domain.Issue{ID: "issue-1", DisplayID: "ISSUE-1"}}}}}
 
 	issueService, attemptService, reservationService, reviewService, graphService, source := newBoardServiceDependenciesWithRepos(t, issueRepo, attemptRepo, reservationRepo, reviewRepo, graphRepo, now)
-	service, err := NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
+	service, err := NewComposedBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
 	if err != nil {
-		t.Fatalf("NewBoardService() error = %v", err)
+		t.Fatalf("NewComposedBoardService() error = %v", err)
 	}
 
 	result, err := service.GetBoard(context.Background())
@@ -138,9 +138,9 @@ func TestBoardServiceMapsReviewIssueOutsidePlanningGraph(t *testing.T) {
 	graphRepo := &boardRecordingGraphRepository{snapshot: domain.GraphSnapshot{Nodes: []domain.IssueProjection{}}}
 
 	issueService, attemptService, reservationService, reviewService, graphService, source := newBoardServiceDependenciesWithRepos(t, issueRepo, &boardRecordingAttemptRepository{}, &boardRecordingReservationRepository{}, reviewRepo, graphRepo, now)
-	service, err := NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
+	service, err := NewComposedBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
 	if err != nil {
-		t.Fatalf("NewBoardService() error = %v", err)
+		t.Fatalf("NewComposedBoardService() error = %v", err)
 	}
 	result, err := service.GetBoard(context.Background())
 	if err != nil {
@@ -164,7 +164,7 @@ func TestBoardServiceMapsReservationIssueOutsideAttemptPage(t *testing.T) {
 		IssueID: issueID, AttemptID: "outside-page", Status: domain.ReservationStatusActive,
 	}}}}
 	issueService, attempts, reservations, reviews, graph, source := newBoardServiceDependenciesWithRepos(t, issueRepo, &boardRecordingAttemptRepository{}, reservationRepo, &boardRecordingReviewRepository{}, &boardRecordingGraphRepository{}, now)
-	service, err := NewBoardService(issueService, attempts, reservations, reviews, graph, &stubGateSummaryService{}, source)
+	service, err := NewComposedBoardService(issueService, attempts, reservations, reviews, graph, &stubGateSummaryService{}, source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,9 +188,9 @@ func TestBoardServiceMapsReviewIssueSequenceWhenDisplayIDIsMissing(t *testing.T)
 	}}}}
 
 	issueService, attemptService, reservationService, reviewService, graphService, source := newBoardServiceDependenciesWithRepos(t, issueRepo, &boardRecordingAttemptRepository{}, &boardRecordingReservationRepository{}, reviewRepo, &boardRecordingGraphRepository{}, now)
-	service, err := NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
+	service, err := NewComposedBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
 	if err != nil {
-		t.Fatalf("NewBoardService() error = %v", err)
+		t.Fatalf("NewComposedBoardService() error = %v", err)
 	}
 	result, err := service.GetBoard(context.Background())
 	if err != nil {
@@ -215,9 +215,9 @@ func TestBoardServicePropagatesReviewIssueLookupError(t *testing.T) {
 	graphRepo := &boardRecordingGraphRepository{}
 
 	issueService, attemptService, reservationService, reviewService, graphService, source := newBoardServiceDependenciesWithRepos(t, issueRepo, &boardRecordingAttemptRepository{}, &boardRecordingReservationRepository{}, reviewRepo, graphRepo, now)
-	service, err := NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
+	service, err := NewComposedBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
 	if err != nil {
-		t.Fatalf("NewBoardService() error = %v", err)
+		t.Fatalf("NewComposedBoardService() error = %v", err)
 	}
 	_, err = service.GetBoard(context.Background())
 	if !errors.Is(err, lookupErr) {
@@ -309,9 +309,9 @@ func TestBoardServiceShortCircuitsAtEachDependencyBoundary(t *testing.T) {
 			tt.configure(issueRepo, attemptRepo, reservationRepo, reviewRepo, graphRepo)
 
 			issueService, attemptService, reservationService, reviewService, graphService, source := newBoardServiceDependenciesWithRepos(t, issueRepo, attemptRepo, reservationRepo, reviewRepo, graphRepo, now)
-			service, err := NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
+			service, err := NewComposedBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
 			if err != nil {
-				t.Fatalf("NewBoardService() error = %v", err)
+				t.Fatalf("NewComposedBoardService() error = %v", err)
 			}
 
 			_, err = service.GetBoard(context.Background())
@@ -625,9 +625,9 @@ func TestBoardServiceBuildsAttemptGateProgress(t *testing.T) {
 	}}
 
 	issueService, attemptService, reservationService, reviewService, graphService, source := newBoardServiceDependenciesWithRepos(t, &boardRecordingIssueRepository{}, attemptRepo, &boardRecordingReservationRepository{}, &boardRecordingReviewRepository{}, &boardRecordingGraphRepository{}, now)
-	service, err := NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, gateService, source)
+	service, err := NewComposedBoardService(issueService, attemptService, reservationService, reviewService, graphService, gateService, source)
 	if err != nil {
-		t.Fatalf("NewBoardService() error = %v", err)
+		t.Fatalf("NewComposedBoardService() error = %v", err)
 	}
 
 	result, err := service.GetBoard(context.Background())
@@ -657,9 +657,9 @@ func TestBoardServiceFailsWhenGateSummaryFails(t *testing.T) {
 	gateService := &stubGateSummaryService{err: domain.NewError(domain.CodeStorageUnavailable, "gate read failed", false)}
 
 	issueService, attemptService, reservationService, reviewService, graphService, source := newBoardServiceDependenciesWithRepos(t, &boardRecordingIssueRepository{}, attemptRepo, &boardRecordingReservationRepository{}, &boardRecordingReviewRepository{}, &boardRecordingGraphRepository{}, now)
-	service, err := NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, gateService, source)
+	service, err := NewComposedBoardService(issueService, attemptService, reservationService, reviewService, graphService, gateService, source)
 	if err != nil {
-		t.Fatalf("NewBoardService() error = %v", err)
+		t.Fatalf("NewComposedBoardService() error = %v", err)
 	}
 
 	if _, err := service.GetBoard(context.Background()); !errors.Is(err, &domain.Error{Code: domain.CodeStorageUnavailable}) {
@@ -781,9 +781,9 @@ func TestBoardServiceGetBoardReportsPerCollectionTruncation(t *testing.T) {
 			graphRepo := &boardRecordingGraphRepository{}
 
 			issueService, attemptService, reservationService, reviewService, graphService, source := newBoardServiceDependenciesWithRepos(t, issueRepo, attemptRepo, reservationRepo, reviewRepo, graphRepo, now)
-			service, err := NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
+			service, err := NewComposedBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
 			if err != nil {
-				t.Fatalf("NewBoardService() error = %v", err)
+				t.Fatalf("NewComposedBoardService() error = %v", err)
 			}
 
 			result, err := service.GetBoard(context.Background())
@@ -836,9 +836,9 @@ func TestBoardServiceReservationTruncationUsesLivePage(t *testing.T) {
 	graphRepo := &boardRecordingGraphRepository{}
 
 	issueService, attemptService, reservationService, reviewService, graphService, source := newBoardServiceDependenciesWithRepos(t, issueRepo, attemptRepo, reservationRepo, reviewRepo, graphRepo, now)
-	service, err := NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
+	service, err := NewComposedBoardService(issueService, attemptService, reservationService, reviewService, graphService, &stubGateSummaryService{}, source)
 	if err != nil {
-		t.Fatalf("NewBoardService() error = %v", err)
+		t.Fatalf("NewComposedBoardService() error = %v", err)
 	}
 
 	result, err := service.GetBoard(context.Background())
@@ -874,23 +874,26 @@ func (stub *stubBoardSnapshotLoader) LoadBoardSnapshot(_ context.Context, now ti
 	return stub.result, nil
 }
 
+type stubBoardWatermarkLoader struct {
+	calls     int
+	gotNow    time.Time
+	watermark string
+	err       error
+}
+
+func (stub *stubBoardWatermarkLoader) LoadBoardWatermark(_ context.Context, now time.Time) (string, error) {
+	stub.calls++
+	stub.gotNow = now
+	if stub.err != nil {
+		return "", stub.err
+	}
+	return stub.watermark, nil
+}
+
 func TestBoardServiceWithSnapshotLoaderDelegatesToSingleSnapshot(t *testing.T) {
 	localNow := time.Date(2026, 8, 25, 13, 0, 0, 0, time.FixedZone("UTC+2", 2*3600))
 	expectedNow := localNow.UTC()
-	fallbackErr := errors.New("unexpected fallback call")
-
-	issueRepo := &boardRecordingIssueRepository{countErr: fallbackErr, listErr: fallbackErr}
-	attemptRepo := &boardRecordingAttemptRepository{listErr: fallbackErr}
-	reservationRepo := &boardRecordingReservationRepository{listErr: fallbackErr}
-	reviewRepo := &boardRecordingReviewRepository{listErr: fallbackErr}
-	graphRepo := &boardRecordingGraphRepository{err: fallbackErr}
-	gateService := &stubGateSummaryService{err: fallbackErr}
-
-	issueService, attemptService, reservationService, reviewService, graphService, source := newBoardServiceDependenciesWithRepos(t, issueRepo, attemptRepo, reservationRepo, reviewRepo, graphRepo, localNow)
-	service, err := NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, gateService, source)
-	if err != nil {
-		t.Fatalf("NewBoardService() error = %v", err)
-	}
+	fakeClock := clock.NewFakeClock(localNow)
 
 	want := domain.BoardResult{
 		GeneratedAt: expectedNow,
@@ -905,8 +908,17 @@ func TestBoardServiceWithSnapshotLoaderDelegatesToSingleSnapshot(t *testing.T) {
 		PlanningGraph:      domain.GraphResult{Nodes: []domain.IssueProjection{}, Edges: []domain.GraphEdge{}},
 	}
 	loader := &stubBoardSnapshotLoader{result: want}
-	if returned := service.WithSnapshotLoader(loader); returned != service {
-		t.Fatal("WithSnapshotLoader did not return receiver for chaining")
+	if _, err := NewBoardService(nil, nil, fakeClock); !errors.Is(err, &domain.Error{Code: domain.CodeInvalidArgument}) {
+		t.Fatalf("NewBoardService(nil loader) error = %v, want %s", err, domain.CodeInvalidArgument)
+	}
+	if _, err := NewBoardService(loader, nil, nil); !errors.Is(err, &domain.Error{Code: domain.CodeInvalidArgument}) {
+		t.Fatalf("NewBoardService(nil clock) error = %v, want %s", err, domain.CodeInvalidArgument)
+	}
+
+	watermarkLoader := &stubBoardWatermarkLoader{watermark: "wm-1"}
+	service, err := NewBoardService(loader, watermarkLoader, fakeClock)
+	if err != nil {
+		t.Fatalf("NewBoardService() error = %v", err)
 	}
 
 	got, err := service.GetBoard(context.Background())
@@ -922,8 +934,28 @@ func TestBoardServiceWithSnapshotLoaderDelegatesToSingleSnapshot(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("GetBoard() = %#v, want %#v", got, want)
 	}
-	if len(gateService.calls) != 0 {
-		t.Fatalf("gateService calls = %#v, want none when snapshot loader is configured", gateService.calls)
+
+	wm, err := service.GetBoardWatermark(context.Background())
+	if err != nil || wm != "wm-1" {
+		t.Fatalf("GetBoardWatermark() = %q, err=%v, want wm-1", wm, err)
+	}
+	if watermarkLoader.calls != 1 || !watermarkLoader.gotNow.Equal(expectedNow) || watermarkLoader.gotNow.Location() != time.UTC {
+		t.Fatalf("watermarkLoader = calls:%d now:%v, want 1 call at %v UTC", watermarkLoader.calls, watermarkLoader.gotNow, expectedNow)
+	}
+
+	// Nil watermark loader falls back to deterministic digest ignoring GeneratedAt.
+	fallbackService, err := NewBoardService(loader, nil, fakeClock)
+	if err != nil {
+		t.Fatalf("NewBoardService(fallback) error = %v", err)
+	}
+	d0, err := fallbackService.GetBoardWatermark(context.Background())
+	if err != nil || d0 == "" {
+		t.Fatalf("fallback watermark = %q, err=%v", d0, err)
+	}
+	loader.result.GeneratedAt = expectedNow.Add(10 * time.Minute)
+	d1, err := fallbackService.GetBoardWatermark(context.Background())
+	if err != nil || d1 != d0 {
+		t.Fatalf("fallback watermark drifted across GeneratedAt change: %q vs %q, err=%v", d1, d0, err)
 	}
 
 	loader.err = errors.New("snapshot failure")

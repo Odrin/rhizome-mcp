@@ -88,9 +88,21 @@ func TestNewServicesWiresSnapshotLoadersForBoardAndIssueDetail(t *testing.T) {
 		t.Fatalf("Gates.Point = %q, want %q while attempt lease is active", detail.Gates.Point, domain.EnforcementPointCompleteWorkToDone)
 	}
 
+	watermarkActive, err := bundle.BoardService.GetBoardWatermark(ctx)
+	if err != nil {
+		t.Fatalf("BoardService.GetBoardWatermark(active) error = %v", err)
+	}
+
 	// Advancing fakeClock past LeaseSeconds must carry through to the wired
-	// IssueDetailService snapshot loader clock.
+	// IssueDetailService snapshot loader and BoardService watermark clock.
 	fakeClock.Advance(120 * time.Second)
+	watermarkExpired, err := bundle.BoardService.GetBoardWatermark(ctx)
+	if err != nil {
+		t.Fatalf("BoardService.GetBoardWatermark(after expiry) error = %v", err)
+	}
+	if watermarkExpired == watermarkActive {
+		t.Fatalf("BoardService.GetBoardWatermark() did not change after clock-only expiry: %q", watermarkExpired)
+	}
 	expiredDetail, err := bundle.IssueDetailService.GetIssueDetail(ctx, issue.DisplayID)
 	if err != nil {
 		t.Fatalf("IssueDetailService.GetIssueDetail(after expiry) error = %v", err)

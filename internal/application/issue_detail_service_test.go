@@ -98,7 +98,7 @@ func TestIssueDetailServiceBuildsBoundedProjection(t *testing.T) {
 	reservations := domain.ReservationList{Items: []domain.Reservation{{ID: "01ARZ3NDEKTSV4RRFFQ69G5FB5", IssueID: issue.ID, AttemptID: "01ARZ3NDEKTSV4RRFFQ69G5FB2", Kind: domain.ResourceKindFile, DisplayValue: "a.go", Status: domain.ReservationStatusActive}}, HasMore: true}
 	reservationService := &recordingReservationLister{list: reservations}
 
-	service, err := NewIssueDetailService(issueService, graphService, activityService, reservationService, &stubGateSummaryService{})
+	service, err := NewComposedIssueDetailService(issueService, graphService, activityService, reservationService, &stubGateSummaryService{}, clock.NewFakeClock(now))
 	if err != nil {
 		t.Fatalf("NewIssueDetailService returned error: %v", err)
 	}
@@ -134,8 +134,8 @@ func TestIssueDetailServiceBuildsBoundedProjection(t *testing.T) {
 	if !detail.HasMoreReservations {
 		t.Fatal("expected HasMoreReservations to be retained from the reservation page")
 	}
-	if issueService.id != "issue-10" {
-		t.Fatalf("issue service identifier = %q, want %q", issueService.id, "issue-10")
+	if issueService.id != "ISSUE-10" {
+		t.Fatalf("issue service identifier = %q, want %q", issueService.id, "ISSUE-10")
 	}
 	if graphService.input.RootIssueID != issue.ID {
 		t.Fatalf("graph root issue id = %q, want %q", graphService.input.RootIssueID, issue.ID)
@@ -193,7 +193,7 @@ func TestIssueDetailServiceStopsOnErrors(t *testing.T) {
 			graphService := &recordingGraphService{graph: domain.GraphResult{RootIssueID: ptrString("01ARZ3NDEKTSV4RRFFQ69G5FAV")}, err: tt.graphErr}
 			activityService := &recordingActivityService{activity: domain.IssueActivity{}, err: tt.activityErr}
 			reservationService := &recordingReservationLister{err: tt.reservationErr}
-			service, err := NewIssueDetailService(issueService, graphService, activityService, reservationService, &stubGateSummaryService{})
+			service, err := NewComposedIssueDetailService(issueService, graphService, activityService, reservationService, &stubGateSummaryService{}, clock.NewFakeClock(time.Unix(100, 0).UTC()))
 			if err != nil {
 				t.Fatalf("NewIssueDetailService returned error: %v", err)
 			}
@@ -232,7 +232,7 @@ func TestIssueDetailServiceIncludesGateSummary(t *testing.T) {
 		Unmet:            []domain.WorkContextUnmetRequirement{{PolicyID: "policy-1", RequirementKey: "acceptance_criteria", Reason: "issue field \"acceptance_criteria\" is blank"}},
 		NextActions:      []string{"set a non-blank acceptance_criteria on the issue with update_issue"},
 	}}
-	service, err := NewIssueDetailService(&recordingIssueService{issue: issue}, &recordingGraphService{}, &recordingActivityService{}, &recordingReservationLister{}, gateService)
+	service, err := NewComposedIssueDetailService(&recordingIssueService{issue: issue}, &recordingGraphService{}, &recordingActivityService{}, &recordingReservationLister{}, gateService, clock.NewFakeClock(time.Unix(100, 0).UTC()))
 	if err != nil {
 		t.Fatalf("NewIssueDetailService returned error: %v", err)
 	}
@@ -254,7 +254,7 @@ func TestIssueDetailServiceIncludesGateSummary(t *testing.T) {
 func TestIssueDetailServiceFailsWhenGateSummaryFails(t *testing.T) {
 	issue := domain.Issue{ID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", Status: domain.StatusOpen}
 	gateService := &stubGateSummaryService{err: domain.NewError(domain.CodeStorageUnavailable, "gate read failed", false)}
-	service, err := NewIssueDetailService(&recordingIssueService{issue: issue}, &recordingGraphService{}, &recordingActivityService{}, &recordingReservationLister{}, gateService)
+	service, err := NewComposedIssueDetailService(&recordingIssueService{issue: issue}, &recordingGraphService{}, &recordingActivityService{}, &recordingReservationLister{}, gateService, clock.NewFakeClock(time.Unix(100, 0).UTC()))
 	if err != nil {
 		t.Fatalf("NewIssueDetailService returned error: %v", err)
 	}
@@ -310,7 +310,7 @@ func TestIssueDetailServiceSkipsGraphForArchivedIssue(t *testing.T) {
 	activityService := &recordingActivityService{activity: activity}
 	reservationService := &recordingReservationLister{list: reservations}
 
-	service, err := NewIssueDetailService(issueService, graphService, activityService, reservationService, gateService)
+	service, err := NewComposedIssueDetailService(issueService, graphService, activityService, reservationService, gateService, clock.NewFakeClock(archivedAt))
 	if err != nil {
 		t.Fatalf("NewIssueDetailService returned error: %v", err)
 	}
@@ -388,25 +388,20 @@ func (stub *stubIssueDetailSnapshotLoader) LoadIssueDetailSnapshot(_ context.Con
 func TestIssueDetailServiceWithSnapshotLoaderDelegatesToSingleSnapshot(t *testing.T) {
 	localNow := time.Date(2026, 8, 25, 13, 0, 0, 0, time.FixedZone("UTC+2", 2*3600))
 	expectedNow := localNow.UTC()
-	fallbackErr := errors.New("unexpected fallback call")
-
-	issueService := &recordingIssueService{err: fallbackErr}
-	graphService := &recordingGraphService{err: fallbackErr}
-	activityService := &recordingActivityService{err: fallbackErr}
-	reservationService := &recordingReservationLister{err: fallbackErr}
-	gateService := &stubGateSummaryService{err: fallbackErr}
-
-	service, err := NewIssueDetailService(issueService, graphService, activityService, reservationService, gateService)
-	if err != nil {
-		t.Fatalf("NewIssueDetailService() error = %v", err)
-	}
 
 	want := domain.IssueDetail{
 		Issue: domain.Issue{ID: "01ARZ3NDEKTSV4RRFFQ69G5FB1", SequenceNo: 42, Title: "Archived detail", Status: domain.StatusDone},
 	}
 	loader := &stubIssueDetailSnapshotLoader{detail: want}
-	if returned := service.WithSnapshotLoader(loader).WithClock(clock.NewFakeClock(localNow)); returned != service {
-		t.Fatal("WithSnapshotLoader / WithClock did not return receiver for chaining")
+	if _, err := NewIssueDetailService(nil, clock.NewFakeClock(localNow)); !errors.Is(err, &domain.Error{Code: domain.CodeInvalidArgument}) {
+		t.Fatalf("NewIssueDetailService(nil loader) error = %v, want %s", err, domain.CodeInvalidArgument)
+	}
+	if _, err := NewIssueDetailService(loader, nil); !errors.Is(err, &domain.Error{Code: domain.CodeInvalidArgument}) {
+		t.Fatalf("NewIssueDetailService(nil clock) error = %v, want %s", err, domain.CodeInvalidArgument)
+	}
+	service, err := NewIssueDetailService(loader, clock.NewFakeClock(localNow))
+	if err != nil {
+		t.Fatalf("NewIssueDetailService() error = %v", err)
 	}
 
 	if _, err := service.GetIssueDetail(context.Background(), "not-an-id"); !errors.Is(err, &domain.Error{Code: domain.CodeInvalidArgument}) {
@@ -431,10 +426,6 @@ func TestIssueDetailServiceWithSnapshotLoaderDelegatesToSingleSnapshot(t *testin
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("GetIssueDetail() = %#v, want %#v", got, want)
-	}
-	if issueService.calls != 0 || graphService.calls != 0 || activityService.calls != 0 || reservationService.calls != 0 || len(gateService.calls) != 0 {
-		t.Fatalf("unexpected fallback calls: issue=%d graph=%d activity=%d reservation=%d gate=%d",
-			issueService.calls, graphService.calls, activityService.calls, reservationService.calls, len(gateService.calls))
 	}
 
 	loader.err = errors.New("snapshot failure")

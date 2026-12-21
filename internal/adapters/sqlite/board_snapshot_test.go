@@ -150,7 +150,7 @@ func TestBoardSnapshotFiltersOverdueReservationsBeforeLimit(t *testing.T) {
 	if got := board.IssueDisplayIDs[liveIssueID]; got != "ISSUE-1" {
 		t.Errorf("snapshot reservation issue display ID = %q, want ISSUE-1", got)
 	}
-	composed, err := application.NewBoardService(bundle.IssueService, bundle.AttemptService, bundle.ReservationService,
+	composed, err := application.NewComposedBoardService(bundle.IssueService, bundle.AttemptService, bundle.ReservationService,
 		bundle.ReviewService, bundle.GraphService, bundle.WorkflowPolicyService, fakeClock)
 	if err != nil {
 		t.Fatal(err)
@@ -280,12 +280,12 @@ func TestBoardSnapshotRepositoryGetBoardParityWithComposedServiceAndSingleConnec
 		t.Fatalf("CreateReviewRequest() error = %v", err)
 	}
 
-	composedBoardService, err := application.NewBoardService(
+	composedBoardService, err := application.NewComposedBoardService(
 		bundle.IssueService, bundle.AttemptService, bundle.ReservationService,
 		bundle.ReviewService, bundle.GraphService, bundle.WorkflowPolicyService, fakeClock,
 	)
 	if err != nil {
-		t.Fatalf("NewBoardService(composed) error = %v", err)
+		t.Fatalf("NewComposedBoardService() error = %v", err)
 	}
 
 	composedResult, err := composedBoardService.GetBoard(ctx)
@@ -337,7 +337,7 @@ func TestBoardSnapshotRepositoryGetBoardParityWithComposedServiceAndSingleConnec
 }
 
 func TestBoardSnapshotMapsReviewIssueAbsentFromEmptyPlanningGraph(t *testing.T) {
-	db, _, now, fakeClock, bundle := openBoardSnapshotFixture(t)
+	db, _, now, _, bundle := openBoardSnapshotFixture(t)
 	ctx := context.Background()
 
 	doneReviewIssue, err := bundle.IssueService.CreateIssue(ctx, domain.CreateIssueInput{
@@ -357,7 +357,6 @@ func TestBoardSnapshotMapsReviewIssueAbsentFromEmptyPlanningGraph(t *testing.T) 
 	if err != nil {
 		t.Fatalf("NewBoardSnapshotRepository() error = %v", err)
 	}
-	repository.WithClock(fakeClock)
 	result, err := repository.LoadBoardSnapshot(ctx, now)
 	if err != nil {
 		t.Fatalf("LoadBoardSnapshot() error = %v", err)
@@ -585,11 +584,11 @@ func TestBoardSnapshotRepositoryGetIssueDetailParityAndArchivedSupport(t *testin
 		t.Fatalf("ArchiveIssue() error = %v", err)
 	}
 
-	composedDetailService, err := application.NewIssueDetailService(
-		bundle.IssueService, bundle.GraphService, bundle.ActivityService, bundle.ReservationService, bundle.WorkflowPolicyService,
+	composedDetailService, err := application.NewComposedIssueDetailService(
+		bundle.IssueService, bundle.GraphService, bundle.ActivityService, bundle.ReservationService, bundle.WorkflowPolicyService, fakeClock,
 	)
 	if err != nil {
-		t.Fatalf("NewIssueDetailService(composed) error = %v", err)
+		t.Fatalf("NewComposedIssueDetailService() error = %v", err)
 	}
 
 	for _, id := range []string{target.ID, target.DisplayID, archivedTarget.ID, archivedTarget.DisplayID} {
@@ -742,7 +741,7 @@ func TestBoardSnapshotRepositoryGetIssueDetailConsistentUnderConcurrentWriters(t
 func TestBoardSnapshotRepositoryLoadBoardWatermark(t *testing.T) {
 	t.Run("nil repository returns configuration error", func(t *testing.T) {
 		var nilRepo *sqlite.BoardSnapshotRepository
-		_, err := nilRepo.LoadBoardWatermark(context.Background())
+		_, err := nilRepo.LoadBoardWatermark(context.Background(), time.Date(2026, 8, 25, 12, 0, 0, 0, time.UTC))
 		var domainErr *domain.Error
 		if !errors.As(err, &domainErr) || domainErr.Code != domain.CodeStorageConfiguration {
 			t.Fatalf("nil LoadBoardWatermark error = %v, want code %s", err, domain.CodeStorageConfiguration)
@@ -764,7 +763,7 @@ func TestBoardSnapshotRepositoryLoadBoardWatermark(t *testing.T) {
 					t.Fatalf("LoadBoardSnapshot() error = %v", err)
 				}
 			}
-			got, err := repo.LoadBoardWatermark(ctx)
+			got, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 			if err != nil {
 				t.Fatalf("LoadBoardWatermark() call %d error = %v", i, err)
 			}
@@ -774,7 +773,7 @@ func TestBoardSnapshotRepositoryLoadBoardWatermark(t *testing.T) {
 		}
 	}
 
-	w0, err := repo.LoadBoardWatermark(ctx)
+	w0, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 	if err != nil || w0 == "" {
 		t.Fatalf("initial LoadBoardWatermark() = %q, err=%v", w0, err)
 	}
@@ -788,7 +787,7 @@ func TestBoardSnapshotRepositoryLoadBoardWatermark(t *testing.T) {
 	}, nil, ""); err != nil {
 		t.Fatalf("CreatePolicy() error = %v", err)
 	}
-	wPolicy, err := repo.LoadBoardWatermark(ctx)
+	wPolicy, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 	if err != nil || wPolicy == w0 {
 		t.Fatalf("after CreatePolicy watermark = %q (want != %q), err=%v", wPolicy, w0, err)
 	}
@@ -800,7 +799,7 @@ func TestBoardSnapshotRepositoryLoadBoardWatermark(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateIssue() error = %v", err)
 	}
-	w1, err := repo.LoadBoardWatermark(ctx)
+	w1, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 	if err != nil || w1 == wPolicy {
 		t.Fatalf("after CreateIssue watermark = %q (want != %q), err=%v", w1, wPolicy, err)
 	}
@@ -813,7 +812,7 @@ func TestBoardSnapshotRepositoryLoadBoardWatermark(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ClaimIssue() error = %v", err)
 	}
-	w2, err := repo.LoadBoardWatermark(ctx)
+	w2, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 	if err != nil || w2 == w1 {
 		t.Fatalf("after ClaimIssue watermark = %q (want != %q), err=%v", w2, w1, err)
 	}
@@ -826,7 +825,7 @@ func TestBoardSnapshotRepositoryLoadBoardWatermark(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RenewAttempt() error = %v", err)
 	}
-	w3, err := repo.LoadBoardWatermark(ctx)
+	w3, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 	if err != nil || w3 == w2 {
 		t.Fatalf("after RenewAttempt watermark = %q (want != %q), err=%v", w3, w2, err)
 	}
@@ -837,7 +836,7 @@ func TestBoardSnapshotRepositoryLoadBoardWatermark(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SubmitGateEvidence() error = %v", err)
 	}
-	w4, err := repo.LoadBoardWatermark(ctx)
+	w4, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 	if err != nil || w4 == w3 {
 		t.Fatalf("after SubmitGateEvidence watermark = %q (want != %q), err=%v", w4, w3, err)
 	}
@@ -855,7 +854,7 @@ func TestBoardSnapshotRepositoryLoadBoardWatermark(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateReviewRequest() error = %v", err)
 	}
-	w5, err := repo.LoadBoardWatermark(ctx)
+	w5, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 	if err != nil || w5 == w4 {
 		t.Fatalf("after CreateReviewRequest watermark = %q (want != %q), err=%v", w5, w4, err)
 	}
@@ -873,7 +872,7 @@ func TestBoardSnapshotRepositoryLoadBoardWatermark(t *testing.T) {
 		if _, err := extDB.ExecContext(ctx, `UPDATE issues SET title = 'Externally Updated Title' WHERE id = ?`, issue.ID); err != nil {
 			t.Fatalf("external UPDATE error = %v", err)
 		}
-		wExt, err := repo.LoadBoardWatermark(ctx)
+		wExt, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 		if err != nil || wExt == w5 {
 			t.Fatalf("after external write watermark = %q (want != %q), err=%v", wExt, w5, err)
 		}
@@ -882,7 +881,7 @@ func TestBoardSnapshotRepositoryLoadBoardWatermark(t *testing.T) {
 	t.Run("single pool connection does not deadlock subsequent writes", func(t *testing.T) {
 		sqlite.SetPoolMaxOpenConnsForTest(db, 1)
 
-		wBefore, err := repo.LoadBoardWatermark(ctx)
+		wBefore, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 		if err != nil {
 			t.Fatalf("LoadBoardWatermark() single-conn error = %v", err)
 		}
@@ -891,7 +890,7 @@ func TestBoardSnapshotRepositoryLoadBoardWatermark(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("CreateIssue() after LoadBoardWatermark error = %v", err)
 		}
-		wAfter, err := repo.LoadBoardWatermark(ctx)
+		wAfter, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 		if err != nil || wAfter == wBefore {
 			t.Fatalf("single-conn after write watermark = %q (want != %q), err=%v", wAfter, wBefore, err)
 		}
@@ -916,22 +915,19 @@ func TestBoardServiceGetBoardWatermark(t *testing.T) {
 		t.Fatalf("NewBoardSnapshotRepository() error = %v", err)
 	}
 
-	service, err := application.NewBoardService(
-		bundle.IssueService, bundle.AttemptService, bundle.ReservationService,
-		bundle.ReviewService, bundle.GraphService, bundle.WorkflowPolicyService, fakeClock,
-	)
+	fallbackService, err := application.NewBoardService(repo, nil, fakeClock)
 	if err != nil {
-		t.Fatalf("NewBoardService() error = %v", err)
+		t.Fatalf("NewBoardService(fallback) error = %v", err)
 	}
 
-	// Fallback path without snapshot/watermark loader computes deterministic GetBoard digest
+	// Fallback path without watermark loader computes deterministic GetBoard digest
 	// ignoring clock ticks (GeneratedAt).
-	fallbackW0, err := service.GetBoardWatermark(ctx)
+	fallbackW0, err := fallbackService.GetBoardWatermark(ctx)
 	if err != nil || fallbackW0 == "" {
 		t.Fatalf("fallback GetBoardWatermark() = %q, err=%v", fallbackW0, err)
 	}
 	fakeClock.Advance(5 * time.Minute)
-	fallbackW1, err := service.GetBoardWatermark(ctx)
+	fallbackW1, err := fallbackService.GetBoardWatermark(ctx)
 	if err != nil || fallbackW1 != fallbackW0 {
 		t.Fatalf("fallback watermark drifted across clock advance: %q vs %q, err=%v", fallbackW1, fallbackW0, err)
 	}
@@ -941,14 +937,17 @@ func TestBoardServiceGetBoardWatermark(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateIssue() error = %v", err)
 	}
-	fallbackW2, err := service.GetBoardWatermark(ctx)
+	fallbackW2, err := fallbackService.GetBoardWatermark(ctx)
 	if err != nil || fallbackW2 == fallbackW1 {
 		t.Fatalf("fallback watermark did not change after CreateIssue: %q vs %q, err=%v", fallbackW2, fallbackW1, err)
 	}
 
-	// Snapshot/watermark loader path via WithSnapshotLoader.
-	service.WithSnapshotLoader(repo)
-	repoW0, err := repo.LoadBoardWatermark(ctx)
+	// Explicit snapshot + watermark loader path.
+	service, err := application.NewBoardService(repo, repo, fakeClock)
+	if err != nil {
+		t.Fatalf("NewBoardService(watermark) error = %v", err)
+	}
+	repoW0, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 	if err != nil {
 		t.Fatalf("repo.LoadBoardWatermark() error = %v", err)
 	}
@@ -966,16 +965,11 @@ func TestBoardSnapshotWatermarkDetectsClockOnlyLeaseExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewBoardSnapshotRepository() error = %v", err)
 	}
-	repo.WithClock(fakeClock)
 
-	service, err := application.NewBoardService(
-		bundle.IssueService, bundle.AttemptService, bundle.ReservationService,
-		bundle.ReviewService, bundle.GraphService, bundle.WorkflowPolicyService, fakeClock,
-	)
+	service, err := application.NewBoardService(repo, repo, fakeClock)
 	if err != nil {
 		t.Fatalf("NewBoardService() error = %v", err)
 	}
-	service.WithSnapshotLoader(repo)
 
 	issue, err := bundle.IssueService.CreateIssue(ctx, domain.CreateIssueInput{
 		Type: domain.TypeTask, Title: "Lease Expiry Watermark Task", Status: domain.StatusReady, Priority: domain.PriorityHigh,
@@ -991,7 +985,7 @@ func TestBoardSnapshotWatermarkDetectsClockOnlyLeaseExpiry(t *testing.T) {
 		t.Fatalf("ClaimIssue() error = %v", err)
 	}
 
-	w0, err := repo.LoadBoardWatermark(ctx)
+	w0, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 	if err != nil {
 		t.Fatalf("LoadBoardWatermark(active) error = %v", err)
 	}
@@ -1002,7 +996,7 @@ func TestBoardSnapshotWatermarkDetectsClockOnlyLeaseExpiry(t *testing.T) {
 		t.Fatalf("unexpectedly short lease duration: %s", untilExpiry)
 	}
 	fakeClock.Advance(untilExpiry - time.Second)
-	wBeforeExpiry, err := repo.LoadBoardWatermark(ctx)
+	wBeforeExpiry, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 	if err != nil {
 		t.Fatalf("LoadBoardWatermark(pre-expiry) error = %v", err)
 	}
@@ -1012,7 +1006,7 @@ func TestBoardSnapshotWatermarkDetectsClockOnlyLeaseExpiry(t *testing.T) {
 
 	// Advancing clock past lease_expires_at with zero DB writes must change the watermark.
 	fakeClock.Advance(2 * time.Second)
-	wAfterExpiry, err := repo.LoadBoardWatermark(ctx)
+	wAfterExpiry, err := repo.LoadBoardWatermark(ctx, fakeClock.Now())
 	if err != nil {
 		t.Fatalf("LoadBoardWatermark(post-expiry) error = %v", err)
 	}

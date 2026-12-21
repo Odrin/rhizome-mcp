@@ -928,21 +928,9 @@ func TestBoardHTTPHandlerServesArchivedIssueDetailWithSQLiteIssueDetailService(t
 	if err != nil {
 		t.Fatalf("NewAttemptRepository: %v", err)
 	}
-	reservationRepo, err := sqlite.NewReservationRepository(db)
-	if err != nil {
-		t.Fatalf("NewReservationRepository: %v", err)
-	}
-	reviewRepo, err := sqlite.NewReviewRepository(db)
-	if err != nil {
-		t.Fatalf("NewReviewRepository: %v", err)
-	}
 	graphRepo, err := sqlite.NewGraphRepository(db)
 	if err != nil {
 		t.Fatalf("NewGraphRepository: %v", err)
-	}
-	activityRepo, err := sqlite.NewActivityRepository(db)
-	if err != nil {
-		t.Fatalf("NewActivityRepository: %v", err)
 	}
 	commentRepo, err := sqlite.NewCommentRepository(db)
 	if err != nil {
@@ -952,9 +940,9 @@ func TestBoardHTTPHandlerServesArchivedIssueDetailWithSQLiteIssueDetailService(t
 	if err != nil {
 		t.Fatalf("NewSearchRepository: %v", err)
 	}
-	workflowPolicyRepo, err := sqlite.NewWorkflowPolicyRepository(db)
+	snapshotRepo, err := sqlite.NewBoardSnapshotRepository(db)
 	if err != nil {
-		t.Fatalf("NewWorkflowPolicyRepository: %v", err)
+		t.Fatalf("NewBoardSnapshotRepository: %v", err)
 	}
 
 	issueService, err := application.NewIssueService(issueRepo, source, generator)
@@ -965,21 +953,9 @@ func TestBoardHTTPHandlerServesArchivedIssueDetailWithSQLiteIssueDetailService(t
 	if err != nil {
 		t.Fatalf("NewAttemptService: %v", err)
 	}
-	reservationService, err := application.NewReservationService(reservationRepo)
-	if err != nil {
-		t.Fatalf("NewReservationService: %v", err)
-	}
-	reviewService, err := application.NewReviewService(reviewRepo, issueRepo, source, generator)
-	if err != nil {
-		t.Fatalf("NewReviewService: %v", err)
-	}
 	graphService, err := application.NewGraphService(graphRepo, source)
 	if err != nil {
 		t.Fatalf("NewGraphService: %v", err)
-	}
-	activityService, err := application.NewActivityService(activityRepo)
-	if err != nil {
-		t.Fatalf("NewActivityService: %v", err)
 	}
 	commentService, err := application.NewCommentService(commentRepo, source, generator)
 	if err != nil {
@@ -989,15 +965,11 @@ func TestBoardHTTPHandlerServesArchivedIssueDetailWithSQLiteIssueDetailService(t
 	if err != nil {
 		t.Fatalf("NewSearchService: %v", err)
 	}
-	workflowPolicyService, err := application.NewWorkflowPolicyService(workflowPolicyRepo, source, generator)
-	if err != nil {
-		t.Fatalf("NewWorkflowPolicyService: %v", err)
-	}
-	boardService, err := application.NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, workflowPolicyService, source)
+	boardService, err := application.NewBoardService(snapshotRepo, snapshotRepo, source)
 	if err != nil {
 		t.Fatalf("NewBoardService: %v", err)
 	}
-	issueDetailService, err := application.NewIssueDetailService(issueService, graphService, activityService, reservationService, workflowPolicyService)
+	issueDetailService, err := application.NewIssueDetailService(snapshotRepo, source)
 	if err != nil {
 		t.Fatalf("NewIssueDetailService: %v", err)
 	}
@@ -1713,22 +1685,6 @@ func openBoardSSESQLiteFixture(t *testing.T) boardSSESQLiteFixture {
 	if err != nil {
 		t.Fatalf("NewAttemptRepository: %v", err)
 	}
-	reservationRepo, err := sqlite.NewReservationRepository(db)
-	if err != nil {
-		t.Fatalf("NewReservationRepository: %v", err)
-	}
-	reviewRepo, err := sqlite.NewReviewRepository(db)
-	if err != nil {
-		t.Fatalf("NewReviewRepository: %v", err)
-	}
-	graphRepo, err := sqlite.NewGraphRepository(db)
-	if err != nil {
-		t.Fatalf("NewGraphRepository: %v", err)
-	}
-	workflowPolicyRepo, err := sqlite.NewWorkflowPolicyRepository(db)
-	if err != nil {
-		t.Fatalf("NewWorkflowPolicyRepository: %v", err)
-	}
 	snapshotRepo, err := sqlite.NewBoardSnapshotRepository(db)
 	if err != nil {
 		t.Fatalf("NewBoardSnapshotRepository: %v", err)
@@ -1742,27 +1698,10 @@ func openBoardSSESQLiteFixture(t *testing.T) boardSSESQLiteFixture {
 	if err != nil {
 		t.Fatalf("NewAttemptService: %v", err)
 	}
-	reservationService, err := application.NewReservationService(reservationRepo)
-	if err != nil {
-		t.Fatalf("NewReservationService: %v", err)
-	}
-	reviewService, err := application.NewReviewService(reviewRepo, issueRepo, source, generator)
-	if err != nil {
-		t.Fatalf("NewReviewService: %v", err)
-	}
-	graphService, err := application.NewGraphService(graphRepo, source)
-	if err != nil {
-		t.Fatalf("NewGraphService: %v", err)
-	}
-	workflowPolicyService, err := application.NewWorkflowPolicyService(workflowPolicyRepo, source, generator)
-	if err != nil {
-		t.Fatalf("NewWorkflowPolicyService: %v", err)
-	}
-	boardService, err := application.NewBoardService(issueService, attemptService, reservationService, reviewService, graphService, workflowPolicyService, source)
+	boardService, err := application.NewBoardService(snapshotRepo, snapshotRepo, source)
 	if err != nil {
 		t.Fatalf("NewBoardService: %v", err)
 	}
-	boardService.WithSnapshotLoader(snapshotRepo)
 	return boardSSESQLiteFixture{
 		source:         source,
 		issueService:   issueService,

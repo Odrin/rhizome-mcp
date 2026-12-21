@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"rhizome-mcp/internal/clock"
 	"rhizome-mcp/internal/domain"
 	"rhizome-mcp/internal/ports"
 )
@@ -21,7 +20,6 @@ import (
 // concurrent writers and active-attempt gates never pay O(N) read transactions.
 type BoardSnapshotRepository struct {
 	db                    *DB
-	clock                 clock.Clock
 	afterFirstReadForTest func()
 
 	watermarkMu     sync.Mutex
@@ -40,32 +38,7 @@ func NewBoardSnapshotRepository(database *DB) (*BoardSnapshotRepository, error) 
 	if database == nil {
 		return nil, domain.NewError(domain.CodeStorageConfiguration, "board snapshot database is required", false)
 	}
-	return &BoardSnapshotRepository{db: database, clock: clock.RealClock{}}, nil
-}
-
-// WithClock configures the clock used when checking time-sensitive board
-// state such as active-attempt lease expiration.
-func (repository *BoardSnapshotRepository) WithClock(source clock.Clock) *BoardSnapshotRepository {
-	if repository != nil && source != nil {
-		repository.clock = source
-	}
-	return repository
-}
-
-// EnsureClock adopts source when the repository still uses the default real clock
-// (or has nil clock), allowing composed services with injected clocks to share
-// one time source with pre-constructed repositories.
-func (repository *BoardSnapshotRepository) EnsureClock(source clock.Clock) {
-	if repository == nil || source == nil {
-		return
-	}
-	if repository.clock == nil {
-		repository.clock = source
-		return
-	}
-	if _, isDefault := repository.clock.(clock.RealClock); isDefault {
-		repository.clock = source
-	}
+	return &BoardSnapshotRepository{db: database}, nil
 }
 
 const loadBoardWatermarkQuery = `
@@ -114,17 +87,14 @@ SELECT
 `
 
 // LoadBoardWatermark computes a board state watermark within a single SQLite
-// read snapshot combining board-visible table watermarks and PRAGMA data_version
-// so external-process writes are detected without reading the full snapshot.
-func (repository *BoardSnapshotRepository) LoadBoardWatermark(ctx context.Context) (string, error) {
+// read snapshot anchored at now, combining board-visible table watermarks and
+// PRAGMA data_version so external-process writes and clock-only lease
+// expirations are detected without reading the full snapshot.
+func (repository *BoardSnapshotRepository) LoadBoardWatermark(ctx context.Context, now time.Time) (string, error) {
 	if repository == nil || repository.db == nil {
 		return "", domain.NewError(domain.CodeStorageConfiguration, "board snapshot database is required", false)
 	}
-	clockSource := repository.clock
-	if clockSource == nil {
-		clockSource = clock.RealClock{}
-	}
-	nowText := formatStorageTime(clockSource.Now().UTC())
+	nowText := formatStorageTime(now.UTC())
 	var (
 		issueEventsMaxID, issueEventsCount               int64
 		gateEventsMaxID, gateEventsCount                 int64
