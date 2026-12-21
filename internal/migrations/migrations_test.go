@@ -86,15 +86,15 @@ func TestMigrateEmptyDatabaseCreatesCompleteSchema(t *testing.T) {
 	wantIndexes := []string{
 		"agent_sessions_handle_hash_idx",
 		"idx_artifacts_issue_created_id", "idx_attempt_notes_attempt_created_id",
-		"idx_attempts_active_lease", "idx_attempts_issue_started", "idx_comments_issue_created",
-		"idx_decisions_issue_status", "idx_decisions_supersedes", "idx_events_issue_id",
+		"idx_attempts_active_lease", "idx_attempts_issue_finished_id", "idx_attempts_issue_started", "idx_comments_issue_created",
+		"idx_decisions_issue_created_id", "idx_decisions_issue_status", "idx_decisions_supersedes", "idx_events_issue_created_id", "idx_events_issue_id",
 		"idx_gate_evidence_events_attempt", "idx_gate_evidence_issue",
 		"idx_issue_labels_label", "idx_issues_archived", "idx_issues_parent", "idx_issues_status_priority",
 		"idx_labels_name_nocase", "idx_one_active_attempt_per_issue", "idx_relations_source", "idx_relations_target",
 		"idx_reservations_active", "idx_reservations_active_identity", "idx_reservations_attempt", "idx_reservations_issue",
 		"idx_review_approvals_issue_purpose", "idx_review_approvals_request_purpose",
 		"idx_review_requests_active_attempt", "idx_review_requests_active_issue_version", "idx_review_requests_active_target",
-		"idx_review_requests_created_id", "idx_review_requests_open_issue_created_id", "idx_review_requests_status_created_id", "idx_review_requests_unmarked_event", "idx_review_targets_issue_version",
+		"idx_review_requests_created_id", "idx_review_requests_issue_created_id", "idx_review_requests_open_issue_created_id", "idx_review_requests_status_created_id", "idx_review_requests_unmarked_event", "idx_review_targets_issue_version",
 		"idx_search_index_identity_issue_type",
 		"idx_workflow_policies_status_created", "idx_workflow_policy_events_policy",
 	}
@@ -126,10 +126,10 @@ func TestMigrateEmptyDatabaseCreatesCompleteSchema(t *testing.T) {
 		FROM schema_migrations ORDER BY version DESC LIMIT 1`).Scan(&version, &name, &checksum, &appliedAt); err != nil {
 		t.Fatal(err)
 	}
-	if version != CurrentVersion() || name != "approval_staleness" || checksum != approvalStalenessChecksum {
+	if version != CurrentVersion() || name != "performance_indexes" || checksum != performanceIndexesChecksum {
 		t.Fatalf("history = (%d, %q, %q), want current embedded migration", version, name, checksum)
 	}
-	actualChecksum := sha256.Sum256([]byte(approvalStalenessSQL))
+	actualChecksum := sha256.Sum256([]byte(performanceIndexesSQL))
 	if checksum != hex.EncodeToString(actualChecksum[:]) {
 		t.Fatalf("stored checksum = %s, want SHA-256 of embedded bytes", checksum)
 	}
@@ -207,7 +207,7 @@ func TestMigrateApprovalStalenessPreservesImmutableApprovals(t *testing.T) {
 		VALUES (?, ?, ?, 1, 0, '[]', '["security"]', 'open', 1, ?, 1)`, openRequestID, openTargetID, openIssueID, nowText()); err != nil {
 		t.Fatal(err)
 	}
-	if result, err := Migrate(ctx, db, fakeClock); err != nil || result != (Result{Version: CurrentVersion(), Applied: 1}) {
+	if result, err := Migrate(ctx, db, fakeClock); err != nil || result != (Result{Version: CurrentVersion(), Applied: 2}) {
 		t.Fatalf("upgrade = %+v, %v", result, err)
 	}
 	var openStale int
@@ -421,7 +421,9 @@ func TestMigrateActivityOrderPopulatedUpgradeAndPlans(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !strings.Contains(plan.String(), test.index) ||
-			(test.index == "idx_attempt_notes_attempt_created_id" && !strings.Contains(plan.String(), "idx_attempts_issue_started")) ||
+			(test.index == "idx_attempt_notes_attempt_created_id" &&
+				!strings.Contains(plan.String(), "idx_attempts_issue_started") &&
+				!strings.Contains(plan.String(), "idx_attempts_issue_finished_id")) ||
 			strings.Contains(plan.String(), "SCAN artifacts") || strings.Contains(plan.String(), "SCAN attempt_notes") {
 			t.Fatalf("unscoped query plan for %s: %s", test.index, plan.String())
 		}
@@ -633,8 +635,8 @@ func TestMigrateReviewContextUpgradePreservesHistory(t *testing.T) {
 			t.Fatalf("history row %d changed: before %+v after %+v", index, row, after[index])
 		}
 	}
-	if after[len(after)-1].version != CurrentVersion() || after[len(after)-1].name != "approval_staleness" || after[len(after)-1].checksum != approvalStalenessChecksum {
-		t.Fatalf("new history row = %+v, want approval_staleness migration", after[len(after)-1])
+	if after[len(after)-1].version != CurrentVersion() || after[len(after)-1].name != "performance_indexes" || after[len(after)-1].checksum != performanceIndexesChecksum {
+		t.Fatalf("new history row = %+v, want performance_indexes migration", after[len(after)-1])
 	}
 	var count int
 	if err := db.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
@@ -1457,4 +1459,129 @@ func TestReviewApprovalConstraintsAndImmutability(t *testing.T) {
 
 	assertSQLFails(t, inspect, "UPDATE review_approvals SET purpose = 'design' WHERE id = ?", approvalID)
 	assertSQLFails(t, inspect, "DELETE FROM review_approvals WHERE id = ?", approvalID)
+}
+
+func TestMigration022PerformanceIndexesOnPopulatedDatabase(t *testing.T) {
+	t.Parallel()
+	path, db := openMigrationDB(t)
+	ctx := context.Background()
+	if _, err := run(ctx, db, clock.NewFakeClock(migrationTime), embeddedCatalog[:21]); err != nil {
+		t.Fatalf("seed migrations through 021: %v", err)
+	}
+
+	inspect := openInspectionDB(t, path)
+	issueID := testID(60)
+	targetID := testID(61)
+	requestID := testID(62)
+	decisionID := testID(63)
+	attemptID := testID(64)
+	insertIssue(t, inspect, issueID, 1, "ready", nil)
+	if _, err := inspect.Exec(`INSERT INTO issue_events(issue_id, event_type, payload, created_at, source)
+		VALUES (?, 'issue_updated', '{}', ?, 'issue')`, issueID, nowText()); err != nil {
+		t.Fatalf("insert event: %v", err)
+	}
+	if _, err := inspect.Exec(`INSERT INTO review_targets(id, issue_id, issue_version, latest_event_id, artifact_ids_json, purposes_json, version, created_at)
+		VALUES (?, ?, 1, 1, '[]', '["implementation"]', 1, ?)`, targetID, issueID, nowText()); err != nil {
+		t.Fatalf("insert review target: %v", err)
+	}
+	if _, err := inspect.Exec(`INSERT INTO review_requests(id, target_id, issue_id, target_issue_version, target_event_id, artifact_ids_json, purposes_json, status, version, created_at, resolved_at)
+		VALUES (?, ?, ?, 1, 1, '[]', '["implementation"]', 'approved', 1, ?, ?)`, requestID, targetID, issueID, nowText(), nowText()); err != nil {
+		t.Fatalf("insert review request: %v", err)
+	}
+	if _, err := inspect.Exec(`INSERT INTO decisions(id, issue_id, title, summary, content, status, created_at)
+		VALUES (?, ?, 'd', 's', 'c', 'active', ?)`, decisionID, issueID, nowText()); err != nil {
+		t.Fatalf("insert decision: %v", err)
+	}
+	if _, err := inspect.Exec(`INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at, finished_at, result_summary)
+		VALUES (?, ?, 'work', 'completed', 1, 0, X'01', ?, ?, ?, ?, 'done')`, attemptID, issueID, nowText(), nowText(), nowText(), nowText()); err != nil {
+		t.Fatalf("insert attempt: %v", err)
+	}
+
+	res, err := Migrate(ctx, db, clock.NewFakeClock(migrationTime))
+	if err != nil {
+		t.Fatalf("Migrate() error = %v", err)
+	}
+	if res.Version != 22 || res.Applied != 1 {
+		t.Fatalf("Migrate() result = %+v, want Version=22 Applied=1", res)
+	}
+
+	wantIndexes := []string{
+		"idx_events_issue_created_id",
+		"idx_review_requests_issue_created_id",
+		"idx_decisions_issue_created_id",
+		"idx_attempts_issue_finished_id",
+	}
+	for _, indexName := range wantIndexes {
+		var found string
+		if err := inspect.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?`, indexName).Scan(&found); err != nil {
+			t.Fatalf("expected index %q after migration 022: %v", indexName, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		query     string
+		wantIndex string
+	}{
+		{
+			name:      "issue_events",
+			query:     `SELECT id, created_at FROM issue_events WHERE issue_id = ? ORDER BY created_at DESC, id ASC LIMIT 21`,
+			wantIndex: "idx_events_issue_created_id",
+		},
+		{
+			name:      "review_requests",
+			query:     `SELECT id, created_at FROM review_requests WHERE issue_id = ? ORDER BY created_at DESC, id ASC LIMIT 21`,
+			wantIndex: "idx_review_requests_issue_created_id",
+		},
+		{
+			name:      "decisions",
+			query:     `SELECT id, created_at FROM decisions WHERE issue_id = ? ORDER BY created_at DESC, id ASC LIMIT 21`,
+			wantIndex: "idx_decisions_issue_created_id",
+		},
+		{
+			name:      "work_attempts",
+			query:     `SELECT id FROM work_attempts WHERE issue_id = ? ORDER BY finished_at DESC, id ASC LIMIT 1`,
+			wantIndex: "idx_attempts_issue_finished_id",
+		},
+	} {
+		rows, err := inspect.Query("EXPLAIN QUERY PLAN "+tc.query, issueID)
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN (%s): %v", tc.name, err)
+		}
+		var planLines []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				rows.Close()
+				t.Fatalf("scan EXPLAIN (%s): %v", tc.name, err)
+			}
+			planLines = append(planLines, detail)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("rows EXPLAIN (%s): %v", tc.name, err)
+		}
+		rows.Close()
+		joined := strings.Join(planLines, " | ")
+		if !strings.Contains(joined, tc.wantIndex) {
+			t.Fatalf("EXPLAIN (%s) = %q, want index %q", tc.name, joined, tc.wantIndex)
+		}
+		if strings.Contains(joined, "TEMP B-TREE") {
+			t.Fatalf("EXPLAIN (%s) unexpectedly uses TEMP B-TREE: %q", tc.name, joined)
+		}
+		if tc.name == "review_requests" && strings.Contains(joined, "SCAN ") {
+			t.Fatalf("EXPLAIN (%s) unexpectedly scans table: %q", tc.name, joined)
+		}
+	}
+
+	for _, table := range []string{"issues", "issue_events", "review_targets", "review_requests", "decisions", "work_attempts"} {
+		var count int
+		if err := inspect.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		if count != 1 {
+			t.Fatalf("%s count = %d, want 1 after migration 022", table, count)
+		}
+	}
 }

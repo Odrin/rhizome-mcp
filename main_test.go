@@ -307,8 +307,15 @@ func TestProjectsMigrateCommandMigratesStaleProject(t *testing.T) {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM schema_migrations WHERE version = ?", migrations.CurrentVersion()); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, "DROP TABLE review_approval_staleness"); err != nil {
-			return err
+		for _, index := range []string{
+			"idx_events_issue_created_id",
+			"idx_review_requests_issue_created_id",
+			"idx_decisions_issue_created_id",
+			"idx_attempts_issue_finished_id",
+		} {
+			if _, err := tx.ExecContext(ctx, "DROP INDEX "+index); err != nil {
+				return err
+			}
 		}
 		return nil
 	}); err != nil {

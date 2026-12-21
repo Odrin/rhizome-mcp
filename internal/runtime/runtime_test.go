@@ -523,6 +523,7 @@ func TestMigrateExistingProjectMigratesStaleProject(t *testing.T) {
 			}
 		}
 		for _, index := range []string{
+			"idx_events_issue_created_id", "idx_review_requests_issue_created_id", "idx_decisions_issue_created_id", "idx_attempts_issue_finished_id",
 			"idx_review_requests_created_id", "idx_review_requests_status_created_id", "idx_review_requests_open_issue_created_id",
 			"idx_artifacts_issue_created_id", "idx_attempt_notes_attempt_created_id",
 		} {
