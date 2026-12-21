@@ -7,7 +7,7 @@
 <style>{{.Style}}</style>
 </head>
 <body>
-<main data-board-main data-board-endpoint="/api/board" data-board-route="/">
+<main data-board-main data-board-endpoint="/api/board" data-board-route="/" data-board-etag="{{.BoardETag}}">
 <h1>{{.Title}}</h1>
 <p class="generated">Generated {{.GeneratedAt}}</p>
 <section data-board-search-section>

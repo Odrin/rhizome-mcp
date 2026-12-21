@@ -20,11 +20,19 @@ func renderBoardHTML(result domain.BoardResult) (string, error) {
 }
 
 func renderServedBoardHTML(result domain.BoardResult) (string, error) {
-	return renderServedBoardHTMLWithSearchState(result, servedBoardSearchState{})
+	return renderServedBoardHTMLWithSearchStateAndETag(result, servedBoardSearchState{}, "")
+}
+
+func renderServedBoardHTMLWithETag(result domain.BoardResult, etag string) (string, error) {
+	return renderServedBoardHTMLWithSearchStateAndETag(result, servedBoardSearchState{}, etag)
 }
 
 func renderServedBoardHTMLWithSearchState(result domain.BoardResult, state servedBoardSearchState) (string, error) {
-	vm := newBoardServedPageViewModel(result, state)
+	return renderServedBoardHTMLWithSearchStateAndETag(result, state, "")
+}
+
+func renderServedBoardHTMLWithSearchStateAndETag(result domain.BoardResult, state servedBoardSearchState, etag string) (string, error) {
+	vm := newBoardServedPageViewModelWithETag(result, state, etag)
 	return renderBoardTemplate("boardServedPage", vm)
 }
 

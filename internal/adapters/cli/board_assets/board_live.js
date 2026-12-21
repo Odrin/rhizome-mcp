@@ -37,7 +37,10 @@
       this.refreshQueued = false;
       this.listenersBound = false;
       this.sseConnectionEstablished = false;
-      this.etag = options.etag || "";
+      const rootETag = root && typeof root.getAttribute === "function"
+        ? root.getAttribute("data-board-etag")
+        : "";
+      this.etag = options.etag || (this.isUsableBoardETag(rootETag) ? rootETag.trim() : "");
       this.lastSuccessfulRefreshAt = null;
       this.staleStatus = null;
       this.isHidden = this.documentImpl.visibilityState === "hidden";
@@ -270,8 +273,19 @@
     async refreshOnce(){
       try {
         const headers = this.etag ? {"If-None-Match": this.etag} : {};
-        const response = await this.fetchImpl(this.endpoint, {headers, cache: "no-store"});
+        const response = await this.fetchImpl(this.pageRoute, {headers, cache: "no-store"});
         if (response.status === 304) {
+          if (!this.etag) {
+            throw new Error("unexpected 304 without client validator");
+          }
+          const rawETag = response.headers && typeof response.headers.get === "function" ? response.headers.get("ETag") : null;
+          const rawBoardETag = response.headers && typeof response.headers.get === "function" ? response.headers.get("X-Board-ETag") : null;
+          if ((rawETag !== null && rawETag !== "") || (rawBoardETag !== null && rawBoardETag !== "")) {
+            const responseETag = this.extractBoardValidator(response.headers);
+            if (!responseETag || responseETag !== this.etag) {
+              throw new Error("mismatched 304 board validator");
+            }
+          }
           this.lastSuccessfulRefreshAt = this.nowImpl();
           this.needsReconnectRefresh = false;
           this.clearStale();
@@ -282,28 +296,20 @@
         if (!response.ok) {
           throw new Error("request failed");
         }
-        const apiETag = response.headers && typeof response.headers.get === "function"
-          ? response.headers.get("ETag")
-          : null;
-        if (!this.isUsableBoardETag(apiETag)) {
-          throw new Error("missing or invalid board API validator");
-        }
-        const pageHTML = await this.fetchPageHTML();
-        const pageETag = pageHTML.headers && typeof pageHTML.headers.get === "function"
-          ? pageHTML.headers.get("X-Board-ETag")
-          : null;
-        if (!this.isUsableBoardETag(pageETag)) {
+        const pageETag = this.extractBoardValidator(response.headers);
+        if (!pageETag) {
           throw new Error("missing or invalid board page validator");
         }
-        if (!this.refreshContent(pageHTML.body)) {
+        let body;
+        if (typeof response.text === "function") {
+          body = await response.text();
+        } else {
+          body = response.body;
+        }
+        if (!this.refreshContent(body, pageETag)) {
           throw new Error("board page has no usable board main");
         }
-        this.etag = pageETag.trim();
-        if (this.etag !== apiETag.trim()) {
-          this.markStale();
-          this.scheduleWithBackoff();
-          return;
-        }
+        this.etag = pageETag;
         this.needsReconnectRefresh = false;
         this.clearStale();
         this.backoffMs = 1000;
@@ -314,18 +320,31 @@
       }
     }
 
-    async fetchPageHTML(){
-      const response = await this.fetchImpl(this.pageRoute, {cache: "no-store"});
-      if (!response.ok) {
-        throw new Error("page fetch failed");
+    extractBoardValidator(headers){
+      if (!headers || typeof headers.get !== "function") {
+        return null;
       }
-      let body;
-      if (typeof response.text === "function") {
-        body = await response.text();
-      } else {
-        body = response.body;
+      const rawETag = headers.get("ETag");
+      const rawBoardETag = headers.get("X-Board-ETag");
+      const hasETag = typeof rawETag === "string" && rawETag !== "";
+      const hasBoardETag = typeof rawBoardETag === "string" && rawBoardETag !== "";
+      if (hasETag && hasBoardETag) {
+        if (!this.isUsableBoardETag(rawETag) || !this.isUsableBoardETag(rawBoardETag)) {
+          return null;
+        }
+        const trimmedETag = rawETag.trim();
+        if (trimmedETag !== rawBoardETag.trim()) {
+          return null;
+        }
+        return trimmedETag;
       }
-      return {headers: response.headers, body};
+      if (hasETag) {
+        return this.isUsableBoardETag(rawETag) ? rawETag.trim() : null;
+      }
+      if (hasBoardETag) {
+        return this.isUsableBoardETag(rawBoardETag) ? rawBoardETag.trim() : null;
+      }
+      return null;
     }
 
     isUsableBoardETag(value){
@@ -336,12 +355,20 @@
       return /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(trimmed);
     }
 
-    refreshContent(body){
+    refreshContent(body, expectedETag){
       const parser = new this.domParserImpl();
       const doc = parser.parseFromString(body, "text/html");
       const newMain = doc.querySelector("main[data-board-main]");
       if (!newMain || !this.root) {
         return false;
+      }
+      if (expectedETag && typeof newMain.getAttribute === "function") {
+        const embeddedETag = newMain.getAttribute("data-board-etag");
+        if (embeddedETag !== null && embeddedETag !== "") {
+          if (!this.isUsableBoardETag(embeddedETag) || embeddedETag.trim() !== expectedETag) {
+            return false;
+          }
+        }
       }
       const previousDetailStates = new Map();
       this.root.querySelectorAll("details[id]").forEach((detail) => {
@@ -376,6 +403,9 @@
         }
       }
       this.windowImpl.scrollTo(0, previousScrollY);
+      if (expectedETag && typeof this.root.setAttribute === "function") {
+        this.root.setAttribute("data-board-etag", expectedETag);
+      }
       this.lastSuccessfulRefreshAt = this.nowImpl();
       this.renderStaleStatus();
       return true;

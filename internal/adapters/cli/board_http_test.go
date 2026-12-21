@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"html"
 	"log/slog"
 	"net"
 	"net/http"
@@ -591,7 +592,7 @@ func TestServedBoardHTMLIncludesLiveRefreshBootstrap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("renderServedBoardHTML: %v", err)
 	}
-	for _, want := range []string{"data-board-main", "data-board-endpoint=\"/api/board\"", "data-board-route=\"/\"", "visibilitychange", "pagehide", "If-None-Match", `<details id="planning-graph-mermaid-source">`} {
+	for _, want := range []string{"data-board-main", "data-board-endpoint=\"/api/board\"", "data-board-route=\"/\"", "data-board-etag=", "visibilitychange", "pagehide", "If-None-Match", `<details id="planning-graph-mermaid-source">`} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("served board HTML missing %q: %s", want, html)
 		}
@@ -616,8 +617,17 @@ func TestBoardPageXBoardETagUsesExactRenderedResult(t *testing.T) {
 		if recorder.Code != http.StatusOK {
 			t.Fatalf("%s / status = %d, want %d", method, recorder.Code, http.StatusOK)
 		}
+		if got, want := recorder.Header().Get("ETag"), semanticBoardETag(boardA); got != want {
+			t.Fatalf("%s / ETag = %q, want exact board result %q", method, got, want)
+		}
 		if got, want := recorder.Header().Get("X-Board-ETag"), semanticBoardETag(boardA); got != want {
 			t.Fatalf("%s / X-Board-ETag = %q, want exact board result %q", method, got, want)
+		}
+		if method == http.MethodGet {
+			wantAttr := `data-board-etag="` + html.EscapeString(semanticBoardETag(boardA)) + `"`
+			if !strings.Contains(recorder.Body.String(), wantAttr) {
+				t.Fatalf("GET / HTML missing %s", wantAttr)
+			}
 		}
 	}
 
@@ -1987,5 +1997,184 @@ func TestBoardHTTPHandlerSharedSSEHubPollsOncePerTick(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if extra := svc.calls.Load() - callsAfterStop; extra > 0 {
 		t.Fatalf("SSE hub kept polling after all clients disconnected: %d extra calls", extra)
+	}
+}
+
+type countingSnapshotBoardService struct {
+	mu           sync.Mutex
+	board        domain.BoardResult
+	getBoardCall int
+}
+
+func (s *countingSnapshotBoardService) GetBoard(context.Context) (domain.BoardResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.getBoardCall++
+	return s.board, nil
+}
+
+func (s *countingSnapshotBoardService) GetIssueDetail(context.Context, string) (domain.IssueDetail, error) {
+	return domain.IssueDetail{}, nil
+}
+
+func (s *countingSnapshotBoardService) Search(context.Context, domain.SearchInput) (domain.SearchPage, error) {
+	return domain.SearchPage{}, nil
+}
+
+func (s *countingSnapshotBoardService) SetBoard(board domain.BoardResult) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.board = board
+}
+
+func (s *countingSnapshotBoardService) ResetCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := s.getBoardCall
+	s.getBoardCall = 0
+	return n
+}
+
+func TestBoardConditionalHTMLSingleSnapshotBudget(t *testing.T) {
+	boardA := boardResultFixture()
+	wantETagA := semanticBoardETag(boardA)
+	svc := &countingSnapshotBoardService{board: boardA}
+	handler := NewBoardHTTPHandler(svc)
+
+	// Initial GET / -> 200, 1 GetBoard call, matching ETag/X-Board-ETag and embedded data-board-etag.
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/", nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("initial GET / status = %d, want 200", rec1.Code)
+	}
+	if calls := svc.ResetCount(); calls != 1 {
+		t.Fatalf("initial GET / snapshot reads = %d, want 1", calls)
+	}
+	if got := rec1.Header().Get("ETag"); got != wantETagA {
+		t.Fatalf("initial ETag = %q, want %q", got, wantETagA)
+	}
+	if got := rec1.Header().Get("X-Board-ETag"); got != wantETagA {
+		t.Fatalf("initial X-Board-ETag = %q, want %q", got, wantETagA)
+	}
+	if wantAttr := `data-board-etag="` + html.EscapeString(wantETagA) + `"`; !strings.Contains(rec1.Body.String(), wantAttr) {
+		t.Fatalf("initial HTML missing %s", wantAttr)
+	}
+
+	// Unchanged conditional GET / (even with advanced GeneratedAt) -> 304, 1 GetBoard call, empty body.
+	boardATick := boardA
+	boardATick.GeneratedAt = boardA.GeneratedAt.Add(10 * time.Minute)
+	svc.SetBoard(boardATick)
+	req304 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req304.Header.Set("If-None-Match", wantETagA)
+	rec304 := httptest.NewRecorder()
+	handler.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("unchanged GET / status = %d, want 304", rec304.Code)
+	}
+	if calls := svc.ResetCount(); calls != 1 {
+		t.Fatalf("unchanged GET / snapshot reads = %d, want 1", calls)
+	}
+	if rec304.Body.Len() != 0 {
+		t.Fatalf("304 GET / wrote unexpected body (%d bytes)", rec304.Body.Len())
+	}
+	if rec304.Header().Get("ETag") != wantETagA || rec304.Header().Get("X-Board-ETag") != wantETagA {
+		t.Fatalf("304 headers mismatch: ETag=%q X-Board-ETag=%q want=%q", rec304.Header().Get("ETag"), rec304.Header().Get("X-Board-ETag"), wantETagA)
+	}
+	if rec304.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("304 Cache-Control = %q, want no-store", rec304.Header().Get("Cache-Control"))
+	}
+
+	// Changed conditional GET / with stale tag -> 200, 1 GetBoard call, updated HTML and validator.
+	boardB := boardA
+	boardB.BlockedIssues = append([]domain.IssueProjection{}, boardA.BlockedIssues...)
+	boardB.BlockedIssues = append(boardB.BlockedIssues, domain.IssueProjection{
+		Issue: domain.Issue{ID: "blocked-new", DisplayID: "ISSUE-999", Title: "Newly blocked issue", Status: domain.StatusBlocked, Priority: domain.PriorityHigh},
+	})
+	wantETagB := semanticBoardETag(boardB)
+	if wantETagB == wantETagA {
+		t.Fatal("expected boardB ETag to differ from boardA")
+	}
+	svc.SetBoard(boardB)
+	req200 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req200.Header.Set("If-None-Match", wantETagA)
+	rec200 := httptest.NewRecorder()
+	handler.ServeHTTP(rec200, req200)
+	if rec200.Code != http.StatusOK {
+		t.Fatalf("changed GET / status = %d, want 200", rec200.Code)
+	}
+	if calls := svc.ResetCount(); calls != 1 {
+		t.Fatalf("changed GET / snapshot reads = %d, want 1", calls)
+	}
+	if rec200.Header().Get("ETag") != wantETagB || rec200.Header().Get("X-Board-ETag") != wantETagB {
+		t.Fatalf("changed headers mismatch: ETag=%q X-Board-ETag=%q want=%q", rec200.Header().Get("ETag"), rec200.Header().Get("X-Board-ETag"), wantETagB)
+	}
+	if !strings.Contains(rec200.Body.String(), "Newly blocked issue") {
+		t.Fatal("changed HTML missing updated issue title")
+	}
+
+	// Clock-only lease expiry via SQLite + FakeClock updates SSE watermark and returns 200 on conditional GET /.
+	ctx := context.Background()
+	now := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
+	dbPath := filepath.Join(t.TempDir(), "cond-html-expiry.db")
+	db, err := sqlite.Open(ctx, dbPath, sqlite.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close(ctx)
+	fakeClock := clock.NewFakeClock(now)
+	if _, err := migrations.Migrate(ctx, db, fakeClock); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		ts := sqlite.FormatStorageTime(now)
+		exp := sqlite.FormatStorageTime(now.Add(2 * time.Minute))
+		if _, err := tx.ExecContext(ctx, `INSERT INTO projects(id, next_issue_number, created_at, updated_at) VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FA0', 2, ?, ?)`, ts, ts); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO issues(id, sequence_no, type, title, status, priority, version, created_at, updated_at) VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FA1', 1, 'task', 'expiring lease task', 'ready', 'high', 1, ?, ?)`, ts, ts); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO work_attempts(id, issue_id, kind, status, issue_version_at_start, context_event_id_at_start, lease_token_hash, lease_expires_at, started_at, last_heartbeat_at) VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FA2', '01ARZ3NDEKTSV4RRFFQ69G5FA1', 'work', 'active', 1, 0, X'01', ?, ?, ?)`, exp, ts, ts); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshotRepo, err := sqlite.NewBoardSnapshotRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boardService, err := application.NewBoardService(snapshotRepo, snapshotRepo, fakeClock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqliteHandler := NewBoardHTTPHandler(sqliteBoardSSEHTTPService{boardService: boardService})
+
+	wmActive, err := boardService.GetBoardWatermark(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recActive := httptest.NewRecorder()
+	sqliteHandler.ServeHTTP(recActive, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recActive.Code != http.StatusOK {
+		t.Fatalf("active GET / status = %d, want 200", recActive.Code)
+	}
+	etagActive := recActive.Header().Get("ETag")
+
+	fakeClock.Advance(3 * time.Minute)
+	wmExpired, err := boardService.GetBoardWatermark(ctx)
+	if err != nil || wmExpired == wmActive {
+		t.Fatalf("expected watermark change after clock-only expiry: active=%q expired=%q err=%v", wmActive, wmExpired, err)
+	}
+	reqExpired := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqExpired.Header.Set("If-None-Match", etagActive)
+	recExpired := httptest.NewRecorder()
+	sqliteHandler.ServeHTTP(recExpired, reqExpired)
+	if recExpired.Code != http.StatusOK {
+		t.Fatalf("after clock-only expiry GET / status = %d, want 200", recExpired.Code)
+	}
+	if recExpired.Header().Get("ETag") == etagActive {
+		t.Fatalf("expected new ETag after clock-only expiry, got unchanged %q", etagActive)
 	}
 }

@@ -54,6 +54,7 @@ func TestBoardHTTPEdgeCases(t *testing.T) {
 			name string
 			path string
 		}{
+			{name: "html", path: "/"},
 			{name: "board", path: "/api/board"},
 			{name: "issue", path: "/api/issues/ISSUE-1"},
 		} {
@@ -162,7 +163,7 @@ func TestBoardHTTPEdgeCases(t *testing.T) {
 			{[]string{",*"}, http.StatusOK},
 			{[]string{"*", ""}, http.StatusOK},
 		}
-		for _, path := range []string{"/api/board", "/api/issues/ISSUE-1"} {
+		for _, path := range []string{"/", "/api/board", "/api/issues/ISSUE-1"} {
 			for _, method := range []string{http.MethodGet, http.MethodHead} {
 				for _, tc := range cases {
 					recorder := httptest.NewRecorder()
@@ -184,7 +185,7 @@ func TestBoardHTTPEdgeCases(t *testing.T) {
 	t.Run("malformed weak and opaque tags do not match either endpoint", func(t *testing.T) {
 		service := &stubBoardService{board: boardResultFixture(), detail: domain.IssueDetail{Issue: domain.Issue{ID: "issue-1", DisplayID: "ISSUE-1", Title: "Initial title"}}}
 		handler := NewBoardHTTPHandler(service)
-		for _, path := range []string{"/api/board", "/api/issues/ISSUE-1"} {
+		for _, path := range []string{"/", "/api/board", "/api/issues/ISSUE-1"} {
 			initial := httptest.NewRecorder()
 			handler.ServeHTTP(initial, httptest.NewRequest(http.MethodGet, path, nil))
 			etag := initial.Header().Get("ETag")
@@ -281,6 +282,10 @@ func TestBoardHTTPHandlerCoversHeadAndConditionalRequestBranches(t *testing.T) {
 			wantBody bool
 			path     string
 		}{
+			{name: "html-wildcard", path: "/", ifNone: "*", wantCode: http.StatusNotModified, wantBody: false},
+			{name: "html-quoted", path: "/", ifNone: "quoted", wantCode: http.StatusNotModified, wantBody: false},
+			{name: "html-weak", path: "/", ifNone: "weak", wantCode: http.StatusNotModified, wantBody: false},
+			{name: "html-non-match", path: "/", ifNone: "non-match", wantCode: http.StatusOK, wantBody: true},
 			{name: "wildcard", path: "/api/board", ifNone: "*", wantCode: http.StatusNotModified, wantBody: false},
 			{name: "quoted", path: "/api/board", ifNone: "quoted", wantCode: http.StatusNotModified, wantBody: false},
 			{name: "weak", path: "/api/issues/ISSUE-1", ifNone: "weak", wantCode: http.StatusNotModified, wantBody: false},
@@ -288,7 +293,7 @@ func TestBoardHTTPHandlerCoversHeadAndConditionalRequestBranches(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				var etag string
-				if tc.path == "/api/board" {
+				if tc.path == "/api/board" || tc.path == "/" {
 					recorder := httptest.NewRecorder()
 					request := httptest.NewRequest(http.MethodGet, tc.path, nil)
 					handler.ServeHTTP(recorder, request)
@@ -297,8 +302,12 @@ func TestBoardHTTPHandlerCoversHeadAndConditionalRequestBranches(t *testing.T) {
 						t.Fatal("expected initial etag")
 					}
 					switch tc.name {
-					case "quoted":
+					case "quoted", "html-quoted":
 						tc.ifNone = etag
+					case "html-weak":
+						tc.ifNone = fmt.Sprintf("W/%s", etag)
+					case "html-non-match":
+						tc.ifNone = `"different"`
 					}
 				} else {
 					recorder := httptest.NewRecorder()

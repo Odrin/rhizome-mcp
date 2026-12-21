@@ -34,6 +34,7 @@ type boardStaticPageViewModel struct {
 
 type boardServedPageViewModel struct {
 	boardCommonViewModel
+	BoardETag           string
 	LiveRefreshScript   template.JS
 	SearchScript        template.JS
 	SearchQuery         string
@@ -310,8 +311,16 @@ func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewM
 }
 
 func newBoardServedPageViewModel(result domain.BoardResult, state servedBoardSearchState) boardServedPageViewModel {
+	return newBoardServedPageViewModelWithETag(result, state, "")
+}
+
+func newBoardServedPageViewModelWithETag(result domain.BoardResult, state servedBoardSearchState, etag string) boardServedPageViewModel {
+	if etag == "" {
+		etag = semanticBoardETag(result)
+	}
 	vm := boardServedPageViewModel{
 		boardCommonViewModel: newBoardCommonViewModel(result, true),
+		BoardETag:            etag,
 		LiveRefreshScript:    template.JS(boardLiveRefreshScript),
 		SearchScript:         template.JS(boardSearchScript),
 		SearchQuery:          state.Query,
