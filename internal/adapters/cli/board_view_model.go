@@ -224,10 +224,7 @@ func newBoardCommonViewModel(result domain.BoardResult, includeIssueLinks bool) 
 	mapping := issueDisplayIDMap(result.PlanningGraph.Nodes)
 	reviewMapping := boardIssueDisplayIDMapping(result)
 	byAttempt := boardAttemptIssueDisplayIDMap(result.ActiveAttempts)
-	graphSVG := renderBoardGraphSVG(result.PlanningGraph)
-	if includeIssueLinks {
-		graphSVG = renderServedBoardGraphSVG(result.PlanningGraph)
-	}
+	graphSVG := renderBoardGraphSVGWithLinks(result.PlanningGraph, includeIssueLinks)
 	vm := boardCommonViewModel{
 		Title:                       "Rhizome status board",
 		GeneratedAt:                 result.GeneratedAt.Format(time.RFC3339),

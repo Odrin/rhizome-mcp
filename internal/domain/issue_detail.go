@@ -32,21 +32,38 @@ type IssueDetail struct {
 // and redacted reservation summaries from the loaded issue detail sections.
 func AssembleIssueDetail(issue Issue, graph GraphResult, activity IssueActivity, reservations []Reservation, hasMoreReservations bool, gates WorkContextGateSummary) (IssueDetail, error) {
 	var rootProjection *IssueProjection
-	if graph.RootIssueID != nil {
-		for _, node := range graph.Nodes {
-			if node.ID == *graph.RootIssueID {
-				projection := node
-				rootProjection = &projection
-				break
-			}
+	var issueProjection *IssueProjection
+	for _, node := range graph.Nodes {
+		if rootProjection == nil && graph.RootIssueID != nil && node.ID == *graph.RootIssueID {
+			projection := node
+			rootProjection = &projection
+		}
+		if issueProjection == nil && issue.ID != "" && node.ID == issue.ID {
+			projection := node
+			issueProjection = &projection
+		}
+		if (graph.RootIssueID == nil || rootProjection != nil) && (issue.ID == "" || issueProjection != nil) {
+			break
 		}
 	}
-	if rootProjection == nil {
+
+	var liveEffectiveStatus EffectiveStatus
+	if issueProjection != nil && issueProjection.EffectiveStatus.Valid() {
+		liveEffectiveStatus = issueProjection.EffectiveStatus
+	} else {
 		effectiveStatus, err := EffectiveStatusFor(issue.Status, false)
 		if err != nil {
 			return IssueDetail{}, err
 		}
-		rootProjection = &IssueProjection{Issue: issue, EffectiveStatus: effectiveStatus}
+		liveEffectiveStatus = effectiveStatus
+	}
+
+	if rootProjection == nil {
+		if issueProjection != nil {
+			rootProjection = issueProjection
+		} else {
+			rootProjection = &IssueProjection{Issue: issue, EffectiveStatus: liveEffectiveStatus}
+		}
 	}
 
 	var latestAttempt *WorkAttempt
@@ -66,7 +83,7 @@ func AssembleIssueDetail(issue Issue, graph GraphResult, activity IssueActivity,
 	return IssueDetail{
 		Issue:               issue,
 		RootIssueProjection: rootProjection,
-		LiveEffectiveStatus: rootProjection.EffectiveStatus,
+		LiveEffectiveStatus: liveEffectiveStatus,
 		Graph:               graph,
 		Activity:            activity,
 		LatestAttempt:       latestAttempt,
@@ -83,7 +100,7 @@ func AssembleIssueDetail(issue Issue, graph GraphResult, activity IssueActivity,
 // the precomputed live status snapshot, and finally the stored status. It never
 // reads wall-clock time or derives live state from bounded attempt history.
 func ResolveIssueDetailEffectiveStatus(detail IssueDetail) EffectiveStatus {
-	if root := detail.RootIssueProjection; root != nil && root.ID == detail.Issue.ID && root.EffectiveStatus.Valid() {
+	if root := detail.RootIssueProjection; detail.Issue.ID != "" && root != nil && root.ID == detail.Issue.ID && root.EffectiveStatus.Valid() {
 		return root.EffectiveStatus
 	}
 	if detail.Issue.ID != "" {

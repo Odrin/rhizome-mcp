@@ -277,6 +277,126 @@ func TestEffectiveStatusForIssueUsesSnapshotAndOperationTimeNeverWallClockOrHist
 	}
 }
 
+func TestAssembleIssueDetailToHTMLFallbackScenarios(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	archivedAt := now.Add(-time.Hour)
+	issueA := domain.Issue{
+		ID:        "01ARZ3NDEKTSV4RRFFQ69G5FA1",
+		DisplayID: "ISSUE-1",
+		Title:     "Requested issue A",
+		Status:    domain.StatusReady,
+		Type:      domain.TypeTask,
+		Priority:  domain.PriorityMedium,
+		Version:   1,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	issueB := domain.Issue{
+		ID:        "01ARZ3NDEKTSV4RRFFQ69G5FA2",
+		DisplayID: "ISSUE-2",
+		Title:     "Foreign root B",
+		Status:    domain.StatusDone,
+		Type:      domain.TypeTask,
+		Priority:  domain.PriorityMedium,
+		Version:   2,
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	archived := domain.Issue{
+		ID:         "01ARZ3NDEKTSV4RRFFQ69G5FA3",
+		DisplayID:  "ISSUE-3",
+		Title:      "Archived issue",
+		Status:     domain.StatusDone,
+		Type:       domain.TypeTask,
+		Priority:   domain.PriorityLow,
+		Version:    2,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+		ArchivedAt: &archivedAt,
+	}
+	rootB := issueB.ID
+	rootArchived := archived.ID
+
+	tests := []struct {
+		name        string
+		issue       domain.Issue
+		graph       domain.GraphResult
+		wantContain []string
+		wantAbsent  []string
+		wantRootArc bool
+	}{
+		{
+			name:  "nil root id with matching active node renders in_progress",
+			issue: issueA,
+			graph: domain.GraphResult{
+				RootIssueID: nil,
+				Nodes:       []domain.IssueProjection{{Issue: issueA, EffectiveStatus: domain.EffectiveStatusInProgress}},
+			},
+			wantContain: []string{"Effective status: in_progress"},
+			wantAbsent:  []string{"Effective status: ready"},
+		},
+		{
+			name:  "foreign done root only renders ready for requested issue A and keeps root link",
+			issue: issueA,
+			graph: domain.GraphResult{
+				RootIssueID: &rootB,
+				Nodes:       []domain.IssueProjection{{Issue: issueB, EffectiveStatus: domain.EffectiveStatusDone}},
+			},
+			wantContain: []string{"Effective status: ready", "ISSUE-2"},
+			wantAbsent:  []string{"Effective status: done"},
+		},
+		{
+			name:  "foreign done root with matching active node renders in_progress",
+			issue: issueA,
+			graph: domain.GraphResult{
+				RootIssueID: &rootB,
+				Nodes: []domain.IssueProjection{
+					{Issue: issueB, EffectiveStatus: domain.EffectiveStatusDone},
+					{Issue: issueA, EffectiveStatus: domain.EffectiveStatusInProgress},
+				},
+			},
+			wantContain: []string{"Effective status: in_progress"},
+			wantAbsent:  []string{"Effective status: done", "Effective status: ready"},
+		},
+		{
+			name:  "archived done issue with empty graph renders done and keeps archived root",
+			issue: archived,
+			graph: domain.GraphResult{
+				RootIssueID: &rootArchived,
+				Nodes:       []domain.IssueProjection{},
+			},
+			wantContain: []string{"Effective status: done"},
+			wantRootArc: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			detail, err := domain.AssembleIssueDetail(tt.issue, tt.graph, domain.IssueActivity{}, nil, false, domain.WorkContextGateSummary{})
+			if err != nil {
+				t.Fatalf("AssembleIssueDetail() error = %v", err)
+			}
+			if tt.wantRootArc && (detail.RootIssueProjection == nil || detail.RootIssueProjection.ArchivedAt == nil || !detail.RootIssueProjection.ArchivedAt.Equal(archivedAt)) {
+				t.Fatalf("RootIssueProjection.ArchivedAt = %#v, want %v", detail.RootIssueProjection, archivedAt)
+			}
+			html, err := renderIssueDetailHTML(detail)
+			if err != nil {
+				t.Fatalf("renderIssueDetailHTML() error = %v", err)
+			}
+			for _, want := range tt.wantContain {
+				if !strings.Contains(html, want) {
+					t.Fatalf("rendered HTML missing %q:\n%s", want, html)
+				}
+			}
+			for _, absent := range tt.wantAbsent {
+				if strings.Contains(html, absent) {
+					t.Fatalf("rendered HTML unexpectedly contains %q:\n%s", absent, html)
+				}
+			}
+		})
+	}
+}
+
 func TestRenderIssueDetailHTMLCoverage(t *testing.T) {
 	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 	rootID := "01ARZ3NDEKTSV4RRFFQ69G5FAV2"
