@@ -5,6 +5,7 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 script="$root/scripts/release_status.sh"
 
 jobs=(
+  RESOLVE_RELEASE_SOURCE_RESULT
   BUILD_RELEASE_ASSETS_RESULT
   VERIFY_RESULT
   UPLOAD_RELEASE_ASSETS_RESULT
@@ -82,15 +83,42 @@ rmdir -- "$fixture/workflow-source/scripts" "$fixture/workflow-source" \
   "$fixture/release-source/editors" "$fixture/release-source/vsix-dist" \
   "$fixture/release-source" "$fixture"
 
+for sha in \
+  0000000000000000000000000000000000000000 \
+  0123456789abcdef0123456789abcdef01234567; do
+  if ! "$script" validate-sha "$sha" >/dev/null 2>&1; then
+    echo "valid commit SHA unexpectedly rejected: $sha" >&2
+    exit 1
+  fi
+done
+for sha in \
+  '' \
+  0123456789abcdef \
+  0123456789ABCDEF0123456789ABCDEF01234567 \
+  refs/tags/v1.0.1 \
+  $'0123456789abcdef0123456789abcdef01234567\nextra'; do
+  if "$script" validate-sha "$sha" >/dev/null 2>&1; then
+    echo "invalid commit SHA unexpectedly accepted: $sha" >&2
+    exit 1
+  fi
+done
+
 git_fixture=$(mktemp -d)
-trap 'rm -r -- "$git_fixture"' EXIT
-git_repo="$git_fixture/repository"
+cleanup_git_fixture() {
+  chmod -R u+w -- "$git_fixture" 2>/dev/null || true
+  rm -rf -- "$git_fixture"
+}
+trap cleanup_git_fixture EXIT
+git_remote="$git_fixture/remote.git"
+git_repo="$git_fixture/seed"
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+git init -q --bare "$git_remote"
 git init -q "$git_repo"
 git -C "$git_repo" config user.name "Rhizome MCP fixture"
 git -C "$git_repo" config user.email "fixture@localhost"
 git -C "$git_repo" config commit.gpgsign false
 git -C "$git_repo" config tag.gpgSign false
+git -C "$git_repo" remote add origin "$git_remote"
 
 printf 'lightweight-tag commit\n' > "$git_repo/marker.txt"
 git -C "$git_repo" add marker.txt
@@ -108,22 +136,17 @@ branch_commit=$(git -C "$git_repo" rev-parse --verify 'HEAD^{commit}')
   exit 1
 }
 
-lightweight_resolved=$(git -C "$git_repo" rev-parse --verify 'refs/tags/v1.0.1^{commit}')
-[ "$lightweight_resolved" = "$lightweight_commit" ] || {
-  echo "refs/tags/v1.0.1 did not select the lightweight tag commit" >&2
-  exit 1
-}
-git -C "$git_repo" checkout -q --detach refs/tags/v1.0.1
-[ "$(git -C "$git_repo" rev-parse --verify 'HEAD^{commit}')" = "$lightweight_commit" ] || {
-  echo "qualified lightweight tag checkout selected the wrong commit" >&2
-  exit 1
-}
-
+git -C "$git_repo" checkout -q --detach "$lightweight_commit"
 printf 'annotated-tag commit\n' > "$git_repo/marker.txt"
 git -C "$git_repo" add marker.txt
 git -C "$git_repo" commit -q -m "annotated tag commit"
 annotated_commit=$(git -C "$git_repo" rev-parse --verify 'HEAD^{commit}')
 git -C "$git_repo" tag -a v1.0.2 -m "annotated fixture tag"
+annotated_tag_obj=$(git -C "$git_repo" rev-parse --verify 'refs/tags/v1.0.2')
+[ "$annotated_tag_obj" != "$annotated_commit" ] || {
+  echo "annotated tag object unexpectedly equals commit SHA" >&2
+  exit 1
+}
 
 git -C "$git_repo" checkout -q -b v1.0.2
 printf 'annotated same-name branch commit\n' > "$git_repo/marker.txt"
@@ -135,39 +158,118 @@ annotated_branch_commit=$(git -C "$git_repo" rev-parse --verify 'HEAD^{commit}')
   exit 1
 }
 
-annotated_resolved=$(git -C "$git_repo" rev-parse --verify 'refs/tags/v1.0.2^{commit}')
-[ "$annotated_resolved" = "$annotated_commit" ] || {
-  echo "refs/tags/v1.0.2 did not peel the annotated tag to its commit" >&2
-  exit 1
+git -C "$git_repo" checkout -q -b workflow-main
+printf 'workflow-revision commit\n' > "$git_repo/marker.txt"
+git -C "$git_repo" add marker.txt
+git -C "$git_repo" commit -q -m "workflow revision commit"
+workflow_commit=$(git -C "$git_repo" rev-parse --verify 'HEAD^{commit}')
+
+git -C "$git_repo" push -q origin \
+  refs/heads/v1.0.1:refs/heads/v1.0.1 \
+  refs/heads/v1.0.2:refs/heads/v1.0.2 \
+  refs/heads/workflow-main:refs/heads/workflow-main \
+  refs/tags/v1.0.1:refs/tags/v1.0.1 \
+  refs/tags/v1.0.2:refs/tags/v1.0.2
+
+checkout_ref_from_remote() {
+  local dest=$1
+  local refspec=$2
+  mkdir -p "$dest"
+  git init -q "$dest"
+  git -C "$dest" remote add origin "$git_remote"
+  git -C "$dest" fetch -q --depth=1 origin "$refspec"
+  git -C "$dest" checkout -q --detach FETCH_HEAD
 }
-git -C "$git_repo" checkout -q --detach refs/tags/v1.0.2
-[ "$(git -C "$git_repo" rev-parse --verify 'HEAD^{commit}')" = "$annotated_commit" ] || {
-  echo "qualified annotated tag checkout selected the wrong commit" >&2
+
+# Scenario 1: Normal release event — resolve-release-source binds directly to
+# github.sha (lightweight_commit), and even if the tag moves on the remote
+# before build/registry/VSIX jobs run, every consumer checks out source_sha.
+checkout_ref_from_remote "$git_fixture/release-workflow-source" "$lightweight_commit"
+resolved_release_sha=$("$script" verify-head-commit "$git_fixture/release-workflow-source" "$lightweight_commit")
+[ "$resolved_release_sha" = "$lightweight_commit" ] || {
+  echo "release event did not bind to event commit" >&2
   exit 1
 }
 
-captured_commit="$lightweight_commit"
-if [[ ! "$captured_commit" =~ ^[0-9a-f]{40}$ ]]; then
-  echo "captured commit is not exactly 40 lowercase hexadecimal characters" >&2
+# Move tag v1.0.1 on the remote between jobs to simulate mid-run tag drift.
+git -C "$git_repo" tag -f v1.0.1 "$branch_commit"
+git -C "$git_repo" push -q --force origin refs/tags/v1.0.1:refs/tags/v1.0.1
+
+for consumer in build registry package-vsix publish-vscode publish-open-vsx; do
+  consumer_dir="$git_fixture/release-consumer-$consumer"
+  checkout_ref_from_remote "$consumer_dir" "$resolved_release_sha"
+  verified=$("$script" verify-head-commit "$consumer_dir" "$resolved_release_sha")
+  [ "$verified" = "$lightweight_commit" ] || {
+    echo "release consumer $consumer drifted after tag move: got $verified want $lightweight_commit" >&2
+    exit 1
+  }
+  [ "$(cat "$consumer_dir/marker.txt")" = "lightweight-tag commit" ] || {
+    echo "release consumer $consumer checked out wrong tree after tag move" >&2
+    exit 1
+  }
+done
+
+# Fail-closed check: verify-head-commit rejects a mismatched checkout.
+if "$script" verify-head-commit "$git_fixture/release-consumer-registry" "$branch_commit" >/dev/null 2>&1; then
+  echo "verify-head-commit unexpectedly accepted mismatched commit" >&2
   exit 1
 fi
-git -C "$git_repo" tag -f v1.0.1 "$branch_commit"
-moved_commit=$(git -C "$git_repo" rev-parse --verify 'refs/tags/v1.0.1^{commit}')
-[ "$moved_commit" = "$branch_commit" ] || {
-  echo "moving lightweight tag fixture failed" >&2
-  exit 1
-}
-[ "$moved_commit" != "$captured_commit" ] || {
-  echo "moving lightweight tag did not change resolved commit" >&2
-  exit 1
-}
-git -C "$git_repo" checkout -q --detach "$captured_commit"
-[ "$(git -C "$git_repo" rev-parse --verify 'HEAD^{commit}')" = "$captured_commit" ] || {
-  echo "captured source SHA did not survive the simulated tag move" >&2
-  exit 1
-}
 
-rm -r -- "$git_fixture"
+# Restore v1.0.1 to lightweight_commit before dispatch recovery tests.
+git -C "$git_repo" tag -f v1.0.1 "$lightweight_commit"
+git -C "$git_repo" push -q --force origin refs/tags/v1.0.1:refs/tags/v1.0.1
+
+# Scenario 2: Manual workflow_dispatch recovery for lightweight tag with a
+# same-named branch, tag moved between resolver and downstream consumers, while
+# workflow helpers stay on workflow_commit.
+checkout_ref_from_remote "$git_fixture/dispatch-lw-helpers" "$workflow_commit"
+[ "$("$script" verify-head-commit "$git_fixture/dispatch-lw-helpers" "$workflow_commit")" = "$workflow_commit" ] || {
+  echo "dispatch helpers did not stay at workflow commit" >&2
+  exit 1
+}
+checkout_ref_from_remote "$git_fixture/dispatch-lw-resolve" "refs/tags/v1.0.1"
+dispatch_lw_sha=$("$script" peel-head-commit "$git_fixture/dispatch-lw-resolve")
+[ "$dispatch_lw_sha" = "$lightweight_commit" ] || {
+  echo "dispatch lightweight tag resolution selected $dispatch_lw_sha instead of $lightweight_commit" >&2
+  exit 1
+}
+git -C "$git_repo" tag -f v1.0.1 "$branch_commit"
+git -C "$git_repo" push -q --force origin refs/tags/v1.0.1:refs/tags/v1.0.1
+for consumer in registry package-vsix publish-vscode publish-open-vsx; do
+  consumer_dir="$git_fixture/dispatch-lw-$consumer"
+  checkout_ref_from_remote "$consumer_dir" "$dispatch_lw_sha"
+  verified=$("$script" verify-head-commit "$consumer_dir" "$dispatch_lw_sha")
+  [ "$verified" = "$lightweight_commit" ] || {
+    echo "dispatch lightweight consumer $consumer drifted after tag move" >&2
+    exit 1
+  }
+done
+
+# Scenario 3: Manual workflow_dispatch recovery for annotated tag with a
+# same-named branch, tag moved between resolver and downstream consumers.
+checkout_ref_from_remote "$git_fixture/dispatch-ann-resolve" "refs/tags/v1.0.2"
+dispatch_ann_sha=$("$script" peel-head-commit "$git_fixture/dispatch-ann-resolve")
+[ "$dispatch_ann_sha" = "$annotated_commit" ] || {
+  echo "dispatch annotated tag resolution did not peel to $annotated_commit (got $dispatch_ann_sha)" >&2
+  exit 1
+}
+[ "$dispatch_ann_sha" != "$annotated_tag_obj" ] && [ "$dispatch_ann_sha" != "$annotated_branch_commit" ] || {
+  echo "dispatch annotated tag resolution returned tag object or branch commit" >&2
+  exit 1
+}
+git -C "$git_repo" tag -f v1.0.2 "$annotated_branch_commit"
+git -C "$git_repo" push -q --force origin refs/tags/v1.0.2:refs/tags/v1.0.2
+for consumer in registry package-vsix publish-vscode publish-open-vsx; do
+  consumer_dir="$git_fixture/dispatch-ann-$consumer"
+  checkout_ref_from_remote "$consumer_dir" "$dispatch_ann_sha"
+  verified=$("$script" verify-head-commit "$consumer_dir" "$dispatch_ann_sha")
+  [ "$verified" = "$annotated_commit" ] || {
+    echo "dispatch annotated consumer $consumer drifted after tag move" >&2
+    exit 1
+  }
+done
+
+cleanup_git_fixture
 trap - EXIT
 
 if ! env -i EVENT_NAME=release TARGET='' "${base_env[@]}" PATH="$PATH" "$script" >/dev/null 2>&1; then
@@ -205,7 +307,7 @@ done
 vscode_env=(EVENT_NAME=workflow_dispatch TARGET=vscode)
 for name in "${jobs[@]}"; do
   case "$name" in
-    PACKAGE_VSIX_RESULT|PUBLISH_VSCODE_EXTENSION_RESULT|PUBLISH_OPEN_VSX_RESULT) vscode_env+=("$name=success") ;;
+    RESOLVE_RELEASE_SOURCE_RESULT|PACKAGE_VSIX_RESULT|PUBLISH_VSCODE_EXTENSION_RESULT|PUBLISH_OPEN_VSX_RESULT) vscode_env+=("$name=success") ;;
     *) vscode_env+=("$name=skipped") ;;
   esac
 done
@@ -215,7 +317,7 @@ if ! env -i "${vscode_env[@]}" PATH="$PATH" "$script" >/dev/null 2>&1; then
 fi
 
 for bad in failure cancelled skipped unknown; do
-  for name in PACKAGE_VSIX_RESULT PUBLISH_VSCODE_EXTENSION_RESULT PUBLISH_OPEN_VSX_RESULT; do
+  for name in RESOLVE_RELEASE_SOURCE_RESULT PACKAGE_VSIX_RESULT PUBLISH_VSCODE_EXTENSION_RESULT PUBLISH_OPEN_VSX_RESULT; do
     if env -i "${vscode_env[@]}" "$name=$bad" PATH="$PATH" "$script" >/dev/null 2>&1; then
       echo "vscode dispatch accepted $name=$bad" >&2
       exit 1
@@ -225,11 +327,10 @@ done
 
 mcp_env=(EVENT_NAME=workflow_dispatch TARGET=mcp-registry)
 for name in "${jobs[@]}"; do
-  if [ "$name" = PUBLISH_MCP_REGISTRY_RESULT ]; then
-    mcp_env+=("$name=success")
-  else
-    mcp_env+=("$name=skipped")
-  fi
+  case "$name" in
+    RESOLVE_RELEASE_SOURCE_RESULT|PUBLISH_MCP_REGISTRY_RESULT) mcp_env+=("$name=success") ;;
+    *) mcp_env+=("$name=skipped") ;;
+  esac
 done
 if ! env -i "${mcp_env[@]}" PATH="$PATH" "$script" >/dev/null 2>&1; then
   echo "MCP registry dispatch did not pass" >&2
@@ -237,10 +338,12 @@ if ! env -i "${mcp_env[@]}" PATH="$PATH" "$script" >/dev/null 2>&1; then
 fi
 
 for bad in failure cancelled skipped unknown; do
-  if env -i "${mcp_env[@]}" PUBLISH_MCP_REGISTRY_RESULT="$bad" PATH="$PATH" "$script" >/dev/null 2>&1; then
-    echo "MCP registry dispatch accepted $bad" >&2
-    exit 1
-  fi
+  for name in RESOLVE_RELEASE_SOURCE_RESULT PUBLISH_MCP_REGISTRY_RESULT; do
+    if env -i "${mcp_env[@]}" "$name=$bad" PATH="$PATH" "$script" >/dev/null 2>&1; then
+      echo "MCP registry dispatch accepted $name=$bad" >&2
+      exit 1
+    fi
+  done
 done
 
 if env -i "${mcp_env[@]}" PUBLISH_VSCODE_EXTENSION_RESULT=success PATH="$PATH" "$script" >/dev/null 2>&1; then

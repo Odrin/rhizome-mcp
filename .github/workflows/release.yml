@@ -27,12 +27,97 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  resolve-release-source:
+    name: Resolve release source
+    # Resolves the one immutable commit SHA consumed by every downstream job:
+    # - On real release events, binds directly to the immutable event commit
+    #   (github.sha) so a subsequent tag move cannot drift build, Registry, or
+    #   VSIX source.
+    # - On workflow_dispatch manual recovery, resolves and peels the requested
+    #   qualified tag (refs/tags/<tag>) once to an immutable commit SHA while
+    #   keeping workflow helper scripts pinned to github.sha.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve-tag.outputs.tag }}
+      source_sha: ${{ steps.resolve-source.outputs.source_sha }}
+    steps:
+      - name: Check out workflow revision helpers
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.sha }}
+          path: workflow-source
+
+      - name: Resolve release tag
+        id: resolve-tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET: ${{ inputs.target }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          DISPATCH_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            release)
+              TAG="$RELEASE_TAG"
+              bash "$GITHUB_WORKSPACE/workflow-source/scripts/release_status.sh" validate-npm-tag "$TAG"
+              ;;
+            workflow_dispatch)
+              TAG="$DISPATCH_TAG"
+              case "$TARGET" in
+                vscode)
+                  bash "$GITHUB_WORKSPACE/workflow-source/scripts/release_status.sh" validate-tag "$TAG"
+                  ;;
+                mcp-registry)
+                  bash "$GITHUB_WORKSPACE/workflow-source/scripts/release_status.sh" validate-npm-tag "$TAG"
+                  ;;
+                *)
+                  echo "Unsupported workflow_dispatch target: ${TARGET:-"(missing)"}" >&2
+                  exit 1
+                  ;;
+              esac
+              ;;
+            *)
+              echo "Unsupported release event: ${EVENT_NAME:-"(missing)"}" >&2
+              exit 1
+              ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Check out release tag for manual recovery
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: refs/tags/${{ steps.resolve-tag.outputs.tag }}
+          path: release-source
+
+      - name: Resolve immutable source commit
+        id: resolve-source
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "release" ]; then
+            SOURCE_SHA=$(bash "$GITHUB_WORKSPACE/workflow-source/scripts/release_status.sh" verify-head-commit "$GITHUB_WORKSPACE/workflow-source" "$EVENT_SHA")
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            SOURCE_SHA=$(bash "$GITHUB_WORKSPACE/workflow-source/scripts/release_status.sh" peel-head-commit "$GITHUB_WORKSPACE/release-source")
+          else
+            echo "Unsupported release event: ${EVENT_NAME:-"(missing)"}" >&2
+            exit 1
+          fi
+          echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+
   build-release-assets:
     name: Build release assets
     # workflow_dispatch is a fallback to (re)publish the VS Code extension
     # only (see publish-vscode-extension below) — it must not rebuild or
     # re-upload binaries. Everything else in this file depends on this job
     # (directly or transitively) and cascades to "skipped" automatically.
+    needs:
+      - resolve-release-source
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -61,6 +146,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ needs.resolve-release-source.outputs.source_sha }}
           fetch-depth: 0
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
@@ -73,8 +159,10 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           TAG: ${{ github.event.release.tag_name }}
+          SOURCE_SHA: ${{ needs.resolve-release-source.outputs.source_sha }}
         run: |
           set -euo pipefail
+          SOURCE_SHA=$(bash scripts/release_status.sh verify-head-commit . "$SOURCE_SHA")
           VERSION="${TAG#v}"
           BIN_BASE="rhizome-mcp"
           BIN_NAME="$BIN_BASE"
@@ -84,7 +172,7 @@ jobs:
           ASSET_BASE="${BIN_BASE}_${VERSION}_${GOOS}_${GOARCH}"
           mkdir -p dist
           BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${{ github.sha }} -X main.date=${BUILD_DATE}"
+          LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${SOURCE_SHA} -X main.date=${BUILD_DATE}"
           CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags "${LDFLAGS}" -o "dist/${BIN_NAME}" .
           if [ "${{ matrix.ext }}" = "zip" ]; then
             (cd dist && zip -q "${ASSET_BASE}.zip" "${BIN_NAME}")
@@ -108,12 +196,14 @@ jobs:
   verify:
     name: Verify release assets
     needs:
+      - resolve-release-source
       - build-release-assets
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ needs.resolve-release-source.outputs.source_sha }}
           fetch-depth: 0
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
@@ -152,6 +242,7 @@ jobs:
   upload-release-assets:
     name: Upload release assets
     needs:
+      - resolve-release-source
       - verify
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -159,6 +250,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.resolve-release-source.outputs.source_sha }}
 
       - name: Download release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -223,6 +316,7 @@ jobs:
   publish-npm:
     name: Publish npm packages
     needs:
+      - resolve-release-source
       - build-release-assets
       - npm-launcher
       - verify
@@ -237,6 +331,8 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.resolve-release-source.outputs.source_sha }}
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
@@ -328,13 +424,17 @@ jobs:
     # On release events this is a hard dependency, not just ordering: the
     # registry validates that npm already exposes the referenced package.
     # On targeted workflow_dispatch recovery, publish-npm is skipped and the
-    # always() condition below deliberately allows this job to proceed.
+    # always() condition below deliberately allows this job to proceed once
+    # resolve-release-source has pinned the immutable source commit.
     needs:
+      - resolve-release-source
       - publish-npm
     if: >-
       always() &&
+      needs.resolve-release-source.result == 'success' &&
       ((github.event_name == 'release' && needs.publish-npm.result == 'success') ||
-      (github.event_name == 'workflow_dispatch' && inputs.target == 'mcp-registry'))
+      (github.event_name == 'workflow_dispatch' && inputs.target == 'mcp-registry' &&
+       needs.publish-npm.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 120
     # Same isolation rule as publish-npm: release assets remain independent,
@@ -365,9 +465,24 @@ jobs:
           bash workflow-source/scripts/release_status.sh validate-npm-tag "$TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+      - name: Validate immutable source commit
+        env:
+          SOURCE_SHA: ${{ needs.resolve-release-source.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          bash workflow-source/scripts/release_status.sh validate-sha "$SOURCE_SHA"
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: refs/tags/${{ steps.resolve-tag.outputs.tag }}
+          ref: ${{ needs.resolve-release-source.outputs.source_sha }}
+          path: release-source
+
+      - name: Verify checked-out source commit
+        env:
+          SOURCE_SHA: ${{ needs.resolve-release-source.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/workflow-source/scripts/release_status.sh" verify-head-commit "$GITHUB_WORKSPACE/release-source" "$SOURCE_SHA" >/dev/null
 
       - name: Install mcp-publisher
         env:
@@ -412,6 +527,7 @@ jobs:
           exit 1
 
       - name: Stamp server.json version from the tag
+        working-directory: release-source
         env:
           TAG: ${{ steps.resolve-tag.outputs.tag }}
         run: |
@@ -422,9 +538,11 @@ jobs:
           mcp-publisher validate
 
       - name: Login via GitHub OIDC
+        working-directory: release-source
         run: mcp-publisher login github-oidc
 
       - name: Publish to MCP Registry
+        working-directory: release-source
         env:
           TAG: ${{ steps.resolve-tag.outputs.tag }}
         run: |
@@ -469,9 +587,11 @@ jobs:
   package-vsix:
     name: Package VSIX artifacts
     needs:
+      - resolve-release-source
       - upload-release-assets
     if: >-
       always() &&
+      needs.resolve-release-source.result == 'success' &&
       ((github.event_name == 'release' && needs.upload-release-assets.result == 'success') ||
       (github.event_name == 'workflow_dispatch' && inputs.target == 'vscode' &&
        needs.upload-release-assets.result == 'skipped'))
@@ -503,20 +623,25 @@ jobs:
           bash workflow-source/scripts/release_status.sh validate-tag "$TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+      - name: Validate immutable source commit
+        env:
+          SOURCE_SHA: ${{ needs.resolve-release-source.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          bash workflow-source/scripts/release_status.sh validate-sha "$SOURCE_SHA"
+
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: refs/tags/${{ steps.resolve-tag.outputs.tag }}
+          ref: ${{ needs.resolve-release-source.outputs.source_sha }}
           path: release-source
 
       - name: Resolve immutable source commit
         id: resolve-source
+        env:
+          EXPECTED_SHA: ${{ needs.resolve-release-source.outputs.source_sha }}
         run: |
           set -euo pipefail
-          SOURCE_SHA=$(git -C "$GITHUB_WORKSPACE/release-source" rev-parse --verify 'HEAD^{commit}')
-          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Invalid source commit SHA: $SOURCE_SHA" >&2
-            exit 1
-          fi
+          SOURCE_SHA=$(bash "$GITHUB_WORKSPACE/workflow-source/scripts/release_status.sh" verify-head-commit "$GITHUB_WORKSPACE/release-source" "$EXPECTED_SHA")
           echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
@@ -529,7 +654,11 @@ jobs:
         working-directory: release-source/editors/vscode
         run: npm ci
 
-      - name: Download verified release archives
+      - name: Download release archives
+        # On release events these archives were just uploaded from the same
+        # source_sha. On workflow_dispatch recovery they are preexisting
+        # GitHub Release assets; the sidecar checksum check below verifies
+        # archive-to-sidecar integrity only, not source-commit provenance.
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.resolve-tag.outputs.tag }}
@@ -538,7 +667,7 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/release-source/dist"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'rhizome-mcp_*' --dir "$GITHUB_WORKSPACE/release-source/dist"
 
-      - name: Verify all release archives and extract binaries
+      - name: Verify release archive checksums and extract binaries
         env:
           TAG: ${{ steps.resolve-tag.outputs.tag }}
         run: |
@@ -607,9 +736,11 @@ jobs:
   publish-vscode-extension:
     name: Publish VS Code extension
     needs:
+      - resolve-release-source
       - package-vsix
     if: >-
       always() &&
+      needs.resolve-release-source.result == 'success' &&
       needs.package-vsix.result == 'success' &&
       (github.event_name == 'release' || inputs.target == 'vscode')
     runs-on: ubuntu-latest
@@ -642,18 +773,28 @@ jobs:
 
       - name: Validate immutable source commit
         env:
-          SOURCE_SHA: ${{ needs.package-vsix.outputs.source_sha }}
+          SOURCE_SHA: ${{ needs.resolve-release-source.outputs.source_sha }}
+          PACKAGE_SOURCE_SHA: ${{ needs.package-vsix.outputs.source_sha }}
         run: |
           set -euo pipefail
-          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Missing or invalid package-vsix source commit." >&2
+          bash workflow-source/scripts/release_status.sh validate-sha "$SOURCE_SHA"
+          bash workflow-source/scripts/release_status.sh validate-sha "$PACKAGE_SOURCE_SHA"
+          if [ "$SOURCE_SHA" != "$PACKAGE_SOURCE_SHA" ]; then
+            echo "package-vsix source commit ($PACKAGE_SOURCE_SHA) differs from resolved release commit ($SOURCE_SHA)." >&2
             exit 1
           fi
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ needs.package-vsix.outputs.source_sha }}
+          ref: ${{ needs.resolve-release-source.outputs.source_sha }}
           path: release-source
+
+      - name: Verify checked-out source commit
+        env:
+          SOURCE_SHA: ${{ needs.resolve-release-source.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/workflow-source/scripts/release_status.sh" verify-head-commit "$GITHUB_WORKSPACE/release-source" "$SOURCE_SHA" >/dev/null
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
@@ -716,9 +857,11 @@ jobs:
   publish-open-vsx:
     name: Publish to Open VSX
     needs:
+      - resolve-release-source
       - package-vsix
     if: >-
       always() &&
+      needs.resolve-release-source.result == 'success' &&
       needs.package-vsix.result == 'success' &&
       (github.event_name == 'release' || inputs.target == 'vscode')
     runs-on: ubuntu-latest
@@ -752,18 +895,28 @@ jobs:
 
       - name: Validate immutable source commit
         env:
-          SOURCE_SHA: ${{ needs.package-vsix.outputs.source_sha }}
+          SOURCE_SHA: ${{ needs.resolve-release-source.outputs.source_sha }}
+          PACKAGE_SOURCE_SHA: ${{ needs.package-vsix.outputs.source_sha }}
         run: |
           set -euo pipefail
-          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Missing or invalid package-vsix source commit." >&2
+          bash workflow-source/scripts/release_status.sh validate-sha "$SOURCE_SHA"
+          bash workflow-source/scripts/release_status.sh validate-sha "$PACKAGE_SOURCE_SHA"
+          if [ "$SOURCE_SHA" != "$PACKAGE_SOURCE_SHA" ]; then
+            echo "package-vsix source commit ($PACKAGE_SOURCE_SHA) differs from resolved release commit ($SOURCE_SHA)." >&2
             exit 1
           fi
 
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: ${{ needs.package-vsix.outputs.source_sha }}
+          ref: ${{ needs.resolve-release-source.outputs.source_sha }}
           path: release-source
+
+      - name: Verify checked-out source commit
+        env:
+          SOURCE_SHA: ${{ needs.resolve-release-source.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/workflow-source/scripts/release_status.sh" verify-head-commit "$GITHUB_WORKSPACE/release-source" "$SOURCE_SHA" >/dev/null
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
@@ -818,6 +971,7 @@ jobs:
     # launcher before an irreversible npm publish.
     if: github.event_name == 'release'
     needs:
+      - resolve-release-source
       - build-release-assets
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -828,6 +982,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ needs.resolve-release-source.outputs.source_sha }}
           fetch-depth: 0
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
@@ -891,6 +1046,7 @@ jobs:
     # making any partial release visible as an overall red run.
     if: always()
     needs:
+      - resolve-release-source
       - build-release-assets
       - verify
       - upload-release-assets
@@ -911,6 +1067,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           TARGET: ${{ inputs.target }}
+          RESOLVE_RELEASE_SOURCE_RESULT: ${{ needs.resolve-release-source.result }}
           BUILD_RELEASE_ASSETS_RESULT: ${{ needs.build-release-assets.result }}
           VERIFY_RESULT: ${{ needs.verify.result }}
           UPLOAD_RELEASE_ASSETS_RESULT: ${{ needs.upload-release-assets.result }}
