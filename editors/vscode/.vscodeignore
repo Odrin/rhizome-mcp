@@ -8,7 +8,7 @@ out/**
 node_modules/**
 *.ts
 tsconfig.json
-eslint.config.js
+.oxlintrc.json
 esbuild.js
 *.map
 .gitignore
