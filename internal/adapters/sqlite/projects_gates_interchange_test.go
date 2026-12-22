@@ -108,10 +108,7 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 				t.Fatal(err)
 			}
 			if tt.futureApproval {
-				gates, err := plan.Document.DecodeGatesExtension()
-				if err != nil {
-					t.Fatal(err)
-				}
+				gates := plan.Gates
 				for _, tc := range []struct {
 					name       string
 					target     int64
@@ -132,10 +129,8 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 						mutated := plan.Document
 						mutated.Events = append([]domain.LogicalEvent(nil), plan.Document.Events...)
 						mutated.Events[0].SourceID = tc.sourceID
-						changedGates, err := plan.Document.DecodeGatesExtension()
-						if err != nil {
-							t.Fatal(err)
-						}
+						changedGates := plan.Gates
+						changedGates.ReviewApprovals = append([]domain.LogicalReviewApproval(nil), plan.Gates.ReviewApprovals...)
 						changedGates.ReviewApprovals[0].TargetEventID = tc.target
 						changedGates.ReviewApprovals[0].FutureCursorOffset = tc.offset
 						if tc.second {
@@ -241,10 +236,8 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 						mutated := plan.Document
 						mutated.ReviewRequests = append([]domain.LogicalReviewRequest(nil), plan.Document.ReviewRequests...)
 						mutated.ReviewRequests[0].Purposes = []string{"other", "security"}
-						changedGates, err := plan.Document.DecodeGatesExtension()
-						if err != nil {
-							t.Fatal(err)
-						}
+						changedGates := plan.Gates
+						changedGates.ReviewApprovals = append([]domain.LogicalReviewApproval(nil), plan.Gates.ReviewApprovals...)
 						approval := changedGates.ReviewApprovals[0]
 						approval.ID = "01ARZ3NDEKTSV4RRFFQ69G5FA6"
 						approval.Purpose = "other"
@@ -317,12 +310,9 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 					})
 				}
 				gates.ReviewApprovals[0].FutureCursorOffset = math.MaxInt64
-				overflowPayload, err := json.Marshal(gates)
-				if err != nil {
-					t.Fatal(err)
-				}
 				overflowPlan := plan
-				overflowPlan.Document.Extensions = map[string]json.RawMessage{domain.LogicalGatesExtensionKey: overflowPayload}
+				overflowPlan.Gates = gates
+				overflowPlan.Gates.ReviewApprovals = append([]domain.LogicalReviewApproval(nil), gates.ReviewApprovals...)
 				overflowDB, _ := openProjectDatabase(t, "approval overflow", "instructions")
 				overflowImporter, _ := sqlite.NewProjectRepository(overflowDB)
 				if _, err := overflowImporter.ApplyLogicalProjectImport(ctx, assignImportDestinationIDs(t, overflowPlan)); !errors.Is(err, &domain.Error{Code: domain.CodeLimitExceeded}) {
@@ -1615,5 +1605,28 @@ func TestLogicalProjectTwoSuccessiveRoundTripsAndMidImportRollback(t *testing.T)
 		t.Fatalf("projects row changed after rollback: got (%q, %q, %d, %q, %q), want (%q, %q, %d, %q, %q)",
 			afterName, afterInstructions, afterNextSeq, afterCreatedAt, afterUpdatedAt,
 			initialName, initialInstructions, initialNextSeq, initialCreatedAt, initialUpdatedAt)
+	}
+}
+
+func TestApplyLogicalProjectImportRejectsRawValidatedExtensionKeys(t *testing.T) {
+	ctx := context.Background()
+	for _, key := range []string{domain.LogicalReservationsExtensionKey, domain.LogicalGatesExtensionKey} {
+		t.Run(key, func(t *testing.T) {
+			destDB, _ := openProjectDatabase(t, "reject-raw-"+key, "instructions")
+			repo, err := sqlite.NewProjectRepository(destDB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := domain.LogicalProjectImportPlan{
+				Document: domain.LogicalProjectDocument{
+					Extensions: map[string]json.RawMessage{key: json.RawMessage(`{"version":1}`)},
+				},
+			}
+			_, err = repo.ApplyLogicalProjectImport(ctx, plan)
+			var domainErr *domain.Error
+			if !errors.As(err, &domainErr) || domainErr.Code != domain.CodeStorageCorrupt {
+				t.Fatalf("ApplyLogicalProjectImport() error = %v, want %s", err, domain.CodeStorageCorrupt)
+			}
+		})
 	}
 }

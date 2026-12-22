@@ -3,7 +3,6 @@ package sqlite
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"math"
 	"os"
@@ -422,18 +421,11 @@ func TestImportLogicalGatesReadsDestinationEventHeadOnceForMultipleFutureOffsets
 		return db, now
 	}
 
-	buildDoc := func(t *testing.T, now string, approvals []domain.LogicalReviewApproval) (domain.LogicalProjectDocument, domain.LogicalProjectImportDestinationIDs) {
+	buildDoc := func(t *testing.T, _ string, approvals []domain.LogicalReviewApproval) (domain.LogicalGatesExtension, domain.LogicalProjectImportDestinationIDs) {
 		t.Helper()
-		payload, err := json.Marshal(domain.LogicalGatesExtension{
+		gates := domain.LogicalGatesExtension{
 			Version:         domain.LogicalGatesExtensionVersion,
 			ReviewApprovals: approvals,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		doc := domain.LogicalProjectDocument{
-			Version:    4,
-			Extensions: map[string]json.RawMessage{domain.LogicalGatesExtensionKey: payload},
 		}
 		destIDs := domain.LogicalProjectImportDestinationIDs{
 			IssueIDs:          map[string]string{issueID: issueID},
@@ -448,7 +440,7 @@ func TestImportLogicalGatesReadsDestinationEventHeadOnceForMultipleFutureOffsets
 		for _, a := range approvals {
 			destIDs.ReviewApprovalIDs[a.ID] = a.ID
 		}
-		return doc, destIDs
+		return gates, destIDs
 	}
 
 	countHeadQueries := func(queries []string) int {
@@ -464,14 +456,14 @@ func TestImportLogicalGatesReadsDestinationEventHeadOnceForMultipleFutureOffsets
 	t.Run("multiple future offsets share one head read", func(t *testing.T) {
 		db, now := seed(t)
 		ctx := context.Background()
-		doc, destIDs := buildDoc(t, now, []domain.LogicalReviewApproval{
+		gates, destIDs := buildDoc(t, now, []domain.LogicalReviewApproval{
 			{ID: approvalSec, IssueID: issueID, TargetID: targetID, RequestID: requestID, AttemptID: attemptID, Purpose: "security", TargetIssueVersion: 1, TargetEventID: 3, Version: 1, CreatedAt: now, FutureCursorOffset: 1},
 			{ID: approvalComp, IssueID: issueID, TargetID: targetID, RequestID: requestID, AttemptID: attemptID, Purpose: "compliance", TargetIssueVersion: 1, TargetEventID: 6, Version: 1, CreatedAt: now, FutureCursorOffset: 4},
 		})
 		var recorder *recordingImportExecutor
 		if err := db.Write(ctx, func(ctx context.Context, tx Executor) error {
 			recorder = &recordingImportExecutor{inner: tx}
-			return importLogicalGates(ctx, recorder, doc, destIDs, domain.NewLogicalEventCursorMapping(nil))
+			return importLogicalGates(ctx, recorder, nil, gates, destIDs, domain.NewLogicalEventCursorMapping(nil))
 		}); err != nil {
 			t.Fatalf("importLogicalGates() error = %v", err)
 		}
@@ -505,14 +497,14 @@ func TestImportLogicalGatesReadsDestinationEventHeadOnceForMultipleFutureOffsets
 	t.Run("overflow rejected against shared destination head", func(t *testing.T) {
 		db, now := seed(t)
 		ctx := context.Background()
-		doc, destIDs := buildDoc(t, now, []domain.LogicalReviewApproval{
+		gates, destIDs := buildDoc(t, now, []domain.LogicalReviewApproval{
 			{ID: approvalSec, IssueID: issueID, TargetID: targetID, RequestID: requestID, AttemptID: attemptID, Purpose: "security", TargetIssueVersion: 1, TargetEventID: 3, Version: 1, CreatedAt: now, FutureCursorOffset: 1},
 			{ID: approvalComp, IssueID: issueID, TargetID: targetID, RequestID: requestID, AttemptID: attemptID, Purpose: "compliance", TargetIssueVersion: 1, TargetEventID: math.MaxInt64, Version: 1, CreatedAt: now, FutureCursorOffset: math.MaxInt64 - 1},
 		})
 		var recorder *recordingImportExecutor
 		err := db.Write(ctx, func(ctx context.Context, tx Executor) error {
 			recorder = &recordingImportExecutor{inner: tx}
-			return importLogicalGates(ctx, recorder, doc, destIDs, domain.NewLogicalEventCursorMapping(nil))
+			return importLogicalGates(ctx, recorder, nil, gates, destIDs, domain.NewLogicalEventCursorMapping(nil))
 		})
 		var domainErr *domain.Error
 		if !errors.As(err, &domainErr) || domainErr.Code != domain.CodeLimitExceeded {

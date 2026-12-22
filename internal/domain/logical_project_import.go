@@ -31,10 +31,20 @@ const (
 )
 
 // LogicalProjectImportPlan is the parsed and validated logical project import plan.
+// Reservations and Gates hold the single validated decoded representation of
+// those extension namespaces; ParseLogicalProjectImportPlan strips their raw
+// keys from Document.Extensions so no mutable raw/decoded pair survives.
 type LogicalProjectImportPlan struct {
 	Document       LogicalProjectDocument
+	Reservations   []LogicalReservation
+	Gates          LogicalGatesExtension
 	DryRun         LogicalProjectImportDryRun
 	DestinationIDs LogicalProjectImportDestinationIDs
+}
+
+type validatedLogicalExtensions struct {
+	reservations []LogicalReservation
+	gates        LogicalGatesExtension
 }
 
 // LogicalProjectImportDestinationIDs maps every source (document-local) ID
@@ -76,9 +86,11 @@ type LogicalProjectImportDestinationIDs struct {
 }
 
 // NewLogicalProjectImportDestinationIDs builds one destination ID for every
-// entity in document, using generate to mint each one, keyed by the
-// entity's source (document-local) ID.
-func NewLogicalProjectImportDestinationIDs(document LogicalProjectDocument, generate func() (string, error)) (LogicalProjectImportDestinationIDs, error) {
+// entity in plan, using generate to mint each one, keyed by the entity's
+// source (document-local) ID. Decoded Reservations and Gates are read directly
+// from plan without re-decoding Document.Extensions.
+func NewLogicalProjectImportDestinationIDs(plan LogicalProjectImportPlan, generate func() (string, error)) (LogicalProjectImportDestinationIDs, error) {
+	document := plan.Document
 	issueIDs, err := logicalDestinationIDs(document.Issues, func(item LogicalIssue) string { return item.ID }, generate)
 	if err != nil {
 		return LogicalProjectImportDestinationIDs{}, err
@@ -133,33 +145,19 @@ func NewLogicalProjectImportDestinationIDs(document LogicalProjectDocument, gene
 		}
 		reviewOutcomeIDs[outcome.ID] = id
 	}
-	// Reservations live in the extensions namespace rather than in a
-	// top-level array, so they are decoded here instead of ranged over
-	// directly. A malformed namespace is not diagnosed here -- parsing has
-	// already validated it by the time a caller mints destination IDs from
-	// a plan's document -- so a decode failure surfaces as the same error
-	// the parse pass would have raised.
-	reservations, err := document.DecodeReservationsExtension()
+	reservationIDs, err := logicalDestinationIDs(plan.Reservations, func(item LogicalReservation) string { return item.ID }, generate)
 	if err != nil {
 		return LogicalProjectImportDestinationIDs{}, err
 	}
-	reservationIDs, err := logicalDestinationIDs(reservations, func(item LogicalReservation) string { return item.ID }, generate)
+	workflowPolicyIDs, err := logicalDestinationIDs(plan.Gates.Policies, func(item LogicalWorkflowPolicy) string { return item.ID }, generate)
 	if err != nil {
 		return LogicalProjectImportDestinationIDs{}, err
 	}
-	gates, err := document.DecodeGatesExtension()
+	gateEvidenceIDs, err := logicalDestinationIDs(plan.Gates.Evidence, func(item LogicalGateEvidence) string { return item.ID }, generate)
 	if err != nil {
 		return LogicalProjectImportDestinationIDs{}, err
 	}
-	workflowPolicyIDs, err := logicalDestinationIDs(gates.Policies, func(item LogicalWorkflowPolicy) string { return item.ID }, generate)
-	if err != nil {
-		return LogicalProjectImportDestinationIDs{}, err
-	}
-	gateEvidenceIDs, err := logicalDestinationIDs(gates.Evidence, func(item LogicalGateEvidence) string { return item.ID }, generate)
-	if err != nil {
-		return LogicalProjectImportDestinationIDs{}, err
-	}
-	reviewApprovalIDs, err := logicalDestinationIDs(gates.ReviewApprovals, func(item LogicalReviewApproval) string { return item.ID }, generate)
+	reviewApprovalIDs, err := logicalDestinationIDs(plan.Gates.ReviewApprovals, func(item LogicalReviewApproval) string { return item.ID }, generate)
 	if err != nil {
 		return LogicalProjectImportDestinationIDs{}, err
 	}
@@ -285,20 +283,22 @@ func ParseLogicalProjectImportPlan(document []byte) (LogicalProjectImportPlan, e
 	if err := decoder.Decode(&parsed); err != nil {
 		return plan, decodeError(err, "$.document")
 	}
-	if err := validateLogicalProjectDocumentSemantics(&parsed); err != nil {
+	var decodedExtensions validatedLogicalExtensions
+	if err := validateLogicalProjectDocumentSemantics(&parsed, &decodedExtensions); err != nil {
 		return plan, err
 	}
-	// Safe to decode unchecked: the semantic pass above has already
-	// decoded and fully validated the namespaces, so these cannot fail.
-	reservations, err := parsed.DecodeReservationsExtension()
-	if err != nil {
-		return plan, err
+	if parsed.Extensions != nil {
+		delete(parsed.Extensions, LogicalReservationsExtensionKey)
+		delete(parsed.Extensions, LogicalGatesExtensionKey)
+		if len(parsed.Extensions) == 0 {
+			parsed.Extensions = nil
+		}
 	}
-	gates, err := parsed.DecodeGatesExtension()
-	if err != nil {
-		return plan, err
-	}
+	reservations := decodedExtensions.reservations
+	gates := decodedExtensions.gates
 	plan.Document = parsed
+	plan.Reservations = reservations
+	plan.Gates = gates
 	plan.DryRun = LogicalProjectImportDryRun{
 		Counts: LogicalProjectImportCounts{
 			Project:      1,
@@ -1133,7 +1133,7 @@ func validateArbitraryArrayPath(decoder *json.Decoder, path []logicalJSONPathCom
 	return nil
 }
 
-func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) error {
+func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument, decoded *validatedLogicalExtensions) error {
 	if document.Format != "rhizome-logical-project" {
 		return unsupportedFormatVersionError("$.format")
 	}
@@ -1947,12 +1947,17 @@ func validateLogicalProjectDocumentSemantics(document *LogicalProjectDocument) e
 			}
 		}
 
-		if err := validateLogicalReservations(document, seenIDs, issueIDs, attemptIDs, attemptIssueIDs); err != nil {
+		var reservations []LogicalReservation
+		if err := validateLogicalReservations(document, seenIDs, issueIDs, attemptIDs, attemptIssueIDs, &reservations); err != nil {
 			return err
 		}
-
-		if err := validateLogicalGates(document, seenIDs, issueIDs, issueVersions, attemptIDs, attemptIssueIDs, artifactIDs, artifactIssueIDs); err != nil {
+		var gates LogicalGatesExtension
+		if err := validateLogicalGates(document, seenIDs, issueIDs, issueVersions, attemptIDs, attemptIssueIDs, artifactIDs, artifactIssueIDs, &gates); err != nil {
 			return err
+		}
+		if decoded != nil {
+			decoded.reservations = reservations
+			decoded.gates = gates
 		}
 	}
 
@@ -1975,6 +1980,7 @@ func validateLogicalReservations(
 	issueIDs map[string]struct{},
 	attemptIDs map[string]struct{},
 	attemptIssueIDs map[string]string,
+	out *[]LogicalReservation,
 ) error {
 	reservations, err := document.DecodeReservationsExtension()
 	if err != nil {
@@ -2053,6 +2059,9 @@ func validateLogicalReservations(
 			return invalidArgumentPath(path+".release_reason", "INVALID_ENUM", "unsupported release reason")
 		}
 	}
+	if out != nil {
+		*out = reservations
+	}
 	return nil
 }
 
@@ -2074,6 +2083,7 @@ func validateLogicalGates(
 	attemptIssueIDs map[string]string,
 	artifactIDs map[string]struct{},
 	artifactIssueIDs map[string]string,
+	out *LogicalGatesExtension,
 ) error {
 	gates, err := document.DecodeGatesExtension()
 	if err != nil {
@@ -2397,7 +2407,13 @@ func validateLogicalGates(
 			return err
 		}
 	}
-	return validateLogicalApprovalFutureCursors(*document, gates.ReviewApprovals)
+	if err := validateLogicalApprovalFutureCursors(*document, gates.ReviewApprovals); err != nil {
+		return err
+	}
+	if out != nil {
+		*out = gates
+	}
+	return nil
 }
 
 type logicalWorkflowRequirementJSON struct {
@@ -2776,8 +2792,26 @@ func validateBlocksAcyclicity(relations []LogicalRelation) error {
 		}
 		adjacency[relation.SourceIssueID] = append(adjacency[relation.SourceIssueID], relation.TargetIssueID)
 	}
+	state := make(map[string]uint8, len(adjacency))
+	var visit func(string) bool
+	visit = func(node string) bool {
+		if state[node] == 1 {
+			return true
+		}
+		if state[node] == 2 {
+			return false
+		}
+		state[node] = 1
+		for _, next := range adjacency[node] {
+			if visit(next) {
+				return true
+			}
+		}
+		state[node] = 2
+		return false
+	}
 	for node := range adjacency {
-		if BlocksPathExists(node, node, func(n string) []string { return adjacency[n] }) {
+		if state[node] == 0 && visit(node) {
 			return invalidArgumentPath("$.relations", "BLOCKS_CYCLE", "blocks relation graph must be acyclic")
 		}
 	}

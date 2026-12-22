@@ -72,7 +72,7 @@ func (service *ProjectService) ApplyLogicalProjectImport(ctx context.Context, do
 	if err != nil {
 		return domain.LogicalProjectImportApplyResult{}, err
 	}
-	plan.DestinationIDs, err = domain.NewLogicalProjectImportDestinationIDs(plan.Document, service.ids.New)
+	plan.DestinationIDs, err = domain.NewLogicalProjectImportDestinationIDs(plan, service.ids.New)
 	if err != nil {
 		return domain.LogicalProjectImportApplyResult{}, domain.WrapError(err, domain.CodeIDGeneration, "cannot generate import identifiers", false)
 	}

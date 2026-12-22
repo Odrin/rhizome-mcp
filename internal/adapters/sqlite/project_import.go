@@ -33,6 +33,14 @@ func marshalImportedArtifactIDs(artifactIDs []string, destinationIDs map[string]
 // real clock regardless of what the caller injected, and would mint
 // different IDs on every DB.Write retry.
 func (repository *ProjectRepository) ApplyLogicalProjectImport(ctx context.Context, plan domain.LogicalProjectImportPlan) (domain.LogicalProjectImportApplyResult, error) {
+	if plan.Document.Extensions != nil {
+		if _, hasRaw := plan.Document.Extensions[domain.LogicalReservationsExtensionKey]; hasRaw {
+			return domain.LogicalProjectImportApplyResult{}, domain.NewError(domain.CodeStorageCorrupt, "import plan must not retain raw reservations extension alongside validated plan", false)
+		}
+		if _, hasRaw := plan.Document.Extensions[domain.LogicalGatesExtensionKey]; hasRaw {
+			return domain.LogicalProjectImportApplyResult{}, domain.NewError(domain.CodeStorageCorrupt, "import plan must not retain raw gates extension alongside validated plan", false)
+		}
+	}
 	result := domain.LogicalProjectImportApplyResult{Counts: plan.DryRun.Counts}
 
 	err := repository.db.Write(ctx, func(ctx context.Context, tx Executor) error {
@@ -93,10 +101,10 @@ func (repository *ProjectRepository) ApplyLogicalProjectImport(ctx context.Conte
 		if err := importLogicalReviews(ctx, tx, plan.Document, plan.DestinationIDs, eventCursors); err != nil {
 			return err
 		}
-		if err := importLogicalReservations(ctx, tx, plan.Document, plan.DestinationIDs); err != nil {
+		if err := importLogicalReservations(ctx, tx, plan.Reservations, plan.DestinationIDs); err != nil {
 			return err
 		}
-		if err := importLogicalGates(ctx, tx, plan.Document, plan.DestinationIDs, eventCursors); err != nil {
+		if err := importLogicalGates(ctx, tx, plan.Document.ReviewTargets, plan.Gates, plan.DestinationIDs, eventCursors); err != nil {
 			return err
 		}
 
@@ -587,16 +595,10 @@ func importLogicalReviews(ctx context.Context, tx Executor, doc domain.LogicalPr
 	return nil
 }
 
-func importLogicalReservations(ctx context.Context, tx Executor, doc domain.LogicalProjectDocument, destIDs domain.LogicalProjectImportDestinationIDs) error {
-	// Reservations arrive in the extensions namespace, not a top-level
-	// array, so they are decoded rather than ranged over. Parsing has
-	// already validated the namespace (released-only, references
-	// resolvable and consistent with the owning attempt's issue), so
-	// this is a plain insert.
-	reservations, err := doc.DecodeReservationsExtension()
-	if err != nil {
-		return err
-	}
+func importLogicalReservations(ctx context.Context, tx Executor, reservations []domain.LogicalReservation, destIDs domain.LogicalProjectImportDestinationIDs) error {
+	// Reservations were decoded and validated once during parsing (released-only,
+	// references resolvable and consistent with the owning attempt's issue), so
+	// apply performs plain inserts with zero JSON decoding inside the write tx.
 	issueDestIDs := destIDs.IssueIDs
 	attemptDestIDs := destIDs.AttemptIDs
 	reservationDestIDs := destIDs.ReservationIDs
@@ -624,18 +626,13 @@ func importLogicalReservations(ctx context.Context, tx Executor, doc domain.Logi
 	return nil
 }
 
-func importLogicalGates(ctx context.Context, tx Executor, doc domain.LogicalProjectDocument, destIDs domain.LogicalProjectImportDestinationIDs, eventCursors domain.LogicalEventCursorMapping) error {
-	// Workflow-gate state arrives in its own extensions namespace
-	// (ISSUE-175 AC3). Parsing has already validated every record and
-	// its references, so this is a plain insert with ID remapping on
-	// the reference columns. Snapshot and audit payload blobs are
-	// inserted verbatim: their embedded identities are frozen audit
-	// facts protected by the snapshot fingerprint (see
+func importLogicalGates(ctx context.Context, tx Executor, reviewTargets []domain.LogicalReviewTarget, gates domain.LogicalGatesExtension, destIDs domain.LogicalProjectImportDestinationIDs, eventCursors domain.LogicalEventCursorMapping) error {
+	// Workflow-gate state was decoded and validated once during parsing
+	// (ISSUE-175 AC3), so apply performs plain inserts with ID remapping and
+	// zero JSON decoding inside the write tx. Snapshot and audit payload blobs
+	// are inserted verbatim: their embedded identities are frozen audit facts
+	// protected by the snapshot fingerprint (see
 	// domain.LogicalAttemptGateSnapshot).
-	gates, err := doc.DecodeGatesExtension()
-	if err != nil {
-		return err
-	}
 	issueDestIDs := destIDs.IssueIDs
 	attemptDestIDs := destIDs.AttemptIDs
 	artifactDestIDs := destIDs.ArtifactIDs
@@ -711,7 +708,7 @@ func importLogicalGates(ctx context.Context, tx Executor, doc domain.LogicalProj
 	for _, snapshot := range gates.ReviewTargetSnapshots {
 		targetSnapshots[snapshot.TargetID] = snapshot
 	}
-	for _, target := range doc.ReviewTargets {
+	for _, target := range reviewTargets {
 		snapshot, carried := targetSnapshots[target.ID]
 		if !carried {
 			snapshot = domain.LogicalReviewTargetGateSnapshot{

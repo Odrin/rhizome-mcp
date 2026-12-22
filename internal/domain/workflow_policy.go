@@ -100,10 +100,19 @@ func (selector PolicySelector) Matches(issueType Type, issueLabels []string) boo
 	if len(selector.LabelsAll) == 0 {
 		return true
 	}
+	folded := foldIssueLabels(issueLabels)
+	return selector.matchesFoldedLabels(folded)
+}
+
+func foldIssueLabels(issueLabels []string) map[string]struct{} {
 	folded := make(map[string]struct{}, len(issueLabels))
 	for _, label := range issueLabels {
 		folded[asciiLower(strings.TrimSpace(label))] = struct{}{}
 	}
+	return folded
+}
+
+func (selector PolicySelector) matchesFoldedLabels(folded map[string]struct{}) bool {
 	for _, required := range selector.LabelsAll {
 		if _, ok := folded[asciiLower(strings.TrimSpace(required))]; !ok {
 			return false
@@ -406,17 +415,29 @@ func CloneWorkflowPolicy(policy WorkflowPolicy) WorkflowPolicy {
 // both policy ID and key are identical. It performs no storage reads;
 // policies must already be materialized by the caller.
 func MatchWorkflowPolicies(policies []WorkflowPolicy, issueType Type, issueLabels []string) []PolicyRequirement {
+	if issueType == TypeEpic {
+		return []PolicyRequirement{}
+	}
+	var folded map[string]struct{}
+	foldedComputed := false
 	matched := make([]PolicyRequirement, 0)
 	for _, policy := range policies {
 		if policy.Status != PolicyStatusActive {
 			continue
 		}
-		if !policy.Selector.Matches(issueType, issueLabels) {
+		if len(policy.Selector.IssueTypes) > 0 && !slices.Contains(policy.Selector.IssueTypes, issueType) {
 			continue
 		}
-		for _, requirement := range policy.Requirements {
-			matched = append(matched, requirement)
+		if len(policy.Selector.LabelsAll) > 0 {
+			if !foldedComputed {
+				folded = foldIssueLabels(issueLabels)
+				foldedComputed = true
+			}
+			if !policy.Selector.matchesFoldedLabels(folded) {
+				continue
+			}
 		}
+		matched = append(matched, policy.Requirements...)
 	}
 	slices.SortFunc(matched, func(a, b PolicyRequirement) int {
 		if a.PolicyID != b.PolicyID {

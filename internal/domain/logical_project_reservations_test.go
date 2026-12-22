@@ -85,10 +85,7 @@ func TestLogicalProjectReservationsExtensionRoundTripsThroughParse(t *testing.T)
 	if plan.DryRun.Counts.Reservations != 1 {
 		t.Fatalf("dry run reservations count = %d, want 1", plan.DryRun.Counts.Reservations)
 	}
-	records, err := plan.Document.DecodeReservationsExtension()
-	if err != nil {
-		t.Fatalf("DecodeReservationsExtension() error = %v", err)
-	}
+	records := plan.Reservations
 	if len(records) != 1 {
 		t.Fatalf("records = %d, want 1", len(records))
 	}
@@ -105,7 +102,7 @@ func TestLogicalProjectReservationsExtensionRoundTripsThroughParse(t *testing.T)
 
 	// Destination IDs must cover reservations, or the repository would
 	// reject the plan as missing an identifier at insert time.
-	destIDs, err := domain.NewLogicalProjectImportDestinationIDs(plan.Document, func() (string, error) {
+	destIDs, err := domain.NewLogicalProjectImportDestinationIDs(plan, func() (string, error) {
 		return ulid.Make().String(), nil
 	})
 	if err != nil {
@@ -162,10 +159,7 @@ func TestLogicalProjectReservationsExtensionCaseVariantAliases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("case-distinct opaque JSON rejected: %v", err)
 		}
-		records, err := plan.Document.DecodeReservationsExtension()
-		if err != nil {
-			t.Fatal(err)
-		}
+		records := plan.Reservations
 		raw := string(records[0].NormalizedJSON)
 		if !json.Valid(records[0].NormalizedJSON) || !strings.Contains(raw, `"kind":"file"`) || !strings.Contains(raw, `"Kind":"directory"`) {
 			t.Fatalf("opaque normalized JSON changed: %s", raw)

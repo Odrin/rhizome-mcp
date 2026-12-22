@@ -168,10 +168,7 @@ func TestLogicalProjectGatesExtensionCaseVariantAliases(t *testing.T) {
 		if err != nil {
 			t.Fatalf("case-distinct opaque JSON rejected: %v", err)
 		}
-		gates, err := plan.Document.DecodeGatesExtension()
-		if err != nil {
-			t.Fatal(err)
-		}
+		gates := plan.Gates
 		raw := string(gates.Policies[0].SelectorJSON)
 		if !json.Valid(gates.Policies[0].SelectorJSON) || !strings.Contains(raw, `"issue_types"`) || !strings.Contains(raw, `"Issue_Types"`) {
 			t.Fatalf("opaque selector JSON changed: %s", raw)
@@ -192,7 +189,7 @@ func TestLogicalProjectGatesExtensionRoundTripsThroughParse(t *testing.T) {
 		counts.GateEvidence != 1 || counts.ReviewApprovals != 1 {
 		t.Fatalf("gate counts = %+v", counts)
 	}
-	destinationIDs, err := domain.NewLogicalProjectImportDestinationIDs(plan.Document, func() (string, error) {
+	destinationIDs, err := domain.NewLogicalProjectImportDestinationIDs(plan, func() (string, error) {
 		return ulid.Make().String(), nil
 	})
 	if err != nil {
@@ -287,10 +284,7 @@ func TestLogicalProjectGatesPolicyRequirementEvidenceKeyValidation(t *testing.T)
 		if err != nil {
 			t.Fatalf("ParseLogicalProjectImportPlan() error = %v", err)
 		}
-		gates, err := plan.Document.DecodeGatesExtension()
-		if err != nil {
-			t.Fatalf("DecodeGatesExtension() error = %v", err)
-		}
+		gates := plan.Gates
 		if len(gates.Policies) != 1 || string(gates.Policies[0].RequirementsJSON) == "" {
 			t.Fatalf("valid policy requirements = %#v", gates.Policies)
 		}
@@ -559,10 +553,7 @@ func TestMarshalLogicalProjectDocumentApprovalVersionSelection(t *testing.T) {
 			if plan.Document.Version != 4 {
 				t.Fatalf("parsed version = %d, want 4", plan.Document.Version)
 			}
-			gates, err := plan.Document.DecodeGatesExtension()
-			if err != nil {
-				t.Fatal(err)
-			}
+			gates := plan.Gates
 			if !gates.ReviewApprovals[0].KnownStale {
 				t.Fatal("known_stale marker was lost during v4 promotion")
 			}
@@ -585,10 +576,7 @@ func TestMarshalLogicalProjectDocumentApprovalVersionSelection(t *testing.T) {
 			if plan.Document.Version != 4 {
 				t.Fatalf("parsed version = %d, want 4", plan.Document.Version)
 			}
-			gates, err := plan.Document.DecodeGatesExtension()
-			if err != nil {
-				t.Fatal(err)
-			}
+			gates := plan.Gates
 			if gates.ReviewApprovals[0].FutureCursorOffset != 2 {
 				t.Fatalf("future_cursor_offset = %d, want 2", gates.ReviewApprovals[0].FutureCursorOffset)
 			}

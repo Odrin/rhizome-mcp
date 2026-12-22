@@ -2144,7 +2144,7 @@ func assignImportDestinationIDs(t *testing.T, plan domain.LogicalProjectImportPl
 	if err != nil {
 		t.Fatalf("NewGenerator() error = %v", err)
 	}
-	destinationIDs, err := domain.NewLogicalProjectImportDestinationIDs(plan.Document, generator.New)
+	destinationIDs, err := domain.NewLogicalProjectImportDestinationIDs(plan, generator.New)
 	if err != nil {
 		t.Fatalf("NewLogicalProjectImportDestinationIDs() error = %v", err)
 	}

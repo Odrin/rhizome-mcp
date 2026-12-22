@@ -1403,16 +1403,14 @@ func TestParseLogicalProjectImportPlanStructuredArtifactReferences(t *testing.T)
 						document.ReviewTargets[0].ArtifactIDs = references
 					}
 				case "gate_evidence":
-					gates, err := document.DecodeGatesExtension()
-					if err != nil {
-						t.Fatal(err)
-					}
+					gates := plan.Gates
+					gates.Evidence = append([]domain.LogicalGateEvidence(nil), gates.Evidence...)
 					gates.Evidence[0].ArtifactIDs = references
 					encoded, err := json.Marshal(gates)
 					if err != nil {
 						t.Fatal(err)
 					}
-					document.Extensions[domain.LogicalGatesExtensionKey] = encoded
+					document.Extensions = map[string]json.RawMessage{domain.LogicalGatesExtensionKey: encoded}
 					path = "$.extensions.gates.evidence[0].artifact_ids[1]"
 				}
 				encoded, err := domain.MarshalLogicalProjectDocument(document)
@@ -1653,4 +1651,137 @@ func TestParseLogicalProjectImportPlanRejectsCursorsAboveTheIssueVersion(t *test
 			t.Fatalf("ParseLogicalProjectImportPlan() error = %v", err)
 		}
 	})
+}
+
+func buildSlice1BenchDocument() []byte {
+	const extraIssues = 80
+	return buildLogicalProjectDocument(func(document map[string]any) {
+		document["version"] = 2
+		issues := document["issues"].([]any)
+		baseIssue := issues[1].(map[string]any)
+		baseID := baseIssue["id"].(string)
+		prevID := baseID
+		relations := make([]any, 0, extraIssues)
+		for i := 0; i < extraIssues; i++ {
+			id := ulid.Make().String()
+			issues = append(issues, map[string]any{
+				"id": id, "type": "task", "title": "Chain task", "description": "bench",
+				"acceptance_criteria": nil, "status": "ready", "blocked_reason": nil,
+				"priority": "medium", "parent_id": nil, "created_by_session_id": nil,
+				"created_at": "2026-07-17T18:24:05Z", "updated_at": "2026-07-17T18:24:05Z",
+				"closed_at": nil,
+			})
+			relations = append(relations, map[string]any{
+				"id": ulid.Make().String(), "source_issue_id": prevID, "target_issue_id": id,
+				"type": "blocks", "created_by_session_id": nil, "created_at": "2026-07-17T18:24:06Z",
+			})
+			prevID = id
+		}
+		document["issues"] = issues
+		document["relations"] = relations
+		attemptID := ulid.Make().String()
+		document["attempts"] = []any{map[string]any{
+			"id": attemptID, "issue_id": baseID, "session_id": nil, "agent_label": nil,
+			"kind": "work", "status": "completed", "issue_version_at_start": 1,
+			"context_event_id_at_start": 0, "lease_expires_at": "2026-07-17T18:24:07Z",
+			"started_at": "2026-07-17T18:24:07Z", "last_heartbeat_at": "2026-07-17T18:24:07Z",
+			"finished_at": "2026-07-17T18:24:08Z", "result_summary": nil,
+			"next_steps": []any{}, "verification": []any{},
+			"failure_reason_code": nil, "interruption_reason_code": nil, "reason_details": nil,
+		}}
+		reservations := make([]any, 0, 20)
+		for i := 0; i < 20; i++ {
+			reservations = append(reservations, map[string]any{
+				"id": ulid.Make().String(), "issue_id": baseID, "attempt_id": attemptID,
+				"kind": "file", "display_value": "src/main.go", "comparison_value": "src/main.go",
+				"normalized_json": map[string]any{"kind": "file", "segments": []any{"src", "main.go"}},
+				"status": "released", "created_at": "2026-07-17T18:24:07Z",
+				"released_at": "2026-07-17T18:24:08Z", "release_reason": "completed",
+			})
+		}
+		policies := make([]any, 0, 10)
+		for i := 0; i < 10; i++ {
+			policyID := ulid.Make().String()
+			policies = append(policies, map[string]any{
+				"id":            policyID,
+				"selector_json": map[string]any{"issue_types": []any{"task"}},
+				"requirements_json": []any{map[string]any{
+					"key": "impl", "kind": "attempt_evidence", "evidence_key": "impl",
+				}},
+				"status": "active", "version": 1,
+				"created_at": "2026-07-17T18:24:07Z", "updated_at": "2026-07-17T18:24:07Z",
+			})
+		}
+		document["review_targets"] = []any{}
+		document["review_requests"] = []any{}
+		document["review_outcomes"] = []any{}
+		document["review_events"] = []any{}
+		document["extensions"] = map[string]any{
+			domain.LogicalReservationsExtensionKey: map[string]any{"version": 1, "records": reservations},
+			domain.LogicalGatesExtensionKey: map[string]any{
+				"version": 1, "policies": policies, "policy_events": []any{},
+				"attempt_snapshots": []any{}, "review_target_snapshots": []any{},
+				"evidence": []any{}, "evidence_events": []any{}, "review_approvals": []any{},
+			},
+		}
+	})
+}
+
+func BenchmarkMatchWorkflowPolicies(b *testing.B) {
+	policies := make([]domain.WorkflowPolicy, 0, 40)
+	for i := 0; i < 40; i++ {
+		policies = append(policies, domain.WorkflowPolicy{
+			ID:     ulid.Make().String(),
+			Status: domain.PolicyStatusActive,
+			Selector: domain.PolicySelector{
+				IssueTypes: []domain.Type{domain.TypeTask},
+				LabelsAll:  []string{"backend", "security", "api"},
+			},
+			Requirements: []domain.PolicyRequirement{{PolicyID: ulid.Make().String(), Key: "req", Kind: domain.RequirementKindIssueFieldNonblank, Field: "acceptance_criteria"}},
+		})
+	}
+	labels := []string{"Backend", "Security", "API", "Perf", "SQLite", "MCP", "CLI", "Docs"}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = domain.MatchWorkflowPolicies(policies, domain.TypeTask, labels)
+	}
+}
+
+func BenchmarkLogicalProjectImportPlanAndIDs(b *testing.B) {
+	payload := buildSlice1BenchDocument()
+	gen := func() (string, error) { return ulid.Make().String(), nil }
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		plan, err := domain.ParseLogicalProjectImportPlan(payload)
+		if err != nil {
+			b.Fatalf("parse failed: %#v", err)
+		}
+		if _, err := domain.NewLogicalProjectImportDestinationIDs(plan, gen); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestParseLogicalProjectImportPlanStripsDecodedExtensions(t *testing.T) {
+	plan, err := domain.ParseLogicalProjectImportPlan(buildSlice1BenchDocument())
+	if err != nil {
+		t.Fatalf("ParseLogicalProjectImportPlan() error = %v", err)
+	}
+	if len(plan.Reservations) != 20 {
+		t.Fatalf("plan.Reservations len = %d, want 20", len(plan.Reservations))
+	}
+	if len(plan.Gates.Policies) != 10 {
+		t.Fatalf("plan.Gates.Policies len = %d, want 10", len(plan.Gates.Policies))
+	}
+	if _, hasRaw := plan.Document.Extensions[domain.LogicalReservationsExtensionKey]; hasRaw {
+		t.Fatal("plan.Document.Extensions retained raw reservations key")
+	}
+	if _, hasRaw := plan.Document.Extensions[domain.LogicalGatesExtensionKey]; hasRaw {
+		t.Fatal("plan.Document.Extensions retained raw gates key")
+	}
+	if plan.DryRun.Counts.Reservations != len(plan.Reservations) || plan.DryRun.Counts.WorkflowPolicies != len(plan.Gates.Policies) {
+		t.Fatalf("dry-run counts mismatch: %+v", plan.DryRun.Counts)
+	}
 }
