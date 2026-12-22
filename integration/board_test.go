@@ -704,7 +704,45 @@ func TestIntegrationBoardServeSearch(t *testing.T) {
 		t.Fatalf("search page missing decision token output: %s", string(pageBody))
 	}
 
-	invalidSearchResponse, err := client.Get(strings.TrimSuffix(endpoint, "/") + "/api/search?q=multi-project")
+	hyphenSearchResponse, err := client.Get(strings.TrimSuffix(endpoint, "/") + "/api/search?q=multi-project")
+	if err != nil {
+		t.Fatalf("get hyphenated plain-text search api: %v", err)
+	}
+	hyphenBody, err := io.ReadAll(hyphenSearchResponse.Body)
+	hyphenSearchResponse.Body.Close()
+	if err != nil {
+		t.Fatalf("read hyphenated plain-text search api body: %v", err)
+	}
+	if hyphenSearchResponse.StatusCode != http.StatusOK {
+		t.Fatalf("hyphenated plain-text search api status = %d, want %d, body: %s", hyphenSearchResponse.StatusCode, http.StatusOK, string(hyphenBody))
+	}
+
+	directIssueResponse, err := client.Get(strings.TrimSuffix(endpoint, "/") + "/api/search?q=" + issue.DisplayID)
+	if err != nil {
+		t.Fatalf("get direct issue search api: %v", err)
+	}
+	directIssueBody, err := io.ReadAll(directIssueResponse.Body)
+	directIssueResponse.Body.Close()
+	if err != nil {
+		t.Fatalf("read direct issue search api body: %v", err)
+	}
+	if directIssueResponse.StatusCode != http.StatusOK {
+		t.Fatalf("direct issue search api status = %d, want %d, body: %s", directIssueResponse.StatusCode, http.StatusOK, string(directIssueBody))
+	}
+	var directPayload struct {
+		Results []struct {
+			EntityType string  `json:"entity_type"`
+			IssueID    *string `json:"issue_id"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(directIssueBody, &directPayload); err != nil {
+		t.Fatalf("decode direct issue search api response: %v\nbody: %s", err, string(directIssueBody))
+	}
+	if len(directPayload.Results) == 0 || directPayload.Results[0].EntityType != "issue" || directPayload.Results[0].IssueID == nil || *directPayload.Results[0].IssueID != issue.DisplayID {
+		t.Fatalf("direct issue search payload = %#v, want first result issue %q", directPayload, issue.DisplayID)
+	}
+
+	invalidSearchResponse, err := client.Get(strings.TrimSuffix(endpoint, "/") + "/api/search?q=board_search_decision_token&entity_type=invalid")
 	if err != nil {
 		t.Fatalf("get invalid search api: %v", err)
 	}
@@ -715,6 +753,15 @@ func TestIntegrationBoardServeSearch(t *testing.T) {
 	}
 	if invalidSearchResponse.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid search api status = %d, want %d, body: %s", invalidSearchResponse.StatusCode, http.StatusBadRequest, string(invalidBody))
+	}
+	var invalidPayload struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(invalidBody, &invalidPayload); err != nil {
+		t.Fatalf("decode invalid search api response: %v\nbody: %s", err, string(invalidBody))
+	}
+	if strings.TrimSpace(invalidPayload.Error) == "" {
+		t.Fatalf("invalid search api returned empty error message: %s", string(invalidBody))
 	}
 
 	issue2 := mustCreateBoardIssue(t, session, map[string]any{
