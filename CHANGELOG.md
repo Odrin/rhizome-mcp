@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-22
+
+### Added
+
+- **Lossless artifact metadata in logical interchange v3** — `project export` now selects format version 3 when any artifact carries metadata, encoding non-null metadata as a JSON string so the original UTF-8 object bytes, duplicate keys, exact number representations, and deep nested values survive round trips. Imports accept v1, v2, and v3; v3 metadata must decode to an object of at most 8192 bytes, unsupported versions still fail explicitly, and documents without metadata retain version 2. Import and export now also preserve deep metadata in attempt, review, gate, and reservation projections instead of dropping or normalizing it.
+
+### Changed
+
+- **Board, SQLite, MCP, and import hot paths do less repeated work** — Migration 022 adds targeted indexes, board watermark and SSE processing reduces pool rotation and stops idle polling, wide activity and graph pagination uses bounded query arms and candidate sets, and activity/planning/graph reads batch repeated lookups. MCP startup and request handling avoid repeated JSON/schema work, logical import validates one shared gate/reservation plan with linear cycle checks, and board `GET /` uses conditional HTML refreshes instead of rebuilding or transferring unchanged content. Refactored attempt, transaction, board, CLI, MCP DTO, and logical import/export internals preserve the existing external contracts.
+
+### Fixed
+
+- **Review freshness remains exact across claims, approvals, and interchange** — Review targets and requests reject inconsistent or future event positions, approval outcomes require and preserve the correct target-event cursor offsets, and corrupted or stale target bindings fail before claim, board assembly, gate evaluation, import, or export can promote them. Logical interchange validates review purposes, snapshots, approval markers, issue-sourced audit payloads, and the matching wire version instead of silently accepting partial or contradictory state.
+
+- **Board state stays snapshot-consistent during live updates** — Review, lease, reservation, issue-detail status, and planning data now remain paired with the same SQLite snapshot and ETag. Conditional requests reject malformed or ambiguous validators, mismatched HTML/API validators are retried, SSE catch-up and failures fall back without leaking internal errors, and issue-detail rendering no longer duplicates SVGs or loses out-of-graph review/reservation labels.
+
+- **Board search handles literal punctuation and issue identifiers safely** — Plain-text queries safely quote FTS5 tokens while preserving explicit double-quoted phrases, so values such as `ISSUE-406`, hyphenated words, paths, and versions no longer become syntax errors; multi-word queries use all-term matching. Exact `ISSUE-N` (case-insensitive) and canonical issue ULID queries surface the matching issue alongside FTS results without duplicates while honoring entity/archive filters, and invalid searches return actionable JSON 400 errors to the UI without leaking SQLite internals.
+
+- **HTTP request limits and shutdown preserve both correctness and responsiveness** — MCP HTTP requests now enforce aligned pre-read and stream limits, reject oversized uploads promptly, and keep large valid responses readable while connections close. Rejected connections are tracked and drained or force-closed during shutdown, close handoff races are removed, and long-lived stream shutdown continues without leaving goroutines or accepted sockets behind.
+
+- **CLI configuration writes fail closed and preserve existing JSON** — `connect` now anchors writes to trusted directory/file handles, rejects symlink or special-file destinations, preserves restrictive permissions, keeps crash staging private, validates Windows access-control rules, preserves exact JSON numbers, and rejects trailing JSON data instead of normalizing or appending past it. CLI argument and failure paths now return the correct usage/runtime exit classification and report cancellation or setup errors without hiding them.
+
+- **SQLite lifecycle and retry boundaries no longer leak inconsistent state** — Transaction ownership and attempt lifecycle cleanup are explicit, failed opens close partial projects, rejected or mismatched idempotent operations cannot mutate replay state, reservation/review expiry failures remain isolated, and bounded pagination no longer builds unbounded `IN` lists or wide CTE queries.
+
+### Internal
+
+- **Release artifacts are pinned to one immutable source commit** — Binary builds, npm staging, MCP Registry publication, and VSIX packaging now resolve and verify the same release source SHA, reuse the uploaded permanent artifacts, validate archive/checksum counts, and isolate packaging, publishing, and recovery jobs. GitHub Actions are pinned, Dependabot/path failures no longer weaken checks, npm registry lookups are bounded, and Windows extraction falls back through System32/tar.exe or bsdtar when `unzip` is unavailable.
+
+- **Development tooling and dependency checks are current** — Go and JavaScript dependencies were refreshed, the VS Code extension moved from typescript-eslint to oxlint and TypeScript 7.1, and Windows/package/release fixtures cover ACL refusal, quoted paths, native extraction, staging cleanup, FTS5 errors, and hyphenated searches.
+
 ## [1.8.0] - 2026-12-15
 
 ### Added
