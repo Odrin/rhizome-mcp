@@ -1084,7 +1084,10 @@ func launchIntegrationHTTPServerInDir(t *testing.T, env integrationEnvironment, 
 		t.Fatalf("start integration HTTP server: %v", err)
 	}
 
+	var readersWG sync.WaitGroup
+	readersWG.Add(1)
 	go func() {
+		defer readersWG.Done()
 		// Keep scanning for the process's full lifetime rather than
 		// returning once the endpoint line is found: cmd.Wait() (below)
 		// blocks until its internal stderr-copying goroutine finishes, and
@@ -1112,6 +1115,7 @@ func launchIntegrationHTTPServerInDir(t *testing.T, env integrationEnvironment, 
 	go func() {
 		err := cmd.Wait()
 		_ = stderrWriter.Close()
+		readersWG.Wait()
 		server.exitedMu.Lock()
 		server.exited = true
 		server.exitedMu.Unlock()

@@ -1009,7 +1009,10 @@ func launchIntegrationBoardServer(t *testing.T, env integrationEnvironment, http
 		t.Fatalf("start integration board server: %v", err)
 	}
 
+	var readersWG sync.WaitGroup
+	readersWG.Add(2)
 	go func() {
+		defer readersWG.Done()
 		scanner := bufio.NewScanner(stdoutReader)
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
@@ -1025,6 +1028,7 @@ func launchIntegrationBoardServer(t *testing.T, env integrationEnvironment, http
 		_ = stdoutReader.Close()
 	}()
 	go func() {
+		defer readersWG.Done()
 		scanner := bufio.NewScanner(stderrReader)
 		for scanner.Scan() {
 			output.WriteString(scanner.Text() + "\n")
@@ -1036,6 +1040,7 @@ func launchIntegrationBoardServer(t *testing.T, env integrationEnvironment, http
 		err := cmd.Wait()
 		_ = stdoutWriter.Close()
 		_ = stderrWriter.Close()
+		readersWG.Wait()
 		server.exitedMu.Lock()
 		server.exited = true
 		server.exitedMu.Unlock()

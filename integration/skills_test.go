@@ -99,7 +99,10 @@ func startSkillsStdio(t *testing.T, env integrationEnvironment, consumerDir stri
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start production stdio server: %v", err)
 	}
+	var stderrWG sync.WaitGroup
+	stderrWG.Add(1)
 	go func() {
+		defer stderrWG.Done()
 		scanner := bufio.NewScanner(stderrReader)
 		for scanner.Scan() {
 			stderr.WriteString(scanner.Text() + "\n")
@@ -125,6 +128,7 @@ func startSkillsStdio(t *testing.T, env integrationEnvironment, consumerDir stri
 	go func() {
 		err := cmd.Wait()
 		_ = stderrWriter.Close()
+		stderrWG.Wait()
 		wait <- err
 	}()
 
