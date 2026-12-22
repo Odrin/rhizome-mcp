@@ -59,19 +59,23 @@ one workflow artifact named `vsix-packages`. The Marketplace and Open VSX
 publisher jobs both download and validate that same artifact; they do not
 rebuild or republish from separate archives. On real releases, the
 Marketplace publisher may attach the shared artifact back to the GitHub
-release. Targeted VS Code workflow dispatches package and republish only
-through `package-vsix` plus those two publisher jobs.
+release.
 
-After its release tag passes validation, `package-vsix` checks out
-`refs/tags/<tag>` and peels the selected tag to a verified lowercase 40-hex
-commit SHA. It exposes that SHA as a job output, and both VSIX publisher jobs
-check out exactly that captured commit for their tagged source code,
-dependencies, and tooling. This prevents a tag move between jobs from changing
-which source revision the publisher jobs use. MCP Registry publication remains
-independent and checks out `refs/tags/<validated-tag>` itself. These release
-assets are not retroactively modified and their sidecars do not create
-cryptographically bound provenance: the sidecars attest archive checksums,
-but they do not prove that pre-existing assets were built from this commit.
+The `resolve-release-source` job selects one commit SHA (`source_sha`) for
+all jobs that use release source code:
+
+- On a `release` event, the build, npm, MCP Registry, VSIX packaging, and
+  both VSIX publishers use the event commit (`github.sha`).
+- On manual recovery (`workflow_dispatch`), the resolver validates the
+  requested tag, checks out `refs/tags/<tag>` once, and resolves it to a
+  commit. The selected jobs (MCP Registry or VSIX packaging and both VSIX
+  publishers) use that commit even if the tag moves later. Workflow helpers
+  still come from the workflow revision (`github.sha`).
+
+VSIX recovery reuses the existing release archives without rebuilding the
+server. The SHA-256 sidecars verify the archive contents, not which commit
+produced them. If the tag moved before recovery, the archived binaries may
+come from a different commit than the extension source.
 
 ## Version and channel policy
 
@@ -96,7 +100,7 @@ Within a product patch, beta slots `1..999` precede stable. The next patch's `be
 
 The `--pre-release` flag selects the channel; odd/even minor numbering is no longer used. Only canonical decimal tag components are accepted, with no leading zeroes. Numeric components are capped conservatively at `2147483647`, so product major must be at most `2147483645`, minor at most `2147483647`, and patch at most `2147482`; beta ordinals above `998` are rejected. These bounds guarantee that every accepted beta has an in-range stable successor. Invalid or out-of-range tags fail rather than wrap, clamp, or collide. Untagged local packaging retains the manifest version fallback and is not a release-distribution version.
 
-Every tagged release publishes/updates all 8 targets automatically via the `publish-vscode-extension` job in `.github/workflows/release.yml`, which is idempotent (`vsce publish --skip-duplicate`) and also exposed as a `workflow_dispatch` fallback (tag input) for a manual re-publish. The dispatch path is version-safe: it checks out the tagged source code (not `main`), ensuring the extension's TypeScript and the tag's server binary always ship in lockstep.
+Every tagged release publishes all 8 targets to the Marketplace via the `publish-vscode-extension` job in `.github/workflows/release.yml`. To retry publication manually, run `workflow_dispatch` with `target=vscode` and the release tag. The Marketplace publisher skips already published targets (`vsce publish --skip-duplicate`).
 
 Historical tags still contain their historical packaging script, so dispatching an old tag does not migrate its mapping. Ship a forward product release containing this policy to move installed extensions to the new epoch. Repeating that same new-policy tag intentionally reuses its own deterministic version; distinct accepted tags map to distinct new identifiers.
 
