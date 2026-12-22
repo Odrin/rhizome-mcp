@@ -244,15 +244,29 @@ func BuildGraph(snapshot GraphSnapshot, traversal GraphTraversal) GraphResult {
 		}
 	}
 
-	result := GraphResult{RootIssueID: snapshot.RootIssueID, Nodes: []IssueProjection{}, Edges: []GraphEdge{},
-		EntryPoints: []string{}, BlockingNodes: []string{}, Warnings: []string{}}
-	seenEdges := make(map[GraphEdge]struct{})
-	visited := make(map[string]bool, len(nodesByID))
+	nodeCap := len(nodesByID)
+	if traversal.MaxNodes > 0 && traversal.MaxNodes < nodeCap {
+		nodeCap = traversal.MaxNodes
+	}
+	edgeCap := len(snapshot.Edges)
+	if traversal.MaxNodes > 0 && traversal.MaxNodes*2 < edgeCap {
+		edgeCap = traversal.MaxNodes * 2
+	}
+	result := GraphResult{
+		RootIssueID:   snapshot.RootIssueID,
+		Nodes:         make([]IssueProjection, 0, nodeCap),
+		Edges:         make([]GraphEdge, 0, edgeCap),
+		EntryPoints:   make([]string, 0, nodeCap),
+		BlockingNodes: make([]string, 0),
+		Warnings:      []string{},
+	}
+	seenEdges := make(map[GraphEdge]struct{}, edgeCap)
+	visited := make(map[string]bool, nodeCap)
 	type queued struct {
 		id    string
 		depth int
 	}
-	queue := make([]queued, 0, traversal.MaxNodes)
+	queue := make([]queued, 0, nodeCap)
 	truncated := false
 
 	nodeExcluded := func(id string) bool {
@@ -266,7 +280,12 @@ func BuildGraph(snapshot GraphSnapshot, traversal GraphTraversal) GraphResult {
 		return traversal.ExcludeReview && node.Status == StatusReview
 	}
 	// deferred preserves discovery order so the second pass stays deterministic.
-	deferred := make([]string, 0)
+	var deferred []string
+	var deferredSeen map[string]bool
+	if traversal.PreferNonTerminal {
+		deferred = make([]string, 0)
+		deferredSeen = make(map[string]bool)
+	}
 	isTerminalNode := func(id string) bool {
 		node, found := nodesByID[id]
 		return found && (node.Status == StatusDone || node.Status == StatusCancelled)
@@ -280,7 +299,6 @@ func BuildGraph(snapshot GraphSnapshot, traversal GraphTraversal) GraphResult {
 		}
 		return (root && id == traversal.ExplicitRootID) || !nodeExcluded(id)
 	}
-	deferredSeen := make(map[string]bool)
 	// budgetExhausted separates "this node was deferred to the second pass"
 	// from "there was no room left", because the root loop must keep going in
 	// the first case and stop in the second.
@@ -366,45 +384,47 @@ func BuildGraph(snapshot GraphSnapshot, traversal GraphTraversal) GraphResult {
 	// nodes, and only to those an allowed edge attaches to a node retained by
 	// pass 1. Attachment is judged against the pass-1 set, not the growing
 	// visited set, so admission cannot depend on snapshot order.
-	retainedByPassOne := make(map[string]bool, len(visited))
-	for id := range visited {
-		retainedByPassOne[id] = true
-	}
-	for _, id := range deferred {
-		if len(result.Nodes) >= traversal.MaxNodes {
-			truncated = true
-			break
+	if len(deferred) > 0 {
+		retainedByPassOne := make(map[string]bool, len(visited))
+		for id := range visited {
+			retainedByPassOne[id] = true
 		}
-		attached := false
-		for _, edge := range adjacency[id] {
-			other := edge.SourceIssueID
-			if other == id {
-				other = edge.TargetIssueID
-			}
-			if other != id && retainedByPassOne[other] {
-				attached = true
+		for _, id := range deferred {
+			if len(result.Nodes) >= traversal.MaxNodes {
+				truncated = true
 				break
 			}
-		}
-		if !attached {
-			// ISSUE-225 Q1: a policy drop is not truncation. This node is
-			// includable but the endpoints-only rule attaches it to nothing
-			// pass 1 retained, which is a deterministic selection outcome no
-			// MaxNodes value changes. Flagging it sent clients into an
-			// unwinnable raise-and-retry loop and gave every project holding
-			// one relation-free finished issue a permanent truncated=true.
-			// include_terminal=false exclusions already read this way.
-			continue
-		}
-		visited[id] = true
-		result.Nodes = append(result.Nodes, nodesByID[id])
-		for _, edge := range adjacency[id] {
-			other := edge.SourceIssueID
-			if other == id {
-				other = edge.TargetIssueID
+			attached := false
+			for _, edge := range adjacency[id] {
+				other := edge.SourceIssueID
+				if other == id {
+					other = edge.TargetIssueID
+				}
+				if other != id && retainedByPassOne[other] {
+					attached = true
+					break
+				}
 			}
-			if visited[other] {
-				result.Edges = appendGraphEdge(result.Edges, edge, seenEdges)
+			if !attached {
+				// ISSUE-225 Q1: a policy drop is not truncation. This node is
+				// includable but the endpoints-only rule attaches it to nothing
+				// pass 1 retained, which is a deterministic selection outcome no
+				// MaxNodes value changes. Flagging it sent clients into an
+				// unwinnable raise-and-retry loop and gave every project holding
+				// one relation-free finished issue a permanent truncated=true.
+				// include_terminal=false exclusions already read this way.
+				continue
+			}
+			visited[id] = true
+			result.Nodes = append(result.Nodes, nodesByID[id])
+			for _, edge := range adjacency[id] {
+				other := edge.SourceIssueID
+				if other == id {
+					other = edge.TargetIssueID
+				}
+				if visited[other] {
+					result.Edges = appendGraphEdge(result.Edges, edge, seenEdges)
+				}
 			}
 		}
 	}
@@ -456,7 +476,7 @@ func BuildGraph(snapshot GraphSnapshot, traversal GraphTraversal) GraphResult {
 		entryPointsCapped = true
 	}
 
-	blocking := make(map[string]bool)
+	blocking := make(map[string]bool, len(result.Edges))
 	for _, edge := range result.Edges {
 		if edge.Type == string(RelationTypeBlocks) {
 			if node, found := nodesByID[edge.SourceIssueID]; found && node.Status != StatusDone && node.Status != StatusCancelled {
@@ -464,6 +484,7 @@ func BuildGraph(snapshot GraphSnapshot, traversal GraphTraversal) GraphResult {
 			}
 		}
 	}
+	result.BlockingNodes = make([]string, 0, len(blocking))
 	for _, node := range result.Nodes {
 		if blocking[node.ID] {
 			result.BlockingNodes = append(result.BlockingNodes, node.ID)

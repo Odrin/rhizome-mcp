@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"rhizome-mcp/internal/adapters/sqlite"
@@ -110,6 +111,8 @@ const approvalStalenessChecksum = "b10f54b37b537e16df4b2085a8f1590cc488ede371b65
 const performanceIndexesChecksum = "59da06a824866c48c66092b5791a65e1a65bcf5f0663b62be66a93e2d1584151"
 
 var (
+	embeddedCatalogOnce  sync.Once
+	embeddedCatalogErr   error
 	migrationNamePattern = regexp.MustCompile(`^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$`)
 	embeddedCatalog      = []migration{
 		{
@@ -285,6 +288,13 @@ func CurrentVersion() int {
 	return embeddedCatalog[len(embeddedCatalog)-1].version
 }
 
+func validateEmbeddedCatalog() error {
+	embeddedCatalogOnce.Do(func() {
+		embeddedCatalogErr = validateCatalog(embeddedCatalog)
+	})
+	return embeddedCatalogErr
+}
+
 // VerifyHistory validates the persisted migration history against the embedded
 // catalog without applying migrations or otherwise modifying the database. It
 // returns the current persisted version after successful verification.
@@ -292,7 +302,7 @@ func VerifyHistory(ctx context.Context, query sqlite.Queryer) (int, error) {
 	if query == nil {
 		return 0, migrationError(errors.New("nil migration queryer"), "migration database is required")
 	}
-	if err := validateCatalog(embeddedCatalog); err != nil {
+	if err := validateEmbeddedCatalog(); err != nil {
 		return 0, err
 	}
 	history, err := readHistory(ctx, query)
@@ -312,13 +322,20 @@ func VerifyHistory(ctx context.Context, query sqlite.Queryer) (int, error) {
 // Pending migrations acquire the writer lock and revalidate before applying
 // scripts atomically. It never downgrades a database.
 func Migrate(ctx context.Context, db *sqlite.DB, clock Clock) (Result, error) {
-	return run(ctx, db, clock, embeddedCatalog)
+	if err := validateEmbeddedCatalog(); err != nil {
+		return Result{}, err
+	}
+	return runValidated(ctx, db, clock, embeddedCatalog)
 }
 
 func run(ctx context.Context, db *sqlite.DB, clock Clock, catalog []migration) (Result, error) {
 	if err := validateCatalog(catalog); err != nil {
 		return Result{}, err
 	}
+	return runValidated(ctx, db, clock, catalog)
+}
+
+func runValidated(ctx context.Context, db *sqlite.DB, clock Clock, catalog []migration) (Result, error) {
 	if db == nil {
 		return Result{}, migrationError(errors.New("nil SQLite database"), "migration database is required")
 	}
@@ -327,6 +344,7 @@ func run(ctx context.Context, db *sqlite.DB, clock Clock, catalog []migration) (
 	}
 
 	var pending bool
+	var readResult Result
 	err := db.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
 		var exists int
 		if err := query.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_schema
@@ -337,83 +355,66 @@ func run(ctx context.Context, db *sqlite.DB, clock Clock, catalog []migration) (
 			pending = true
 			return nil
 		}
-		history, err := readHistory(ctx, query)
+		// One SELECT keeps history and the complete FK scan in the same
+		// SQLite snapshot without acquiring BEGIN IMMEDIATE or a second Read.
+		rows, err := query.QueryContext(ctx, `SELECT 0, version, name, checksum, applied_at,
+			NULL, NULL, NULL, NULL FROM schema_migrations
+			UNION ALL
+			SELECT 1, NULL, NULL, NULL, NULL, "table", rowid, parent, fkid
+			FROM pragma_foreign_key_check`)
 		if err != nil {
-			return err
+			return migrationError(err, "cannot verify migration history and foreign keys")
 		}
+		defer rows.Close()
+
+		var history []historyRow
+		var violations []foreignKeyViolation
+		for rows.Next() {
+			var kind int
+			var version sql.NullInt64
+			var name, checksum, appliedAt, table, parent sql.NullString
+			var rowID, fkID sql.NullInt64
+			if err := rows.Scan(&kind, &version, &name, &checksum, &appliedAt,
+				&table, &rowID, &parent, &fkID); err != nil {
+				return migrationError(err, "cannot verify migration history and foreign keys")
+			}
+			switch kind {
+			case 0:
+				if !version.Valid || !name.Valid || !checksum.Valid || !appliedAt.Valid {
+					return migrationError(errors.New("null migration history field"), "migration history is malformed")
+				}
+				history = append(history, historyRow{int(version.Int64), name.String, checksum.String, appliedAt.String})
+			case 1:
+				if !table.Valid || !parent.Valid || !fkID.Valid {
+					return migrationError(errors.New("null foreign key violation field"), "cannot validate database foreign keys")
+				}
+				violations = append(violations, foreignKeyViolation{table.String, rowID, parent.String, int(fkID.Int64)})
+			default:
+				return migrationError(fmt.Errorf("unknown verification row %d", kind), "cannot verify migration history and foreign keys")
+			}
+		}
+		if err := rows.Err(); err != nil {
+			return migrationError(err, "cannot verify migration history and foreign keys")
+		}
+		sort.Slice(history, func(i, j int) bool { return history[i].version < history[j].version })
 		if err := validateHistory(history, catalog); err != nil {
 			return err
 		}
-		pending = len(history) < len(catalog)
+		if len(history) < len(catalog) {
+			pending = true
+			return nil
+		}
+		if err := foreignKeyError(violations); err != nil {
+			return err
+		}
+		readResult.Version = catalog[len(catalog)-1].version
 		return nil
 	})
 	if err != nil {
 		return Result{}, normalizeRunError(err)
 	}
 	if !pending {
-		var result Result
-		err := db.Read(ctx, func(ctx context.Context, query sqlite.Queryer) error {
-			// One SELECT keeps history and the complete FK scan in the same
-			// SQLite snapshot without acquiring BEGIN IMMEDIATE.
-			rows, err := query.QueryContext(ctx, `SELECT 0, version, name, checksum, applied_at,
-				NULL, NULL, NULL, NULL FROM schema_migrations
-				UNION ALL
-				SELECT 1, NULL, NULL, NULL, NULL, "table", rowid, parent, fkid
-				FROM pragma_foreign_key_check`)
-			if err != nil {
-				return migrationError(err, "cannot verify migration history and foreign keys")
-			}
-			defer rows.Close()
-
-			var history []historyRow
-			var violations []foreignKeyViolation
-			for rows.Next() {
-				var kind int
-				var version sql.NullInt64
-				var name, checksum, appliedAt, table, parent sql.NullString
-				var rowID, fkID sql.NullInt64
-				if err := rows.Scan(&kind, &version, &name, &checksum, &appliedAt,
-					&table, &rowID, &parent, &fkID); err != nil {
-					return migrationError(err, "cannot verify migration history and foreign keys")
-				}
-				switch kind {
-				case 0:
-					if !version.Valid || !name.Valid || !checksum.Valid || !appliedAt.Valid {
-						return migrationError(errors.New("null migration history field"), "migration history is malformed")
-					}
-					history = append(history, historyRow{int(version.Int64), name.String, checksum.String, appliedAt.String})
-				case 1:
-					if !table.Valid || !parent.Valid || !fkID.Valid {
-						return migrationError(errors.New("null foreign key violation field"), "cannot validate database foreign keys")
-					}
-					violations = append(violations, foreignKeyViolation{table.String, rowID, parent.String, int(fkID.Int64)})
-				default:
-					return migrationError(fmt.Errorf("unknown verification row %d", kind), "cannot verify migration history and foreign keys")
-				}
-			}
-			if err := rows.Err(); err != nil {
-				return migrationError(err, "cannot verify migration history and foreign keys")
-			}
-			sort.Slice(history, func(i, j int) bool { return history[i].version < history[j].version })
-			if err := validateHistory(history, catalog); err != nil {
-				return err
-			}
-			if len(history) < len(catalog) {
-				pending = true
-				return nil
-			}
-			if err := foreignKeyError(violations); err != nil {
-				return err
-			}
-			result.Version = catalog[len(catalog)-1].version
-			return nil
-		})
-		if err != nil {
-			return Result{}, normalizeRunError(err)
-		}
-		if !pending {
-			return result, nil
-		}
+		return readResult, nil
 	}
 
 	result := Result{}

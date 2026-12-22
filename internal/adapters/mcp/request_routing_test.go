@@ -152,7 +152,7 @@ func TestRouteProjectRequestRejectsWrongProjectRefTypeBeforeAcquire(t *testing.T
 	if err != nil {
 		t.Fatalf("handler error = %v, want nil (domain errors route through the structured envelope)", err)
 	}
-	output, ok := result.StructuredContent.(errorOutput)
+	output, ok := structuredErrorOutput(result)
 	if result == nil || !result.IsError || !ok || output.Code != domain.CodeInvalidArgument || router.acquires != 0 {
 		t.Fatalf("result/acquires = %#v/%d, want invalid argument/0", result, router.acquires)
 	}
@@ -170,7 +170,7 @@ func TestRouteProjectRequestPropagatesSharedProjectRequired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handler error = %v, want nil (domain errors route through the structured envelope)", err)
 	}
-	output, ok := result.StructuredContent.(errorOutput)
+	output, ok := structuredErrorOutput(result)
 	if result == nil || !result.IsError || !ok || output.Code != domain.CodeProjectRequired || router.acquires != 1 {
 		t.Fatalf("result/acquires = %#v/%d, want project required/1", result, router.acquires)
 	}
@@ -189,7 +189,7 @@ func TestRouteProjectRequestPropagatesProjectNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handler error = %v, want nil (domain errors route through the structured envelope)", err)
 	}
-	output, ok := result.StructuredContent.(errorOutput)
+	output, ok := structuredErrorOutput(result)
 	if result == nil || !result.IsError || !ok || output.Code != domain.CodeProjectNotFound {
 		t.Fatalf("result = %#v, want project not found", result)
 	}
@@ -207,7 +207,7 @@ func TestRouteProjectRequestPropagatesProjectCapacityExceededAsRetryable(t *test
 	if err != nil {
 		t.Fatalf("handler error = %v, want nil (domain errors route through the structured envelope)", err)
 	}
-	output, ok := result.StructuredContent.(errorOutput)
+	output, ok := structuredErrorOutput(result)
 	if result == nil || !result.IsError || !ok || output.Code != domain.CodeProjectCapacityExceeded || !output.Retryable {
 		t.Fatalf("result = %#v, want project capacity exceeded/retryable", result)
 	}
@@ -250,7 +250,7 @@ func TestTouchSessionForMutatingToolRejectsNonStringHandle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("handler error = %v, want nil (domain errors route through the structured envelope)", err)
 	}
-	output, ok := result.StructuredContent.(errorOutput)
+	output, ok := structuredErrorOutput(result)
 	if result == nil || !result.IsError || !ok || output.Code != domain.CodeInvalidArgument {
 		t.Fatalf("result = %#v, want invalid argument", result)
 	}
@@ -286,6 +286,24 @@ func (router *requestRouter) OpenProject(_ context.Context, projectRoot string) 
 	return router.lease, router.err
 }
 
+func structuredErrorOutput(result *sdkmcp.CallToolResult) (errorOutput, bool) {
+	if result == nil || result.StructuredContent == nil {
+		return errorOutput{}, false
+	}
+	switch value := result.StructuredContent.(type) {
+	case errorOutput:
+		return value, true
+	case json.RawMessage:
+		var out errorOutput
+		if err := json.Unmarshal(value, &out); err != nil {
+			return errorOutput{}, false
+		}
+		return out, true
+	default:
+		return errorOutput{}, false
+	}
+}
+
 func requestWithArguments(t *testing.T, arguments map[string]any) *sdkmcp.CallToolRequest {
 	t.Helper()
 	data, err := json.Marshal(arguments)
@@ -317,7 +335,7 @@ func TestOpenProjectEnforcesMutuallyExclusiveSelectors(t *testing.T) {
 			if err != nil {
 				t.Fatalf("openProject(%s) err = %v, want nil", tc.raw, err)
 			}
-			output, ok := result.StructuredContent.(errorOutput)
+			output, ok := structuredErrorOutput(result)
 			if result == nil || !result.IsError || !ok || output.Code != domain.CodeInvalidArgument {
 				t.Fatalf("openProject(%s) result = %#v, want INVALID_ARGUMENT", tc.raw, result)
 			}
@@ -360,7 +378,7 @@ func TestOpenProjectRejectsInvalidProjectIDBeforeAcquire(t *testing.T) {
 			if err != nil {
 				t.Fatalf("openProject(%q) err = %v, want nil", id, err)
 			}
-			output, ok := result.StructuredContent.(errorOutput)
+			output, ok := structuredErrorOutput(result)
 			if result == nil || !result.IsError || !ok || output.Code != domain.CodeInvalidArgument {
 				t.Fatalf("openProject(%q) result = %#v, want INVALID_ARGUMENT", id, result)
 			}

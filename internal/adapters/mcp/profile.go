@@ -64,9 +64,9 @@ const (
 // missing tool, not so a future mutating core tool could slip into the read-only profile
 // without satisfying ReadOnlyHint. Every other profile still treats
 // groupCore as unconditional.
-func toolProfileIncludes(profile domain.ToolProfile, group toolCapabilityGroup, toolDef *sdkmcp.Tool) bool {
+func toolProfileIncludesHints(profile domain.ToolProfile, group toolCapabilityGroup, hints *sdkmcp.ToolAnnotations) bool {
 	if profile == domain.ToolProfileReadOnly {
-		return toolDef != nil && toolDef.Annotations != nil && toolDef.Annotations.ReadOnlyHint
+		return hints != nil && hints.ReadOnlyHint
 	}
 	if group == groupCore {
 		return true
@@ -81,6 +81,14 @@ func toolProfileIncludes(profile domain.ToolProfile, group toolCapabilityGroup, 
 	default:
 		return false
 	}
+}
+
+func toolProfileIncludes(profile domain.ToolProfile, group toolCapabilityGroup, toolDef *sdkmcp.Tool) bool {
+	var hints *sdkmcp.ToolAnnotations
+	if toolDef != nil {
+		hints = toolDef.Annotations
+	}
+	return toolProfileIncludesHints(profile, group, hints)
 }
 
 // toolsetSelectionIncludes reports whether group belongs in the catalog a
@@ -99,20 +107,17 @@ func toolsetSelectionIncludes(selected map[domain.Toolset]bool, group toolCapabi
 // otherwise — includes group. A newly added tool call is required to pass
 // a group here — there is no group-less registration path — so omitting an
 // exposure decision does not compile.
-func (adapter *adapter) registerTool(server *sdkmcp.Server, group toolCapabilityGroup, toolDef *sdkmcp.Tool, addFn func(*sdkmcp.Tool)) {
+func (adapter *adapter) registerTool(server *sdkmcp.Server, group toolCapabilityGroup, spec toolSpec, addFn func(*sdkmcp.Tool)) {
+	cached := lookupOrCreateToolCache(spec)
 	if adapter.toolsets != nil {
 		if !toolsetSelectionIncludes(adapter.toolsets, group) {
 			return
 		}
-	} else if !toolProfileIncludes(adapter.toolProfile, group, toolDef) {
+	} else if !toolProfileIncludesHints(adapter.toolProfile, group, spec.hints) {
 		return
 	}
-	if adapter.contentMode == domain.ContentModeText && toolDef != nil {
-		clone := *toolDef
-		clone.OutputSchema = nil
-		toolDef = &clone
-	}
-	addFn(toolDef)
+	includeOutput := adapter.contentMode != domain.ContentModeText
+	addFn(cached.sdkTool(includeOutput))
 }
 
 // touchSessionForMutatingTool wraps handler so it durably touches
@@ -133,19 +138,23 @@ func touchSessionForMutatingTool[In, Out any](adapter *adapter, toolDef *sdkmcp.
 	return func(ctx context.Context, request *sdkmcp.CallToolRequest, input In) (*sdkmcp.CallToolResult, Out, error) {
 		var handle string
 		if request != nil && request.Params != nil && len(request.Params.Arguments) != 0 {
-			var arguments map[string]json.RawMessage
-			if err := json.Unmarshal(request.Params.Arguments, &arguments); err != nil {
-				domainErr := domain.NewError(domain.CodeInvalidArgument, "agent_session_handle must be a string", false,
-					domain.Detail{Field: "agent_session_handle", Code: "INVALID_HANDLE"})
-				result, _, ferr := adapter.failure(domainErr)
-				return result, *new(Out), ferr
-			}
-			if value, ok := arguments["agent_session_handle"]; ok && string(value) != "null" {
-				if err := json.Unmarshal(value, &handle); err != nil {
+			if env := toolCallEnvelopeFromContext(ctx, request.Params.Arguments); env != nil {
+				handle = env.agentSessionHandle
+			} else {
+				var arguments map[string]json.RawMessage
+				if err := json.Unmarshal(request.Params.Arguments, &arguments); err != nil {
 					domainErr := domain.NewError(domain.CodeInvalidArgument, "agent_session_handle must be a string", false,
 						domain.Detail{Field: "agent_session_handle", Code: "INVALID_HANDLE"})
 					result, _, ferr := adapter.failure(domainErr)
 					return result, *new(Out), ferr
+				}
+				if value, ok := arguments["agent_session_handle"]; ok && string(value) != "null" {
+					if err := json.Unmarshal(value, &handle); err != nil {
+						domainErr := domain.NewError(domain.CodeInvalidArgument, "agent_session_handle must be a string", false,
+							domain.Detail{Field: "agent_session_handle", Code: "INVALID_HANDLE"})
+						result, _, ferr := adapter.failure(domainErr)
+						return result, *new(Out), ferr
+					}
 				}
 			}
 		}

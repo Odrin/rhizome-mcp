@@ -680,43 +680,22 @@ func fitIssueBriefToBudget(pack issueBriefOutput, maxBytes int) ([]byte, error) 
 	pack.Truncated = true
 	pack.TruncationReason = &reason
 
-	shrinkSlice := func(shrink func() bool) ([]byte, bool, error) {
-		for shrink() {
-			encoded, marshalErr := json.Marshal(pack)
-			if marshalErr != nil {
-				return nil, false, marshalErr
-			}
-			if len(encoded) <= maxBytes {
-				return encoded, true, nil
-			}
-		}
-		return nil, false, nil
+	fitSlice := func(length, minLen int, setLen func(int)) ([]byte, bool, error) {
+		return fitSlicePrefixToBudget(length, minLen, setLen, func() ([]byte, error) {
+			return json.Marshal(pack)
+		}, maxBytes)
 	}
 
-	for _, shrink := range []func() bool{
-		func() bool {
-			if len(pack.Reviews) == 0 {
-				return false
-			}
-			pack.Reviews = pack.Reviews[:len(pack.Reviews)-1]
-			return true
-		},
-		func() bool {
-			if len(pack.Decisions) == 0 {
-				return false
-			}
-			pack.Decisions = pack.Decisions[:len(pack.Decisions)-1]
-			return true
-		},
-		func() bool {
-			if len(pack.Warnings) == 0 {
-				return false
-			}
-			pack.Warnings = pack.Warnings[:len(pack.Warnings)-1]
-			return true
-		},
+	for _, step := range []struct {
+		length int
+		minLen int
+		setLen func(int)
+	}{
+		{len(pack.Reviews), 0, func(n int) { pack.Reviews = pack.Reviews[:n] }},
+		{len(pack.Decisions), 0, func(n int) { pack.Decisions = pack.Decisions[:n] }},
+		{len(pack.Warnings), 0, func(n int) { pack.Warnings = pack.Warnings[:n] }},
 	} {
-		if encoded, done, err := shrinkSlice(shrink); err != nil {
+		if encoded, done, err := fitSlice(step.length, step.minLen, step.setLen); err != nil {
 			return nil, err
 		} else if done {
 			return encoded, nil
@@ -732,23 +711,15 @@ func fitIssueBriefToBudget(pack issueBriefOutput, maxBytes int) ([]byte, error) 
 	// Only after description and acceptance_criteria are empty, shed excess
 	// gates.unmet and blockers while trying to preserve at least one item
 	// of each so a blocked/gated issue never looks claimable.
-	for _, shrink := range []func() bool{
-		func() bool {
-			if len(pack.Gates.Unmet) <= 1 {
-				return false
-			}
-			pack.Gates.Unmet = pack.Gates.Unmet[:len(pack.Gates.Unmet)-1]
-			return true
-		},
-		func() bool {
-			if len(pack.Blockers) <= 1 {
-				return false
-			}
-			pack.Blockers = pack.Blockers[:len(pack.Blockers)-1]
-			return true
-		},
+	for _, step := range []struct {
+		length int
+		minLen int
+		setLen func(int)
+	}{
+		{len(pack.Gates.Unmet), 1, func(n int) { pack.Gates.Unmet = pack.Gates.Unmet[:n] }},
+		{len(pack.Blockers), 1, func(n int) { pack.Blockers = pack.Blockers[:n] }},
 	} {
-		if encoded, done, err := shrinkSlice(shrink); err != nil {
+		if encoded, done, err := fitSlice(step.length, step.minLen, step.setLen); err != nil {
 			return nil, err
 		} else if done {
 			return encoded, nil
@@ -765,23 +736,15 @@ func fitIssueBriefToBudget(pack issueBriefOutput, maxBytes int) ([]byte, error) 
 		}
 	}
 
-	for _, shrink := range []func() bool{
-		func() bool {
-			if len(pack.Gates.Unmet) == 0 {
-				return false
-			}
-			pack.Gates.Unmet = pack.Gates.Unmet[:len(pack.Gates.Unmet)-1]
-			return true
-		},
-		func() bool {
-			if len(pack.Blockers) == 0 {
-				return false
-			}
-			pack.Blockers = pack.Blockers[:len(pack.Blockers)-1]
-			return true
-		},
+	for _, step := range []struct {
+		length int
+		minLen int
+		setLen func(int)
+	}{
+		{len(pack.Gates.Unmet), 0, func(n int) { pack.Gates.Unmet = pack.Gates.Unmet[:n] }},
+		{len(pack.Blockers), 0, func(n int) { pack.Blockers = pack.Blockers[:n] }},
 	} {
-		if encoded, done, err := shrinkSlice(shrink); err != nil {
+		if encoded, done, err := fitSlice(step.length, step.minLen, step.setLen); err != nil {
 			return nil, err
 		} else if done {
 			return encoded, nil
@@ -798,6 +761,44 @@ func fitIssueBriefToBudget(pack issueBriefOutput, maxBytes int) ([]byte, error) 
 		return encoded, nil
 	}
 	return json.Marshal(pack)
+}
+
+// fitSlicePrefixToBudget binary-searches the largest prefix length in
+// [minLen, length-1] whose marshaled representation fits within maxBytes.
+// When even minLen exceeds maxBytes, it leaves the slice at minLen in one
+// marshal and reports done=false so the caller proceeds to the next shed step.
+func fitSlicePrefixToBudget(length, minLen int, setLen func(int), marshal func() ([]byte, error), maxBytes int) ([]byte, bool, error) {
+	if length <= minLen {
+		return nil, false, nil
+	}
+	setLen(minLen)
+	minEncoded, err := marshal()
+	if err != nil {
+		return nil, false, err
+	}
+	if len(minEncoded) > maxBytes {
+		return nil, false, nil
+	}
+	bestLen := minLen
+	bestEncoded := minEncoded
+	low, high := minLen+1, length-1
+	for low <= high {
+		mid := low + (high-low)/2
+		setLen(mid)
+		encoded, err := marshal()
+		if err != nil {
+			return nil, false, err
+		}
+		if len(encoded) <= maxBytes {
+			bestLen = mid
+			bestEncoded = encoded
+			low = mid + 1
+		} else {
+			high = mid - 1
+		}
+	}
+	setLen(bestLen)
+	return bestEncoded, true, nil
 }
 
 // fitIssueLongTextFieldsToBudget binary-searches one shared byte cap across

@@ -5176,3 +5176,109 @@ func assertValidOpenProjectOutput(t *testing.T, result *sdkmcp.CallToolResult) {
 		t.Fatalf("open_project output schema validation failed: %v", err)
 	}
 }
+
+func referenceCompactAdvertisedNode(node any) any {
+	switch typed := node.(type) {
+	case map[string]any:
+		if comment, ok := typed["$comment"].(string); ok && strings.HasPrefix(comment, "advertise-shallow:") {
+			return map[string]any{"type": "object", "description": strings.TrimPrefix(comment, "advertise-shallow:")}
+		}
+		delete(typed, "required")
+		delete(typed, "additionalProperties")
+		if branches, ok := typed["oneOf"]; ok {
+			typed["anyOf"] = branches
+			delete(typed, "oneOf")
+		}
+		for key, value := range typed {
+			typed[key] = referenceCompactAdvertisedNode(value)
+		}
+		return typed
+	case []any:
+		for index, value := range typed {
+			typed[index] = referenceCompactAdvertisedNode(value)
+		}
+		return typed
+	default:
+		return node
+	}
+}
+
+func TestAdvertisedOutputSchemaMatchesReferenceCompaction(t *testing.T) {
+	ctx := context.Background()
+	db, source := openDatabase(t, filepath.Join(t.TempDir(), "advertised-parity.db"))
+	defer db.Close(ctx)
+	client, stop := newClient(t, composeServices(t, db, source))
+	defer stop()
+
+	tools, err := client.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools() error = %v", err)
+	}
+	if len(tools.Tools) == 0 {
+		t.Fatal("expected registered tools")
+	}
+	for _, tool := range tools.Tools {
+		strict := mcpadapter.StrictOutputSchemaForTest(tool.Name)
+		if strict == nil {
+			t.Fatalf("%s strict output schema missing", tool.Name)
+		}
+		strictBytes, err := json.Marshal(strict)
+		if err != nil {
+			t.Fatalf("marshal %s strict schema: %v", tool.Name, err)
+		}
+		var tree any
+		if err := json.Unmarshal(strictBytes, &tree); err != nil {
+			t.Fatalf("unmarshal %s strict tree: %v", tool.Name, err)
+		}
+		tree = referenceCompactAdvertisedNode(tree)
+		wantBytes, err := json.Marshal(tree)
+		if err != nil {
+			t.Fatalf("marshal %s reference schema: %v", tool.Name, err)
+		}
+		var want, got any
+		if err := json.Unmarshal(wantBytes, &want); err != nil {
+			t.Fatalf("unmarshal %s want: %v", tool.Name, err)
+		}
+		gotBytes, err := json.Marshal(tool.OutputSchema)
+		if err != nil {
+			t.Fatalf("marshal %s got schema: %v", tool.Name, err)
+		}
+		if err := json.Unmarshal(gotBytes, &got); err != nil {
+			t.Fatalf("unmarshal %s got: %v", tool.Name, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s advertised schema differs from reference compaction:\ngot:  %s\nwant: %s", tool.Name, gotBytes, wantBytes)
+		}
+	}
+}
+
+func BenchmarkNewServerStartup(b *testing.B) {
+	ctx := context.Background()
+	root := b.TempDir()
+	dataRoot := b.TempDir()
+	gen, err := ids.NewGenerator(clock.RealClock{}, rand.Reader)
+	if err != nil {
+		b.Fatal(err)
+	}
+	proj, err := projectconfig.Initialize(root, gen, dataRoot)
+	if err != nil {
+		b.Fatal(err)
+	}
+	services, _, err := compose.Open(ctx, root, projectconfig.PathInputs{}, dataRoot)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer services.Close(ctx)
+	opts := mcpadapter.Options{
+		ProjectRouter: projectrouting.NewStaticProjectRouter(proj.Identity.ProjectID, root, services.Bundle()),
+		ServerName:    "rhizome-mcp",
+		ServerVersion: "bench",
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := mcpadapter.NewServer(opts); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

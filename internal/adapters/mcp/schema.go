@@ -1,9 +1,13 @@
 package mcp
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -20,14 +24,79 @@ import (
 // the output-conformance suite resolves it from here and validates every real
 // response against it, so trimming the advertisement never weakens what CI
 // proves about actual outputs.
-var strictOutputSchemas sync.Map
+var (
+	strictOutputSchemas sync.Map
+	toolSchemaCache     sync.Map
+)
 
-func tool(name, description string, input, output *jsonschema.Schema, hints *sdkmcp.ToolAnnotations) *sdkmcp.Tool {
-	if name != "open_project" {
-		input = withProjectRef(input)
+type toolSpec struct {
+	name        string
+	description string
+	buildInput  func() *jsonschema.Schema
+	buildOutput func() *jsonschema.Schema
+	hints       *sdkmcp.ToolAnnotations
+}
+
+type cachedTool struct {
+	spec      toolSpec
+	baseOnce  sync.Once
+	input     *jsonschema.Schema
+	strictOut *jsonschema.Schema
+	toolNoOut *sdkmcp.Tool
+
+	advOnce     sync.Once
+	advOut      *jsonschema.Schema
+	toolWithOut *sdkmcp.Tool
+}
+
+func (c *cachedTool) buildBase() {
+	c.baseOnce.Do(func() {
+		input := c.spec.buildInput()
+		if c.spec.name != "open_project" {
+			input = withProjectRef(input)
+		}
+		output := c.spec.buildOutput()
+		c.input = input
+		c.strictOut = output
+		strictOutputSchemas.Store(c.spec.name, output)
+		c.toolNoOut = &sdkmcp.Tool{
+			Name:        c.spec.name,
+			Description: c.spec.description,
+			InputSchema: input,
+			Annotations: c.spec.hints,
+		}
+	})
+}
+
+func (c *cachedTool) sdkTool(includeOutput bool) *sdkmcp.Tool {
+	c.buildBase()
+	if !includeOutput {
+		return c.toolNoOut
 	}
-	strictOutputSchemas.Store(name, output)
-	return &sdkmcp.Tool{Name: name, Description: description, InputSchema: input, OutputSchema: advertisedOutputSchema(output), Annotations: hints}
+	c.advOnce.Do(func() {
+		c.advOut = advertisedOutputSchema(c.strictOut)
+		c.toolWithOut = &sdkmcp.Tool{
+			Name:         c.spec.name,
+			Description:  c.spec.description,
+			InputSchema:  c.input,
+			OutputSchema: c.advOut,
+			Annotations:  c.spec.hints,
+		}
+	})
+	return c.toolWithOut
+}
+
+func lookupOrCreateToolCache(spec toolSpec) *cachedTool {
+	if existing, ok := toolSchemaCache.Load(spec.name); ok {
+		return existing.(*cachedTool)
+	}
+	created := &cachedTool{spec: spec}
+	actual, _ := toolSchemaCache.LoadOrStore(spec.name, created)
+	return actual.(*cachedTool)
+}
+
+func tool(name, description string, buildInput, buildOutput func() *jsonschema.Schema, hints *sdkmcp.ToolAnnotations) toolSpec {
+	return toolSpec{name: name, description: description, buildInput: buildInput, buildOutput: buildOutput, hints: hints}
 }
 
 // advertisedShallowMarker tags a strict-schema branch whose full field detail
@@ -36,64 +105,140 @@ func tool(name, description string, input, output *jsonschema.Schema, hints *sdk
 const advertisedShallowMarker = "advertise-shallow:"
 
 // advertisedOutputSchema derives the catalog-advertised projection of a
-// strict output schema. The projection is lossless for what an agent uses —
-// every field name, type, nullability, enum, and description survives — but
-// drops pure validator strictness that repeats information or encodes none:
-// per-object `required` arrays (each one re-lists every property name) and
-// `additionalProperties: false`. Branches tagged with advertisedShallowMarker
-// (legacy view:"full" payloads, the inline export document) collapse to a
-// one-line described object, and `oneOf` relaxes to `anyOf` so a shallow
-// branch can never make the advertised union unsatisfiable. Server-side
-// behavior and the strict validation contract are unchanged: responses are
-// still validated against the strict original (see strictOutputSchemas).
+// strict output schema directly from the Go struct tree without JSON
+// roundtrips. The projection is lossless for what an agent uses — every field
+// name, type, nullability, enum, and description survives — but drops pure
+// validator strictness that repeats information or encodes none: per-object
+// `required` arrays and `additionalProperties: false`. Branches tagged with
+// advertisedShallowMarker collapse to a one-line described object, and `oneOf`
+// relaxes to `anyOf` so a shallow branch can never make the advertised union
+// unsatisfiable.
 func advertisedOutputSchema(strict *jsonschema.Schema) *jsonschema.Schema {
 	if strict == nil {
 		return nil
 	}
-	data, err := json.Marshal(strict)
-	if err != nil {
-		panic(err)
-	}
-	var tree any
-	if err := json.Unmarshal(data, &tree); err != nil {
-		panic(err)
-	}
-	tree = compactAdvertisedNode(tree)
-	compacted, err := json.Marshal(tree)
-	if err != nil {
-		panic(err)
-	}
-	advertised := &jsonschema.Schema{}
-	if err := json.Unmarshal(compacted, advertised); err != nil {
-		panic(err)
-	}
-	return advertised
+	return cloneAdvertisedSchema(strict)
 }
 
-func compactAdvertisedNode(node any) any {
-	switch typed := node.(type) {
-	case map[string]any:
-		if comment, ok := typed["$comment"].(string); ok && strings.HasPrefix(comment, advertisedShallowMarker) {
-			return map[string]any{"type": "object", "description": strings.TrimPrefix(comment, advertisedShallowMarker)}
-		}
-		delete(typed, "required")
-		delete(typed, "additionalProperties")
-		if branches, ok := typed["oneOf"]; ok {
-			typed["anyOf"] = branches
-			delete(typed, "oneOf")
-		}
-		for key, value := range typed {
-			typed[key] = compactAdvertisedNode(value)
-		}
-		return typed
-	case []any:
-		for index, value := range typed {
-			typed[index] = compactAdvertisedNode(value)
-		}
-		return typed
-	default:
-		return node
+func cloneAdvertisedSchema(s *jsonschema.Schema) *jsonschema.Schema {
+	if s == nil {
+		return nil
 	}
+	if strings.HasPrefix(s.Comment, advertisedShallowMarker) {
+		return &jsonschema.Schema{
+			Type:        "object",
+			Description: strings.TrimPrefix(s.Comment, advertisedShallowMarker),
+		}
+	}
+	out := &jsonschema.Schema{
+		ID:                    s.ID,
+		Schema:                s.Schema,
+		Ref:                   s.Ref,
+		Comment:               s.Comment,
+		Defs:                  cloneAdvertisedSchemaMap(s.Defs),
+		Definitions:           cloneAdvertisedSchemaMap(s.Definitions),
+		DependencySchemas:     cloneAdvertisedSchemaMap(s.DependencySchemas),
+		DependencyStrings:     cloneStringSliceMap(s.DependencyStrings),
+		Anchor:                s.Anchor,
+		DynamicAnchor:         s.DynamicAnchor,
+		DynamicRef:            s.DynamicRef,
+		Vocabulary:            maps.Clone(s.Vocabulary),
+		Title:                 s.Title,
+		Description:           s.Description,
+		Default:               bytes.Clone(s.Default),
+		Deprecated:            s.Deprecated,
+		ReadOnly:              s.ReadOnly,
+		WriteOnly:             s.WriteOnly,
+		Examples:              slices.Clone(s.Examples),
+		Type:                  s.Type,
+		Types:                 slices.Clone(s.Types),
+		Enum:                  slices.Clone(s.Enum),
+		Const:                 clonePtr(s.Const),
+		MultipleOf:            clonePtr(s.MultipleOf),
+		Minimum:               clonePtr(s.Minimum),
+		Maximum:               clonePtr(s.Maximum),
+		ExclusiveMinimum:      clonePtr(s.ExclusiveMinimum),
+		ExclusiveMaximum:      clonePtr(s.ExclusiveMaximum),
+		MinLength:             clonePtr(s.MinLength),
+		MaxLength:             clonePtr(s.MaxLength),
+		Pattern:               s.Pattern,
+		PrefixItems:           cloneAdvertisedSchemaSlice(s.PrefixItems),
+		Items:                 cloneAdvertisedSchema(s.Items),
+		ItemsArray:            cloneAdvertisedSchemaSlice(s.ItemsArray),
+		MinItems:              clonePtr(s.MinItems),
+		MaxItems:              clonePtr(s.MaxItems),
+		AdditionalItems:       cloneAdvertisedSchema(s.AdditionalItems),
+		UniqueItems:           s.UniqueItems,
+		Contains:              cloneAdvertisedSchema(s.Contains),
+		MinContains:           clonePtr(s.MinContains),
+		MaxContains:           clonePtr(s.MaxContains),
+		UnevaluatedItems:      cloneAdvertisedSchema(s.UnevaluatedItems),
+		MinProperties:         clonePtr(s.MinProperties),
+		MaxProperties:         clonePtr(s.MaxProperties),
+		DependentRequired:     cloneStringSliceMap(s.DependentRequired),
+		Properties:            cloneAdvertisedSchemaMap(s.Properties),
+		PatternProperties:     cloneAdvertisedSchemaMap(s.PatternProperties),
+		PropertyNames:         cloneAdvertisedSchema(s.PropertyNames),
+		UnevaluatedProperties: cloneAdvertisedSchema(s.UnevaluatedProperties),
+		AllOf:                 cloneAdvertisedSchemaSlice(s.AllOf),
+		AnyOf:                 cloneAdvertisedSchemaSlice(s.AnyOf),
+		Not:                   cloneAdvertisedSchema(s.Not),
+		If:                    cloneAdvertisedSchema(s.If),
+		Then:                  cloneAdvertisedSchema(s.Then),
+		Else:                  cloneAdvertisedSchema(s.Else),
+		DependentSchemas:      cloneAdvertisedSchemaMap(s.DependentSchemas),
+		ContentEncoding:       s.ContentEncoding,
+		ContentMediaType:      s.ContentMediaType,
+		ContentSchema:         cloneAdvertisedSchema(s.ContentSchema),
+		Format:                s.Format,
+		Extra:                 maps.Clone(s.Extra),
+		PropertyOrder:         slices.Clone(s.PropertyOrder),
+	}
+	if s.OneOf != nil {
+		out.AnyOf = cloneAdvertisedSchemaSlice(s.OneOf)
+	}
+	return out
+}
+
+func cloneAdvertisedSchemaMap(in map[string]*jsonschema.Schema) map[string]*jsonschema.Schema {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]*jsonschema.Schema, len(in))
+	for k, v := range in {
+		out[k] = cloneAdvertisedSchema(v)
+	}
+	return out
+}
+
+func cloneAdvertisedSchemaSlice(in []*jsonschema.Schema) []*jsonschema.Schema {
+	if in == nil {
+		return nil
+	}
+	out := make([]*jsonschema.Schema, len(in))
+	for i, v := range in {
+		out[i] = cloneAdvertisedSchema(v)
+	}
+	return out
+}
+
+func cloneStringSliceMap(in map[string][]string) map[string][]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string][]string, len(in))
+	for k, v := range in {
+		out[k] = slices.Clone(v)
+	}
+	return out
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // legacyFullViewBranch marks the strict schema of a view:"full" response
@@ -200,35 +345,74 @@ func schemaGetProject() *jsonschema.Schema {
 	return withAgentSessionHandle(object(map[string]*jsonschema.Schema{"include_instructions": booleanSchema()}))
 }
 
-func validateCredentialArguments(toolName string, raw json.RawMessage) error {
-	if len(raw) == 0 {
+type toolCallEnvelopeKey struct{}
+
+type toolCallEnvelope struct {
+	rawArgs            json.RawMessage
+	agentSessionHandle string
+	projectRef         *string
+	projectRefInvalid  bool
+}
+
+func toolCallEnvelopeFromContext(ctx context.Context, raw json.RawMessage) *toolCallEnvelope {
+	if ctx == nil {
 		return nil
 	}
-	var arguments map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &arguments); err != nil {
-		return domain.NewError(domain.CodeInvalidArgument, "tool arguments must be an object", false,
+	env, _ := ctx.Value(toolCallEnvelopeKey{}).(*toolCallEnvelope)
+	if env == nil || len(env.rawArgs) != len(raw) {
+		return nil
+	}
+	if len(raw) > 0 && &env.rawArgs[0] != &raw[0] && !bytes.Equal(env.rawArgs, raw) {
+		return nil
+	}
+	return env
+}
+
+func parseToolCallEnvelope(toolName string, raw json.RawMessage) (*toolCallEnvelope, error) {
+	env := &toolCallEnvelope{rawArgs: raw}
+	if len(raw) == 0 {
+		return env, nil
+	}
+	var fields struct {
+		AgentSessionHandle json.RawMessage `json:"agent_session_handle"`
+		LeaseToken         json.RawMessage `json:"lease_token"`
+		ProjectRef         json.RawMessage `json:"project_ref"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, domain.NewError(domain.CodeInvalidArgument, "tool arguments must be an object", false,
 			domain.Detail{Field: "arguments", Code: "INVALID"})
 	}
 	for _, credential := range []struct {
 		field    string
+		rawValue json.RawMessage
 		max      int
 		nullable bool
 		code     string
 	}{
-		{"agent_session_handle", 256, toolName != "end_agent_session", "INVALID_HANDLE"},
-		{"lease_token", 512, false, "INVALID"},
+		{"agent_session_handle", fields.AgentSessionHandle, 256, toolName != "end_agent_session", "INVALID_HANDLE"},
+		{"lease_token", fields.LeaseToken, 512, false, "INVALID"},
 	} {
-		rawValue, present := arguments[credential.field]
-		if !present || (credential.nullable && string(rawValue) == "null") {
+		if len(credential.rawValue) == 0 || (credential.nullable && string(credential.rawValue) == "null") {
 			continue
 		}
 		var value string
-		if err := json.Unmarshal(rawValue, &value); err != nil || string(rawValue) == "null" || utf8.RuneCountInString(value) > credential.max {
-			return domain.NewError(domain.CodeInvalidArgument, credential.field+" is invalid", false,
+		if err := json.Unmarshal(credential.rawValue, &value); err != nil || string(credential.rawValue) == "null" || utf8.RuneCountInString(value) > credential.max {
+			return nil, domain.NewError(domain.CodeInvalidArgument, credential.field+" is invalid", false,
 				domain.Detail{Field: credential.field, Code: credential.code})
 		}
+		if credential.field == "agent_session_handle" {
+			env.agentSessionHandle = value
+		}
 	}
-	return nil
+	if len(fields.ProjectRef) > 0 && string(fields.ProjectRef) != "null" {
+		var explicit string
+		if err := json.Unmarshal(fields.ProjectRef, &explicit); err != nil {
+			env.projectRefInvalid = true
+		} else {
+			env.projectRef = &explicit
+		}
+	}
+	return env, nil
 }
 
 func withAgentSessionHandle(schema *jsonschema.Schema) *jsonschema.Schema {

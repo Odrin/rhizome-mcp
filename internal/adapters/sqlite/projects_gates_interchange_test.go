@@ -109,6 +109,10 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 			}
 			if tt.futureApproval {
 				gates := plan.Gates
+				baseGatesPayload, err := json.Marshal(gates)
+				if err != nil {
+					t.Fatal(err)
+				}
 				for _, tc := range []struct {
 					name       string
 					target     int64
@@ -182,6 +186,7 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 				} {
 					t.Run(tc.name, func(t *testing.T) {
 						mutated := plan.Document
+						mutated.Extensions = map[string]json.RawMessage{domain.LogicalGatesExtensionKey: baseGatesPayload}
 						mutated.ReviewTargets = append([]domain.LogicalReviewTarget(nil), plan.Document.ReviewTargets...)
 						mutated.ReviewRequests = append([]domain.LogicalReviewRequest(nil), plan.Document.ReviewRequests...)
 						mutated.ReviewTargets[0].LatestEventID = 2
@@ -283,6 +288,7 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 				} {
 					t.Run(tc.name, func(t *testing.T) {
 						mutated := plan.Document
+						mutated.Extensions = map[string]json.RawMessage{domain.LogicalGatesExtensionKey: baseGatesPayload}
 						mutated.ReviewEvents = []domain.LogicalReviewEvent{{
 							SourceID:  tc.sourceID,
 							RequestID: requestID,
@@ -309,10 +315,10 @@ func TestProjectRoundTripPreservesMismatchedApprovalCursorFreshness(t *testing.T
 						}
 					})
 				}
-				gates.ReviewApprovals[0].FutureCursorOffset = math.MaxInt64
 				overflowPlan := plan
 				overflowPlan.Gates = gates
 				overflowPlan.Gates.ReviewApprovals = append([]domain.LogicalReviewApproval(nil), gates.ReviewApprovals...)
+				overflowPlan.Gates.ReviewApprovals[0].FutureCursorOffset = math.MaxInt64
 				overflowDB, _ := openProjectDatabase(t, "approval overflow", "instructions")
 				overflowImporter, _ := sqlite.NewProjectRepository(overflowDB)
 				if _, err := overflowImporter.ApplyLogicalProjectImport(ctx, assignImportDestinationIDs(t, overflowPlan)); !errors.Is(err, &domain.Error{Code: domain.CodeLimitExceeded}) {

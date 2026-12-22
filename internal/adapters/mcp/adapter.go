@@ -203,10 +203,12 @@ func (adapter *adapter) credentialValidationMiddleware(next sdkmcp.MethodHandler
 				return result, failureErr
 			}
 			if ok {
-				if err := validateCredentialArguments(call.Params.Name, call.Params.Arguments); err != nil {
+				env, err := parseToolCallEnvelope(call.Params.Name, call.Params.Arguments)
+				if err != nil {
 					result, _, failureErr := adapter.failure(err)
 					return result, failureErr
 				}
+				ctx = context.WithValue(ctx, toolCallEnvelopeKey{}, env)
 			}
 		}
 		return next(ctx, method, request)
@@ -282,59 +284,59 @@ func isContextCancellation(err error) bool {
 // Every call below is required to name a group — there is no path to
 // sdkmcp.AddTool that skips this decision.
 func (target *adapter) register(server *sdkmcp.Server) {
-	target.registerTool(server, groupLifecycle, tool("create_agent_session", "Create a durable attribution session and one unrecoverable handle; writes a new session on every call (non-idempotent).", schemaCreateAgentSession(), schemaCreateAgentSessionOutput(), toolHints(false, false, false, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupLifecycle, tool("create_agent_session", "Create a durable attribution session and one unrecoverable handle; writes a new session on every call (non-idempotent).", schemaCreateAgentSession, schemaCreateAgentSessionOutput, toolHints(false, false, false, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[createAgentSessionInput, any](target, t, (*adapter).createAgentSession))
 	})
-	target.registerTool(server, groupLifecycle, tool("end_agent_session", "End one explicitly created durable agent session handle.", schemaEndAgentSession(), schemaEndAgentSessionOutput(), toolHints(false, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupLifecycle, tool("end_agent_session", "End one explicitly created durable agent session handle.", schemaEndAgentSession, schemaEndAgentSessionOutput, toolHints(false, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[endAgentSessionInput, any](target, t, (*adapter).endAgentSession))
 	})
-	target.registerTool(server, groupCore, tool("get_project", "Get metadata, limits, supported values, event position, and guide links for a project_ref or configured default.", schemaGetProject(), schemaProjectOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupCore, tool("get_project", "Get metadata, limits, supported values, event position, and guide links for a project_ref or configured default.", schemaGetProject, schemaProjectOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[getProjectInput, any](target, t, (*adapter).getProject))
 	})
-	target.registerTool(server, groupCore, tool("open_project", "Open a project by absolute root or marker project_id and return its project_ref, metadata, limits, supported values, event position, and guide links.", schemaOpenProject(), schemaProjectOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupCore, tool("open_project", "Open a project by absolute root or marker project_id and return its project_ref, metadata, limits, supported values, event position, and guide links.", schemaOpenProject, schemaProjectOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, func(ctx context.Context, request *sdkmcp.CallToolRequest, input openProjectInput) (*sdkmcp.CallToolResult, any, error) {
 			return target.openProject(ctx, request, input)
 		})
 	})
-	target.registerTool(server, groupMigration, tool("export_project", "Export the selected project as the version 1 logical interchange document.", schemaExportProject(), schemaExportProjectOutput(), toolHints(false, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupMigration, tool("export_project", "Export the selected project as the version 1 logical interchange document.", schemaExportProject, schemaExportProjectOutput, toolHints(false, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[exportProjectInput, any](target, t, (*adapter).exportProject))
 	})
-	target.registerTool(server, groupMigration, tool("validate_import", "Validate a logical project import document without writing anything.", schemaValidateImport(), schemaValidateImportOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupMigration, tool("validate_import", "Validate a logical project import document without writing anything.", schemaValidateImport, schemaValidateImportOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[validateImportInput, any](target, t, (*adapter).validateImport))
 	})
 	// apply_import requires an empty destination, so a bare repeat with the
 	// same document fails safely once the destination is non-empty: no
 	// additional effect on retry, hence idempotentHint true despite no
 	// idempotency_key support.
-	target.registerTool(server, groupMigration, tool("apply_import", "Apply a validated logical project import document into an empty destination.", schemaApplyImport(), schemaApplyImportOutput(), toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupMigration, tool("apply_import", "Apply a validated logical project import document into an empty destination.", schemaApplyImport, schemaApplyImportOutput, toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[applyImportInput, any](target, t, (*adapter).applyImport))
 	})
-	target.registerTool(server, groupIssues, tool("list_labels", "List reusable labels with optional name search and cursor pagination.", schemaListLabels(), schemaLabelListOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupIssues, tool("list_labels", "List reusable labels with optional name search and cursor pagination.", schemaListLabels, schemaLabelListOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[listLabelsInput, any](target, t, (*adapter).listLabels))
 	})
 	// create_issue's idempotency_key is optional: a bare repeat without it
 	// creates a second issue, so idempotentHint is false.
-	target.registerTool(server, groupIssues, tool("create_issue", "Create one epic, task, or bug with optional hierarchy and labels.", schemaCreateIssue(), schemaCreateIssueOutput(), toolHints(false, false, false, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupIssues, tool("create_issue", "Create one epic, task, or bug with optional hierarchy and labels.", schemaCreateIssue, schemaCreateIssueOutput, toolHints(false, false, false, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[createIssueInput, any](target, t, (*adapter).createIssue))
 	})
 	// expected_version gates every write: a bare repeat with the same
 	// (now-stale) version conflict-fails with no further mutation.
-	target.registerTool(server, groupIssues, tool("update_issue", "Patch one issue using its current version for optimistic concurrency.", schemaUpdateIssue(), schemaUpdateOutput(), toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupIssues, tool("update_issue", "Patch one issue using its current version for optimistic concurrency.", schemaUpdateIssue, schemaUpdateOutput, toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[updateIssueInput, any](target, t, (*adapter).updateIssue))
 	})
-	target.registerTool(server, groupIssues, tool("get_issue", "Get the current issue record by ULID or ISSUE-N display ID.", schemaGetIssue(), schemaGetIssueOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupIssues, tool("get_issue", "Get the current issue record by ULID or ISSUE-N display ID.", schemaGetIssue, schemaGetIssueOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[getIssueInput, any](target, t, (*adapter).getIssue))
 	})
-	target.registerTool(server, groupIssues, tool("list_issues", "List and filter issues, including effective status, blockers, and claimability.", schemaListIssues(), schemaIssueListOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupIssues, tool("list_issues", "List and filter issues, including effective status, blockers, and claimability.", schemaListIssues, schemaIssueListOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[listIssuesInput, any](target, t, (*adapter).listIssues))
 	})
-	target.registerTool(server, groupIssues, tool("archive_issue", "Archive one issue using its current version; history remains available.", schemaArchiveIssue(), schemaArchiveIssueOutput(), toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupIssues, tool("archive_issue", "Archive one issue using its current version; history remains available.", schemaArchiveIssue, schemaArchiveIssueOutput, toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[archiveIssueInput, any](target, t, (*adapter).archiveIssue))
 	})
-	target.registerTool(server, groupIssues, tool("unarchive_issue", "Restore one archived issue to its default visible state using its current version; history remains available.", schemaUnarchiveIssue(), schemaUnarchiveIssueOutput(), toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupIssues, tool("unarchive_issue", "Restore one archived issue to its default visible state using its current version; history remains available.", schemaUnarchiveIssue, schemaUnarchiveIssueOutput, toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[unarchiveIssueInput, any](target, t, (*adapter).unarchiveIssue))
 	})
-	target.registerTool(server, groupReview, tool("cancel_review_request", "Cancel an open or claimed review request using its current version.", schemaCancelReviewRequest(), schemaReviewRequestOutput(), toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupReview, tool("cancel_review_request", "Cancel an open or claimed review request using its current version.", schemaCancelReviewRequest, schemaReviewRequestOutput, toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[cancelReviewRequestInput, any](target, t, (*adapter).cancelReviewRequest))
 	})
 	// create_review_request opens the first request for a target; it is the
@@ -350,13 +352,13 @@ func (target *adapter) register(server *sdkmcp.Server) {
 	// open-or-claimed request, which a cancel resolves without changing the
 	// issue, so a bare repeat after that opens a second request rather than
 	// replaying -- short of the unconditional guarantee section 4 requires.
-	target.registerTool(server, groupReview, tool("create_review_request", "Open a review request freezing an exact issue version, event position, artifact set, and purposes.", schemaCreateReviewRequest(), schemaReviewRequestOutput(), toolHints(false, false, false, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupReview, tool("create_review_request", "Open a review request freezing an exact issue version, event position, artifact set, and purposes.", schemaCreateReviewRequest, schemaReviewRequestOutput, toolHints(false, false, false, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[createReviewRequestInput, any](target, t, (*adapter).createReviewRequest))
 	})
-	target.registerTool(server, groupReview, tool("get_review_request", "Get one review request by identifier.", schemaGetReviewRequest(), schemaReviewRequestOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupReview, tool("get_review_request", "Get one review request by identifier.", schemaGetReviewRequest, schemaReviewRequestOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[getReviewRequestInput, any](target, t, (*adapter).getReviewRequest))
 	})
-	target.registerTool(server, groupReview, tool("list_review_requests", "List review requests with optional status and claimability filters.", schemaListReviewRequests(), schemaReviewRequestListOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupReview, tool("list_review_requests", "List review requests with optional status and claimability filters.", schemaListReviewRequests, schemaReviewRequestListOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[listReviewRequestsInput, any](target, t, (*adapter).listReviewRequests))
 	})
 	// add/remove are each gated (unique constraint on add, not-found on
@@ -365,7 +367,7 @@ func (target *adapter) register(server *sdkmcp.Server) {
 	// submit_gate_evidence is groupLifecycle, not groupGovernance: it is how an
 	// agent satisfies a gate, so the agent profile must have it. It is
 	// lease-authenticated and an idempotent upsert on (attempt, key).
-	target.registerTool(server, groupLifecycle, tool("submit_gate_evidence", "Record lease-authenticated evidence satisfying one gate requirement on an active attempt.", schemaSubmitGateEvidence(), schemaSubmitGateEvidenceOutput(), toolHints(false, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupLifecycle, tool("submit_gate_evidence", "Record lease-authenticated evidence satisfying one gate requirement on an active attempt.", schemaSubmitGateEvidence, schemaSubmitGateEvidenceOutput, toolHints(false, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[submitGateEvidenceInput, any](target, t, (*adapter).submitGateEvidence))
 	})
 	// Workflow policy administration is groupGovernance: excluded from the
@@ -374,27 +376,27 @@ func (target *adapter) register(server *sdkmcp.Server) {
 	// way manage_issue_relation does. Not idempotent: create with no
 	// idempotency_key makes a new policy each call, and archive is
 	// destructive in the sense that it retires a policy irreversibly.
-	target.registerTool(server, groupGovernance, tool("manage_workflow_policy", "Create, update, or archive one workflow policy defining quality gates.", schemaManageWorkflowPolicy(), schemaWorkflowPolicyOutput(), toolHints(false, true, false, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupGovernance, tool("manage_workflow_policy", "Create, update, or archive one workflow policy defining quality gates.", schemaManageWorkflowPolicy, schemaWorkflowPolicyOutput, toolHints(false, true, false, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[manageWorkflowPolicyInput, any](target, t, (*adapter).manageWorkflowPolicy))
 	})
 	// The two policy reads are groupGovernance too, but readOnlyHint puts them
 	// in the read-only profile: read-only membership is decided before the
 	// group check, so an inspector sees the policy set without being able to
 	// change it.
-	target.registerTool(server, groupGovernance, tool("get_workflow_policy", "Read one workflow policy; compact omits requirement bodies.", schemaGetWorkflowPolicy(), schemaGetWorkflowPolicyOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupGovernance, tool("get_workflow_policy", "Read one workflow policy; compact omits requirement bodies.", schemaGetWorkflowPolicy, schemaGetWorkflowPolicyOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[getWorkflowPolicyInput, any](target, t, (*adapter).getWorkflowPolicy))
 	})
-	target.registerTool(server, groupGovernance, tool("list_workflow_policies", "List workflow policies as compact summaries without requirement bodies.", schemaListWorkflowPolicies(), schemaWorkflowPolicyListOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupGovernance, tool("list_workflow_policies", "List workflow policies as compact summaries without requirement bodies.", schemaListWorkflowPolicies, schemaWorkflowPolicyListOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[listWorkflowPoliciesInput, any](target, t, (*adapter).listWorkflowPolicies))
 	})
 	// evaluate_gates is groupLifecycle, not groupGovernance: an agent needs to
 	// see why its own gate failed, and this cannot change anything. It has no
 	// authority to transition state -- it reports what an enforcement point
 	// would decide, using the same evaluator the mutation path uses.
-	target.registerTool(server, groupLifecycle, tool("evaluate_gates", "Report what a workflow gate would decide at one enforcement point, without changing anything.", schemaEvaluateGates(), schemaEvaluateGatesOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupLifecycle, tool("evaluate_gates", "Report what a workflow gate would decide at one enforcement point, without changing anything.", schemaEvaluateGates, schemaEvaluateGatesOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[evaluateGatesInput, any](target, t, (*adapter).evaluateGates))
 	})
-	target.registerTool(server, groupIssues, tool("manage_issue_relation", "Add or remove one blocks, related_to, or duplicates relation.", schemaManageIssueRelation(), schemaManageIssueRelationOutput(), toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupIssues, tool("manage_issue_relation", "Add or remove one blocks, related_to, or duplicates relation.", schemaManageIssueRelation, schemaManageIssueRelationOutput, toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[manageIssueRelationInput, any](target, t, (*adapter).manageIssueRelation))
 	})
 	// idempotency_key is required (not optional) and the repository replays
@@ -402,82 +404,82 @@ func (target *adapter) register(server *sdkmcp.Server) {
 	// genuinely true. A claimed predecessor is rejected (CodeReviewRequestClaimed)
 	// rather than replaced, since this operation does not hold the attempt's
 	// lease token.
-	target.registerTool(server, groupReview, tool("replace_review_request", "Atomically supersede a predecessor review request and create its open successor in one transaction.", schemaReplaceReviewRequest(), schemaReplaceReviewRequestOutput(), toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupReview, tool("replace_review_request", "Atomically supersede a predecessor review request and create its open successor in one transaction.", schemaReplaceReviewRequest, schemaReplaceReviewRequestOutput, toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[replaceReviewRequestInput, any](target, t, (*adapter).replaceReviewRequest))
 	})
-	target.registerTool(server, groupIssues, tool("get_issue_graph", "Get a bounded relation and hierarchy graph around one issue.", schemaGetIssueGraph(), schemaGraphOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupIssues, tool("get_issue_graph", "Get a bounded relation and hierarchy graph around one issue.", schemaGetIssueGraph, schemaGraphOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[getIssueGraphInput, any](target, t, (*adapter).getIssueGraph))
 	})
-	target.registerTool(server, groupIssues, tool("get_planning_graph", "Get dependency-aware entry points and blocking nodes for work selection.", schemaGetPlanningGraph(), schemaGraphOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupIssues, tool("get_planning_graph", "Get dependency-aware entry points and blocking nodes for work selection.", schemaGetPlanningGraph, schemaGraphOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[getPlanningGraphInput, any](target, t, (*adapter).getPlanningGraph))
 	})
-	target.registerTool(server, groupPlanning, tool("validate_issue_plan", "Normalize and validate a bounded multi-issue plan without writing it.", schemaValidateIssuePlan(), schemaPlanValidationOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupPlanning, tool("validate_issue_plan", "Normalize and validate a bounded multi-issue plan without writing it.", schemaValidateIssuePlan, schemaPlanValidationOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[issuePlanInput, any](target, t, (*adapter).validateIssuePlan))
 	})
 	// idempotency_key is required (not optional) for apply_issue_plan and
 	// the repository replays the original result for a repeated key, so
 	// idempotentHint is genuinely true for the advertised contract.
-	target.registerTool(server, groupPlanning, tool("apply_issue_plan", "Atomically create issues, relations, and decisions from a valid plan.", schemaApplyIssuePlan(), schemaApplyIssuePlanOutput(), toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupPlanning, tool("apply_issue_plan", "Atomically create issues, relations, and decisions from a valid plan.", schemaApplyIssuePlan, schemaApplyIssuePlanOutput, toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[applyIssuePlanInput, any](target, t, (*adapter).applyIssuePlan))
 	})
 	// add_comment's idempotency_key is optional: a bare repeat without it
 	// appends a second comment.
-	target.registerTool(server, groupKnowledge, tool("add_comment", "Append collaboration context to an issue without rewriting history.", schemaAddComment(), schemaAddCommentOutput(), toolHints(false, false, false, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupKnowledge, tool("add_comment", "Append collaboration context to an issue without rewriting history.", schemaAddComment, schemaAddCommentOutput, toolHints(false, false, false, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[addCommentInput, any](target, t, (*adapter).addComment))
 	})
 	// record_decision has no idempotency_key at all (a bare repeat always
 	// appends a new decision), and an optional supersedes_id overwrites the
 	// predecessor decision's status in the same transaction.
-	target.registerTool(server, groupKnowledge, tool("record_decision", "Append a durable project or issue decision, optionally superseding one.", schemaRecordDecision(), schemaRecordDecisionOutput(), toolHints(false, true, false, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupKnowledge, tool("record_decision", "Append a durable project or issue decision, optionally superseding one.", schemaRecordDecision, schemaRecordDecisionOutput, toolHints(false, true, false, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[recordDecisionInput, any](target, t, (*adapter).recordDecision))
 	})
-	target.registerTool(server, groupKnowledge, tool("list_decisions", "List project-wide or issue-scoped decisions with cursor pagination.", schemaListDecisions(), schemaDecisionListOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupKnowledge, tool("list_decisions", "List project-wide or issue-scoped decisions with cursor pagination.", schemaListDecisions, schemaDecisionListOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[listDecisionsInput, any](target, t, (*adapter).listDecisions))
 	})
-	target.registerTool(server, groupKnowledge, tool("get_issue_activity", "Get a unified newest-first timeline of issue work and artifacts.", schemaGetIssueActivity(), schemaGetIssueActivityOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupKnowledge, tool("get_issue_activity", "Get a unified newest-first timeline of issue work and artifacts.", schemaGetIssueActivity, schemaGetIssueActivityOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[getIssueActivityInput, any](target, t, (*adapter).getIssueActivity))
 	})
 	// claimability gates every claim: once claimed, a bare repeat fails with
 	// no further effect. Claiming does not destroy prior state.
-	target.registerTool(server, groupLifecycle, tool("claim_issue", "Atomically acquire exclusive ready/review work for a 60-3600s renewable lease; already claimed work fails; keyed retries replay.", schemaClaimIssue(), schemaClaimIssueOutput(), toolHints(false, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupLifecycle, tool("claim_issue", "Atomically acquire exclusive ready/review work for a 60-3600s renewable lease; already claimed work fails; keyed retries replay.", schemaClaimIssue, schemaClaimIssueOutput, toolHints(false, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[claimIssueInput, any](target, t, (*adapter).claimIssue))
 	})
 	// unlike claim/finish, renew_attempt has no gate: each repeat pushes the
 	// lease expiry further out, a genuine additional effect every call.
-	target.registerTool(server, groupLifecycle, tool("renew_attempt", "Extend an active work or review lease before it expires.", schemaRenewAttempt(), schemaRenewAttemptOutput(), toolHints(false, false, false, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupLifecycle, tool("renew_attempt", "Extend an active work or review lease before it expires.", schemaRenewAttempt, schemaRenewAttemptOutput, toolHints(false, false, false, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[renewAttemptInput, any](target, t, (*adapter).renewAttempt))
 	})
-	target.registerTool(server, groupLifecycle, tool("save_attempt_note", "Append a progress, finding, warning, or checkpoint note to a leased attempt; checkpoints seed successor recovery via get_work_context; keyed retries replay.", schemaSaveAttemptNote(), schemaSaveAttemptNoteOutput(), toolHints(false, false, false, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupLifecycle, tool("save_attempt_note", "Append a progress, finding, warning, or checkpoint note to a leased attempt; checkpoints seed successor recovery via get_work_context; keyed retries replay.", schemaSaveAttemptNote, schemaSaveAttemptNoteOutput, toolHints(false, false, false, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[saveAttemptNoteInput, any](target, t, (*adapter).saveAttemptNote))
 	})
 	// finish_attempt is lease-gated (repository requires status = 'active'),
 	// so a bare repeat after the first success fails with no further
 	// mutation; it can overwrite the issue's status/blocked_reason.
-	target.registerTool(server, groupLifecycle, tool("finish_attempt", "End a leased attempt with outcome, verification, and status. Kind determines required fields: set at claim_issue time.", schemaFinishAttempt(), schemaFinishAttemptOutput(), toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupLifecycle, tool("finish_attempt", "End a leased attempt with outcome, verification, and status. Kind determines required fields: set at claim_issue time.", schemaFinishAttempt, schemaFinishAttemptOutput, toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[finishAttemptInput, any](target, t, (*adapter).finishAttempt))
 	})
-	target.registerTool(server, groupLifecycle, tool("get_work_context", "Get bounded task, blocker, decision, checkpoint, and recovery context.", schemaGetWorkContext(), schemaGetWorkContextOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupLifecycle, tool("get_work_context", "Get bounded task, blocker, decision, checkpoint, and recovery context.", schemaGetWorkContext, schemaGetWorkContextOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[getWorkContextInput, any](target, t, (*adapter).getWorkContext))
 	})
 	// reserve_resources is all-or-nothing but not itself claimability-gated;
 	// a bare repeat with the same resources is a genuine second acquisition
 	// attempt (which conflicts with the first), not a no-op.
-	target.registerTool(server, groupLifecycle, tool("reserve_resources", "Add a bounded set of resources to an active work attempt's reservations, all-or-nothing.", schemaReserveResources(), schemaReserveResourcesOutput(), toolHints(false, false, false, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupLifecycle, tool("reserve_resources", "Add a bounded set of resources to an active work attempt's reservations, all-or-nothing.", schemaReserveResources, schemaReserveResourcesOutput, toolHints(false, false, false, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[reserveResourcesInput, any](target, t, (*adapter).reserveResources))
 	})
-	target.registerTool(server, groupLifecycle, tool("release_resources", "Release reservations owned by an active work attempt; empty reservation_ids releases every active reservation it owns.", schemaReleaseResources(), schemaReleaseResourcesOutput(), toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupLifecycle, tool("release_resources", "Release reservations owned by an active work attempt; empty reservation_ids releases every active reservation it owns.", schemaReleaseResources, schemaReleaseResourcesOutput, toolHints(false, true, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[releaseResourcesInput, any](target, t, (*adapter).releaseResources))
 	})
-	target.registerTool(server, groupLifecycle, tool("list_resource_reservations", "List resource reservations filtered by issue, attempt, kind, and active state, with cursor pagination.", schemaListResourceReservations(), schemaReservationListOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupLifecycle, tool("list_resource_reservations", "List resource reservations filtered by issue, attempt, kind, and active state, with cursor pagination.", schemaListResourceReservations, schemaReservationListOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[listResourceReservationsInput, any](target, t, (*adapter).listResourceReservations))
 	})
-	target.registerTool(server, groupLifecycle, tool("get_resource_reservation", "Get one resource reservation by id.", schemaGetResourceReservation(), schemaGetResourceReservationOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupLifecycle, tool("get_resource_reservation", "Get one resource reservation by id.", schemaGetResourceReservation, schemaGetResourceReservationOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[getResourceReservationInput, any](target, t, (*adapter).getResourceReservation))
 	})
-	target.registerTool(server, groupKnowledge, tool("search", "Full-text search with cursor pagination; default limit 20; archived records are excluded unless requested; results are relevance ordered.", schemaSearch(), schemaSearchOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupKnowledge, tool("search", "Full-text search with cursor pagination; default limit 20; archived records are excluded unless requested; results are relevance ordered.", schemaSearch, schemaSearchOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[searchInput, any](target, t, (*adapter).search))
 	})
-	target.registerTool(server, groupSync, tool("get_changes", "Get ordered issue events after an event ID for incremental synchronization.", schemaGetChanges(), schemaChangesOutput(), toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
+	target.registerTool(server, groupSync, tool("get_changes", "Get ordered issue events after an event ID for incremental synchronization.", schemaGetChanges, schemaChangesOutput, toolHints(true, false, true, false)), func(t *sdkmcp.Tool) {
 		sdkmcp.AddTool(server, t, routeProjectRequest[getChangesInput, any](target, t, (*adapter).getChanges))
 	})
 }
@@ -933,11 +935,15 @@ func (adapter *adapter) exportProject(ctx context.Context, request *sdkmcp.CallT
 	if err != nil {
 		return adapter.failure(domain.WrapError(err, domain.CodeStorageFailure, "logical project export artifact could not be written", false))
 	}
-	var document domain.LogicalProjectDocument
-	if err := json.Unmarshal(data, &document); err != nil {
+	var header struct {
+		Format     string `json:"format"`
+		Version    int    `json:"version"`
+		ExportedAt string `json:"exported_at"`
+	}
+	if err := json.Unmarshal(data, &header); err != nil {
 		return adapter.failure(domain.WrapError(err, domain.CodeStorageFailure, "logical project export could not be decoded", false))
 	}
-	artifact.Format, artifact.Version, artifact.ExportedAt = document.Format, document.Version, document.ExportedAt
+	artifact.Format, artifact.Version, artifact.ExportedAt = header.Format, header.Version, header.ExportedAt
 	return adapter.success(artifact, fmt.Sprintf("project export artifact returned (artifact_uri=%s, byte_count=%d)", artifact.ArtifactURI, artifact.ByteCount))
 }
 
@@ -1449,7 +1455,7 @@ func (adapter *adapter) renderResult(output any, summary string, isError bool) (
 		}
 		return &sdkmcp.CallToolResult{
 			Content:           []sdkmcp.Content{&sdkmcp.TextContent{Text: text}},
-			StructuredContent: output,
+			StructuredContent: json.RawMessage(data),
 			IsError:           isError,
 		}, nil
 	}

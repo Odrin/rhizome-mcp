@@ -20,6 +20,8 @@ const (
 
 	reservationColumns = `id, issue_id, attempt_id, kind, display_value, comparison_value, normalized_json,
 		status, version, created_at, released_at, release_reason`
+	reservationReadColumns = `id, issue_id, attempt_id, kind, display_value, comparison_value,
+		status, version, created_at, released_at, release_reason`
 )
 
 // ReservationRepository is the SQLite implementation of
@@ -444,13 +446,13 @@ func releaseReservationsForAttempt(ctx context.Context, tx Executor, attemptID s
 func releaseResourcesForAttempt(ctx context.Context, tx Executor, attemptID string, reservationIDs []string, sessionID *string, reason domain.ReservationReleaseReason, now time.Time) ([]domain.Reservation, error) {
 	var rows []reservationRow
 	if len(reservationIDs) == 0 {
-		active, err := tx.QueryContext(ctx, `SELECT `+reservationColumns+` FROM resource_reservations
+		active, err := tx.QueryContext(ctx, `SELECT `+reservationReadColumns+` FROM resource_reservations
 			WHERE attempt_id = ? AND status = 'active' ORDER BY id ASC`, attemptID)
 		if err != nil {
 			return nil, err
 		}
 		for active.Next() {
-			row, err := scanReservationRow(active)
+			row, err := scanReservationReadRow(active)
 			if err != nil {
 				active.Close()
 				return nil, err
@@ -466,7 +468,7 @@ func releaseResourcesForAttempt(ctx context.Context, tx Executor, attemptID stri
 		}
 	} else {
 		for _, id := range reservationIDs {
-			row, err := loadReservationByID(ctx, tx, id)
+			row, err := loadReservationReadByID(ctx, tx, id)
 			if err != nil {
 				return nil, err
 			}
@@ -568,7 +570,7 @@ func (repository *ReservationRepository) ListReservationHistory(ctx context.Cont
 
 	var result []domain.Reservation
 	err := repository.db.Read(ctx, func(ctx context.Context, reader Queryer) error {
-		sqlQuery := `SELECT ` + reservationColumns + ` FROM resource_reservations WHERE status = 'released'`
+		sqlQuery := `SELECT ` + reservationReadColumns + ` FROM resource_reservations WHERE status = 'released'`
 		var args []any
 		if query.IssueID != "" {
 			sqlQuery += ` AND issue_id = ?`
@@ -586,7 +588,7 @@ func (repository *ReservationRepository) ListReservationHistory(ctx context.Cont
 		}
 		defer rows.Close()
 		for rows.Next() {
-			row, err := scanReservationRow(rows)
+			row, err := scanReservationReadRow(rows)
 			if err != nil {
 				return err
 			}
@@ -653,7 +655,7 @@ func (repository *ReservationRepository) ListReservations(ctx context.Context, c
 			where += " AND " + liveReservationPredicate
 			args = append(args, formatStorageTime(*command.LiveLeaseAt))
 		}
-		statement := `SELECT ` + reservationColumns + ` FROM resource_reservations WHERE ` + where
+		statement := `SELECT ` + reservationReadColumns + ` FROM resource_reservations WHERE ` + where
 		if after != nil {
 			statement += " AND (created_at < ? OR (created_at = ? AND id < ?))"
 			args = append(args, after.CreatedAt, after.CreatedAt, after.ID)
@@ -667,7 +669,7 @@ func (repository *ReservationRepository) ListReservations(ctx context.Context, c
 		defer rows.Close()
 		result.Items = make([]domain.Reservation, 0, input.Limit)
 		for rows.Next() {
-			row, err := scanReservationRow(rows)
+			row, err := scanReservationReadRow(rows)
 			if err != nil {
 				return err
 			}
@@ -701,7 +703,7 @@ func (repository *ReservationRepository) GetReservation(ctx context.Context, id 
 	}
 	var reservation domain.Reservation
 	err := repository.db.Read(ctx, func(ctx context.Context, reader Queryer) error {
-		row, err := loadReservationByID(ctx, reader, id)
+		row, err := loadReservationReadByID(ctx, reader, id)
 		if err != nil {
 			return err
 		}
@@ -835,19 +837,40 @@ func loadReservationByID(ctx context.Context, query Queryer, id string) (reserva
 	return row, nil
 }
 
-// scanReservationRow accepts the package-private scanner interface (see
-// activity.go), satisfied by both *sql.Row and *sql.Rows.
-func scanReservationRow(row scanner) (reservationRow, error) {
+func loadReservationReadByID(ctx context.Context, query Queryer, id string) (reservationRow, error) {
+	row, err := scanReservationReadRow(query.QueryRowContext(ctx, `SELECT `+reservationReadColumns+` FROM resource_reservations WHERE id = ?`, id))
+	if err != nil {
+		if isNoRowsError(err) {
+			return reservationRow{}, domain.NewError(domain.CodeReservationNotFound, "reservation not found", false)
+		}
+		return reservationRow{}, err
+	}
+	return row, nil
+}
+
+// scanReservationReadRow validates row metadata without unmarshaling
+// normalized_json or running domain.Normalize. Used by read-only list/get and
+// release-by-id paths; overlap checks and diagnostic ListActiveReservations
+// continue to use scanReservationRow.
+func scanReservationReadRow(row scanner) (reservationRow, error) {
 	var (
-		id, issueID, attemptID, kindText, displayValue, comparisonValue, normalizedJSON, statusText, createdAtText string
-		version                                                                                                    int64
-		releasedAtText, releaseReasonText                                                                          sql.NullString
+		id, issueID, attemptID, kindText, displayValue, comparisonValue, statusText, createdAtText string
+		version                                                                                    int64
+		releasedAtText, releaseReasonText                                                          sql.NullString
 	)
-	if err := row.Scan(&id, &issueID, &attemptID, &kindText, &displayValue, &comparisonValue, &normalizedJSON,
+	if err := row.Scan(&id, &issueID, &attemptID, &kindText, &displayValue, &comparisonValue,
 		&statusText, &version, &createdAtText, &releasedAtText, &releaseReasonText); err != nil {
 		return reservationRow{}, err
 	}
+	return validateReservationMetadata(id, issueID, attemptID, kindText, displayValue, comparisonValue, statusText, version, createdAtText, releasedAtText, releaseReasonText)
+}
 
+func validateReservationMetadata(
+	id, issueID, attemptID, kindText, displayValue, comparisonValue, statusText string,
+	version int64,
+	createdAtText string,
+	releasedAtText, releaseReasonText sql.NullString,
+) (reservationRow, error) {
 	if _, err := ids.ParseStrict(id); err != nil {
 		return reservationRow{}, corruptReservationField(err, "id", "INVALID_ULID")
 	}
@@ -887,13 +910,37 @@ func scanReservationRow(row scanner) (reservationRow, error) {
 	if (status == domain.ReservationStatusActive) != (releaseReason == nil) {
 		return reservationRow{}, corruptReservationField(nil, "release_reason", "STATUS_MISMATCH")
 	}
+	return reservationRow{
+		id: id, issueID: issueID, attemptID: attemptID, kind: kind,
+		displayValue: displayValue, comparisonValue: comparisonValue,
+		status: status, version: version, createdAt: created, releasedAt: releasedAt, releaseReason: releaseReason,
+	}, nil
+}
+
+// scanReservationRow accepts the package-private scanner interface (see
+// activity.go), satisfied by both *sql.Row and *sql.Rows.
+func scanReservationRow(row scanner) (reservationRow, error) {
+	var (
+		id, issueID, attemptID, kindText, displayValue, comparisonValue, normalizedJSON, statusText, createdAtText string
+		version                                                                                                    int64
+		releasedAtText, releaseReasonText                                                                          sql.NullString
+	)
+	if err := row.Scan(&id, &issueID, &attemptID, &kindText, &displayValue, &comparisonValue, &normalizedJSON,
+		&statusText, &version, &createdAtText, &releasedAtText, &releaseReasonText); err != nil {
+		return reservationRow{}, err
+	}
+
+	result, err := validateReservationMetadata(id, issueID, attemptID, kindText, displayValue, comparisonValue, statusText, version, createdAtText, releasedAtText, releaseReasonText)
+	if err != nil {
+		return reservationRow{}, err
+	}
 
 	var identity reservationIdentityJSON
 	if err := json.Unmarshal([]byte(normalizedJSON), &identity); err != nil {
 		return reservationRow{}, corruptReservationField(err, "normalized_json", "INVALID_JSON")
 	}
 	normalized, err := domain.Normalize(domain.Resource{
-		Kind: kind, Path: identity.Path, Namespace: identity.Namespace, Name: identity.Name,
+		Kind: result.kind, Path: identity.Path, Namespace: identity.Namespace, Name: identity.Name,
 	})
 	if err != nil {
 		return reservationRow{}, corruptReservationField(err, "normalized_json", "INVALID_NORMALIZED_RESOURCE")
@@ -901,12 +948,8 @@ func scanReservationRow(row scanner) (reservationRow, error) {
 	if normalized.Key() != comparisonValue {
 		return reservationRow{}, corruptReservationField(nil, "comparison_value", "MISMATCH")
 	}
-
-	return reservationRow{
-		id: id, issueID: issueID, attemptID: attemptID, kind: kind,
-		displayValue: displayValue, comparisonValue: comparisonValue, normalized: normalized,
-		status: status, version: version, createdAt: created, releasedAt: releasedAt, releaseReason: releaseReason,
-	}, nil
+	result.normalized = normalized
+	return result, nil
 }
 
 func marshalIdentity(resource domain.NormalizedResource) ([]byte, error) {

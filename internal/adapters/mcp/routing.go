@@ -74,9 +74,15 @@ func ProjectServicesFromContext(ctx context.Context) application.Bundle {
 	return application.Bundle{}
 }
 
-func projectRefArgument(request *sdkmcp.CallToolRequest) (*string, error) {
+func projectRefArgument(ctx context.Context, request *sdkmcp.CallToolRequest) (*string, error) {
 	if request == nil || request.Params == nil || len(request.Params.Arguments) == 0 {
 		return nil, nil
+	}
+	if env := toolCallEnvelopeFromContext(ctx, request.Params.Arguments); env != nil {
+		if env.projectRefInvalid {
+			return nil, projectrouting.NewInvalidProjectRefError("")
+		}
+		return env.projectRef, nil
 	}
 	var arguments map[string]json.RawMessage
 	if err := json.Unmarshal(request.Params.Arguments, &arguments); err != nil {
@@ -106,7 +112,7 @@ func (adapter *adapter) cloneForLease(lease projectrouting.ProjectLease) *adapte
 
 func routeProjectRequest[In, Out any](adapter *adapter, toolDef *sdkmcp.Tool, handler func(*adapter, context.Context, *sdkmcp.CallToolRequest, In) (*sdkmcp.CallToolResult, Out, error)) func(context.Context, *sdkmcp.CallToolRequest, In) (*sdkmcp.CallToolResult, Out, error) {
 	return func(ctx context.Context, request *sdkmcp.CallToolRequest, input In) (*sdkmcp.CallToolResult, Out, error) {
-		explicitRef, err := projectRefArgument(request)
+		explicitRef, err := projectRefArgument(ctx, request)
 		if err != nil {
 			result, _, ferr := adapter.failure(err)
 			return result, *new(Out), ferr
