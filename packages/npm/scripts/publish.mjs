@@ -166,6 +166,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_NPM_ROOT = path.resolve(__dirname, '..');
 
 export const NPM_VIEW_TIMEOUT_MS = 30_000;
+export const DEFAULT_VISIBILITY_ATTEMPTS = 36;
+export const DEFAULT_VISIBILITY_DELAY_MS = 10_000;
+export const MAX_VISIBILITY_ATTEMPTS = 60;
 
 // The one-time, hand-published placeholder version every one of the 7
 // packages currently sits at. Never counts as a "real stable release" when
@@ -194,10 +197,21 @@ const PUBLISH_ORDER = [...PLATFORM_PKG_DIRS, MAIN_PKG_DIR];
 
 function printHelp() {
   console.log(`Usage:
-  node scripts/publish.mjs --binaries-dir <dir> --tag <tag> [--dry-run] [--skip-staging] [--no-latest-follow] [--npm-root <dir>]
+  node scripts/publish.mjs --binaries-dir <dir> --tag <tag> [--dry-run] [--skip-staging] [--no-latest-follow] [--npm-root <dir>] [--visibility-attempts <N>] [--visibility-delay-ms <ms>]
 
 See the header comment of this file for the full input contract, version
 policy, dist-tag policy, and idempotency behavior.`);
+}
+
+function parsePositiveIntArg(flag, raw, max = Number.MAX_SAFE_INTEGER) {
+  if (typeof raw !== 'string' || !/^[1-9]\d*$/.test(raw)) {
+    throw new Error(`${flag} must be a positive integer`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value > max) {
+    throw new Error(`${flag} must be between 1 and ${max}`);
+  }
+  return value;
 }
 
 function parseArgs(argv) {
@@ -208,6 +222,8 @@ function parseArgs(argv) {
     skipStaging: false,
     noLatestFollow: false,
     npmRoot: DEFAULT_NPM_ROOT,
+    visibilityAttempts: DEFAULT_VISIBILITY_ATTEMPTS,
+    visibilityDelayMs: DEFAULT_VISIBILITY_DELAY_MS,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -229,6 +245,12 @@ function parseArgs(argv) {
         break;
       case '--npm-root':
         opts.npmRoot = argv[++i];
+        break;
+      case '--visibility-attempts':
+        opts.visibilityAttempts = parsePositiveIntArg('--visibility-attempts', argv[++i], MAX_VISIBILITY_ATTEMPTS);
+        break;
+      case '--visibility-delay-ms':
+        opts.visibilityDelayMs = parsePositiveIntArg('--visibility-delay-ms', argv[++i]);
         break;
       case '--help':
       case '-h':
@@ -257,13 +279,29 @@ function deriveVersion(tag) {
   return { version, isBeta };
 }
 
+export function isAlreadyStagedPublishOutput(stdout, stderr) {
+  const combined = `${stdout || ''}\n${stderr || ''}`;
+  return (combined.includes('E409') || combined.includes('409 Conflict')) &&
+    /cannot publish over previously staged version/i.test(combined);
+}
+
 function run(cmd, args, cwd) {
   console.log(`[publish] $ ${cmd} ${args.join(' ')} (cwd=${cwd})`);
-  const result = spawnSync(cmd, args, { cwd, stdio: 'inherit', encoding: 'utf8' });
+  const result = spawnSync(cmd, args, { cwd, encoding: 'utf8' });
+  if (result.stdout) {
+    process.stdout.write(result.stdout);
+  }
+  if (result.stderr) {
+    process.stderr.write(result.stderr);
+  }
   if (result.error) {
     throw result.error;
   }
-  return result.status === 0;
+  const ok = result.status === 0;
+  return {
+    ok,
+    alreadyStaged: !ok && isAlreadyStagedPublishOutput(result.stdout, result.stderr),
+  };
 }
 
 export function runCapture(cmd, args, cwd, timeoutMs = NPM_VIEW_TIMEOUT_MS) {
@@ -471,12 +509,18 @@ export function publishPackage(npmRoot, pkgDir, version, isBeta, opts, { capture
     publishArgs.push('--dry-run');
   }
 
-  const published = publish('npm', publishArgs, cwd);
-  if (!published) {
+  const outcome = publish('npm', publishArgs, cwd);
+  const ok = typeof outcome === 'boolean' ? outcome : Boolean(outcome?.ok);
+  const alreadyStaged = typeof outcome === 'object' && outcome !== null && Boolean(outcome.alreadyStaged);
+  if (!ok) {
+    if (!opts.dryRun && alreadyStaged) {
+      console.log(`[publish] ${fullRef} is already staged on npm; continuing to visibility check`);
+      return { name, version, published: false, staged: true };
+    }
     throw new Error(`npm publish failed for ${fullRef}`);
   }
   console.log(`[publish] published ${fullRef} (tag=${distTag}${opts.dryRun ? ', dry-run' : ''})`);
-  return { name, version, published: true };
+  return { name, version, published: true, staged: false };
 }
 
 export function defaultVisibilityDelay(ms) {
@@ -486,17 +530,21 @@ export function defaultVisibilityDelay(ms) {
 export function waitForPublishedVersion(name, version, {
   capture = runCapture,
   delay = defaultVisibilityDelay,
-  attempts = 10,
-  delayMs = 2000,
+  attempts = DEFAULT_VISIBILITY_ATTEMPTS,
+  delayMs = DEFAULT_VISIBILITY_DELAY_MS,
 } = {}) {
-  if (!Number.isInteger(attempts) || attempts < 1 || attempts > 10) {
-    throw new Error('Platform visibility attempts must be between 1 and 10');
+  if (!Number.isInteger(attempts) || attempts < 1 || attempts > MAX_VISIBILITY_ATTEMPTS) {
+    throw new Error(`Platform visibility attempts must be between 1 and ${MAX_VISIBILITY_ATTEMPTS}`);
+  }
+  if (!Number.isInteger(delayMs) || delayMs < 1) {
+    throw new Error('Platform visibility delay must be a positive integer');
   }
   for (let attempt = 1; attempt <= attempts; attempt++) {
     const fullRef = `${name}@${version}`;
     const publishedVersion = readRegistryJSON(fullRef, 'version', capture);
     if (publishedVersion === undefined) {
       if (attempt < attempts) {
+        console.log(`[publish] ${fullRef} not visible yet (attempt ${attempt}/${attempts}); retrying in ${delayMs}ms`);
         delay(delayMs);
       }
       continue;
@@ -516,6 +564,14 @@ export function publishRelease(npmRoot, version, isBeta, opts, {
   visibilityWait = waitForPublishedVersion,
   env = process.env,
 } = {}) {
+  const waitOptions = {};
+  if (opts?.visibilityAttempts !== undefined) {
+    waitOptions.attempts = opts.visibilityAttempts;
+  }
+  if (opts?.visibilityDelayMs !== undefined) {
+    waitOptions.delayMs = opts.visibilityDelayMs;
+  }
+
   for (const pkgDir of PLATFORM_PKG_DIRS) {
     publishPackage(npmRoot, pkgDir, version, isBeta, opts, { capture, publish, env });
   }
@@ -523,11 +579,15 @@ export function publishRelease(npmRoot, version, isBeta, opts, {
   if (!opts.dryRun) {
     for (const pkgDir of PLATFORM_PKG_DIRS) {
       const name = readPackageName(npmRoot, pkgDir);
-      visibilityWait(name, version);
+      visibilityWait(name, version, waitOptions);
     }
   }
 
-  return publishPackage(npmRoot, MAIN_PKG_DIR, version, isBeta, opts, { capture, publish, env });
+  const mainResult = publishPackage(npmRoot, MAIN_PKG_DIR, version, isBeta, opts, { capture, publish, env });
+  if (!opts.dryRun && mainResult.staged) {
+    visibilityWait(mainResult.name, version, waitOptions);
+  }
+  return mainResult;
 }
 
 function copyNpmTree(sourceRoot, destinationRoot) {

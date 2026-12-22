@@ -16,7 +16,10 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   NPM_VIEW_TIMEOUT_MS,
+  DEFAULT_VISIBILITY_ATTEMPTS,
+  DEFAULT_VISIBILITY_DELAY_MS,
   runCapture,
+  isAlreadyStagedPublishOutput,
   publishPackage,
   waitForPublishedVersion,
   publishRelease,
@@ -150,7 +153,7 @@ test('platform visibility waits for exact version and retries only genuine E404'
         : { ok: true, stdout: '"1.2.3"', stderr: '' };
     },
     delay(ms) {
-      assert.equal(ms, 2000);
+      assert.equal(ms, DEFAULT_VISIBILITY_DELAY_MS);
       delays++;
     },
   });
@@ -173,8 +176,8 @@ test('platform visibility propagation and exhaustion fail closed', (testContext)
       return notFound;
     },
     delay() {},
-  }), /after 10 attempts/);
-  assert.equal(attempts, 10);
+  }), new RegExp(`after ${DEFAULT_VISIBILITY_ATTEMPTS} attempts`));
+  assert.equal(attempts, DEFAULT_VISIBILITY_ATTEMPTS);
 });
 
 test('npm stderr is never copied into registry errors', (testContext) => {
@@ -423,6 +426,30 @@ if (args[0] === 'view') {
       process.stdout.write(JSON.stringify(['0.0.1']));
       process.exit(0);
     }
+    if (process.env.FAKE_STAGED_VISIBLE_PKG && nameRef.includes('@')) {
+      if (nameRef.startsWith(process.env.FAKE_STAGED_VISIBLE_PKG + '@')) {
+        const stagedPath = process.env.FAKE_STAGED_VISIBLE_COUNT;
+        let count = 0;
+        try { count = Number(fs.readFileSync(stagedPath, 'utf8')); } catch {}
+        count++;
+        fs.writeFileSync(stagedPath, String(count));
+        if (count >= 3) {
+          process.stdout.write('"1.2.3"');
+          process.exit(0);
+        }
+        process.stdout.write(JSON.stringify({ error: { code: 'E404' } }));
+        process.exit(1);
+      }
+      const publishedPath = process.env.FAKE_PUBLISHED_PKGS;
+      if (publishedPath && fs.existsSync(publishedPath)) {
+        const pkgName = nameRef.slice(0, nameRef.lastIndexOf('@'));
+        const list = fs.readFileSync(publishedPath, 'utf8').split('\\n');
+        if (list.includes(pkgName)) {
+          process.stdout.write('"1.2.3"');
+          process.exit(0);
+        }
+      }
+    }
     if (process.env.FAKE_VISIBILITY_UNAVAILABLE === '1' && nameRef.includes('@')) {
       const exactPath = process.env.FAKE_VISIBILITY_COUNT;
       let count = 0;
@@ -448,6 +475,10 @@ if (args[0] === 'publish') {
     process.stderr.write('fake publish failure');
     process.exit(23);
   }
+  if (process.env.FAKE_STAGED_PUBLISH_PKG === pkgDir) {
+    process.stderr.write('npm error code E409\\nnpm error 409 Conflict - PUT https://registry.npmjs.org/@rhizome-mcp%2f' + pkgDir + ' - Cannot publish over previously staged version "1.2.3".\\n');
+    process.exit(1);
+  }
   if (process.env.FAKE_DRY_RUN_MUST_BE_PACK_ONLY === '1' && !args.includes('--dry-run')) {
     process.stderr.write('unexpected real publish');
     process.exit(24);
@@ -460,6 +491,10 @@ if (args[0] === 'publish') {
       const binName = pkgDir.startsWith('win32-') ? 'rhizome-mcp.exe' : 'rhizome-mcp';
       if (!fs.existsSync(path.join(process.cwd(), 'bin', binName))) process.exit(26);
     }
+  }
+  if (process.env.FAKE_PUBLISHED_PKGS) {
+    const pkgName = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')).name;
+    fs.appendFileSync(process.env.FAKE_PUBLISHED_PKGS, pkgName + '\\n');
   }
   process.exit(0);
 }
@@ -562,6 +597,8 @@ test('CLI real publish never reaches main if platform visibility remains unavail
     '--binaries-dir', binaries,
     '--tag', 'v1.2.3',
     '--npm-root', npmRoot,
+    '--visibility-attempts', '2',
+    '--visibility-delay-ms', '1',
   ], {
     encoding: 'utf8',
     env: {
@@ -600,4 +637,106 @@ test('CLI real publish never reaches main if a registry lookup fails', (testCont
   const calls = readFileSync(fake.logPath, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
   assert.ok(!calls.some((call) => call.args[0] === 'publish' &&
     call.cwd.endsWith('/rhizome-mcp')));
+});
+
+test('publishPackage treats E409 previously staged version idempotently only outside dry-run', (testContext) => {
+  assert.equal(isAlreadyStagedPublishOutput('', 'npm error code E409\nCannot publish over previously staged version "1.9.0".'), true);
+  assert.equal(isAlreadyStagedPublishOutput('', 'npm error code E409\nversion conflict'), false);
+
+  const state = fixture(testContext, notFound);
+  state.commands.publish = () => ({ ok: false, alreadyStaged: true });
+  const outcome = publishPackage(state.root, 'rhizome-mcp', '1.2.3', false, {}, state.commands);
+  assert.deepEqual(outcome, { name: 'rhizome-mcp', version: '1.2.3', published: false, staged: true });
+
+  assert.throws(
+    () => publishPackage(state.root, 'rhizome-mcp', '1.2.3', false, { dryRun: true }, state.commands),
+    /npm publish failed/,
+  );
+  state.commands.publish = () => ({ ok: false, alreadyStaged: false });
+  assert.throws(
+    () => publishPackage(state.root, 'rhizome-mcp', '1.2.3', false, {}, state.commands),
+    /npm publish failed/,
+  );
+});
+
+test('publishRelease waits for visibility of staged platform and main packages', (testContext) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'rhizome-publish-staged-test-'));
+  testContext.after(() => rmSync(root, { recursive: true, force: true }));
+  const names = [
+    '@rhizome-mcp/darwin-x64',
+    '@rhizome-mcp/darwin-arm64',
+    '@rhizome-mcp/linux-x64',
+    '@rhizome-mcp/linux-arm64',
+    '@rhizome-mcp/win32-x64',
+    '@rhizome-mcp/win32-arm64',
+  ];
+  const dirs = [...PLATFORM_DIRS];
+  dirs.forEach((dir, index) => {
+    mkdirSync(path.join(root, dir), { recursive: true });
+    writeFileSync(path.join(root, dir, 'package.json'), JSON.stringify({ name: names[index] }));
+  });
+  mkdirSync(path.join(root, 'rhizome-mcp'));
+  writeFileSync(path.join(root, 'rhizome-mcp', 'package.json'), JSON.stringify({
+    name: 'rhizome-mcp',
+    optionalDependencies: {},
+  }));
+
+  const waited = [];
+  const result = publishRelease(root, '1.2.3', false, {}, {
+    capture() {
+      return notFound;
+    },
+    publish(_cmd, _args, cwd) {
+      const base = path.basename(cwd);
+      if (base === 'darwin-x64' || base === 'rhizome-mcp') {
+        return { ok: false, alreadyStaged: true };
+      }
+      return { ok: true, alreadyStaged: false };
+    },
+    visibilityWait(name, version) {
+      waited.push(`${name}@${version}`);
+    },
+    env: {},
+  });
+  assert.equal(result.staged, true);
+  assert.deepEqual(waited, [
+    '@rhizome-mcp/darwin-x64@1.2.3',
+    '@rhizome-mcp/darwin-arm64@1.2.3',
+    '@rhizome-mcp/linux-x64@1.2.3',
+    '@rhizome-mcp/linux-arm64@1.2.3',
+    '@rhizome-mcp/win32-x64@1.2.3',
+    '@rhizome-mcp/win32-arm64@1.2.3',
+    'rhizome-mcp@1.2.3',
+  ]);
+});
+
+test('CLI real publish recovers from E409 staged platform package once visible', (testContext) => {
+  const npmRoot = makeNpmFixture(testContext);
+  const binaries = makeBinaries(testContext);
+  const fake = makeFakeNpm(testContext);
+  const stagedCountPath = path.join(fake.root, 'staged-count');
+  const publishedPkgsPath = path.join(fake.root, 'published-pkgs');
+  const result = spawnSync(process.execPath, [
+    PUBLISH_SCRIPT,
+    '--binaries-dir', binaries,
+    '--tag', 'v1.2.3',
+    '--npm-root', npmRoot,
+    '--visibility-attempts', '5',
+    '--visibility-delay-ms', '1',
+  ], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${fake.root}:${process.env.PATH}`,
+      FAKE_NPM_LOG: fake.logPath,
+      FAKE_STAGED_PUBLISH_PKG: 'darwin-x64',
+      FAKE_STAGED_VISIBLE_PKG: '@rhizome-mcp/darwin-x64',
+      FAKE_STAGED_VISIBLE_COUNT: stagedCountPath,
+      FAKE_PUBLISHED_PKGS: publishedPkgsPath,
+    },
+  });
+  assert.equal(result.status, 0, result.stderr + '\n' + result.stdout);
+  const calls = readFileSync(fake.logPath, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  assert.ok(calls.some((call) => call.args[0] === 'publish' && call.cwd.endsWith('/rhizome-mcp')));
+  assert.equal(Number(readFileSync(stagedCountPath, 'utf8')), 3);
 });

@@ -507,14 +507,14 @@ jobs:
           VERSION="${TAG#v}"
           URL="https://registry.npmjs.org/rhizome-mcp/${VERSION}"
 
-          for attempt in {1..12}; do
+          for attempt in {1..16}; do
             if curl -fsSL --connect-timeout 10 --max-time 30 \
               --retry 2 --retry-delay 2 --retry-all-errors "$URL" \
               | jq -e --arg version "$VERSION" '.version == $version' >/dev/null; then
               echo "rhizome-mcp@$VERSION is publicly visible on npm."
               exit 0
             fi
-            if [ "$attempt" -eq 12 ]; then
+            if [ "$attempt" -eq 16 ]; then
               break
             fi
             delay=$((attempt * 5))
