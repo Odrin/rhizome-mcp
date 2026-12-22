@@ -111,8 +111,7 @@ func (repository *SearchRepository) Search(ctx context.Context, command ports.Se
 		rows, err := query.QueryContext(ctx, statement, queryArgs...)
 		if err != nil {
 			if isFTSQueryError(err) {
-				return domain.NewError(domain.CodeInvalidArgument, "search query is invalid", false,
-					domain.Detail{Field: "query", Code: "INVALID_FTS_QUERY"})
+				return invalidFTSQueryError(input.Query, err)
 			}
 			return err
 		}
@@ -127,8 +126,7 @@ func (repository *SearchRepository) Search(ctx context.Context, command ports.Se
 		}
 		if err := rows.Err(); err != nil {
 			if isFTSQueryError(err) {
-				return domain.NewError(domain.CodeInvalidArgument, "search query is invalid", false,
-					domain.Detail{Field: "query", Code: "INVALID_FTS_QUERY"})
+				return invalidFTSQueryError(input.Query, err)
 			}
 			return searchCorrupt(err)
 		}
@@ -320,6 +318,30 @@ func scanChangeEvent(scanner scanner) (domain.IssueEvent, error) {
 	event.Payload = json.RawMessage(payload)
 	event.CreatedAt = parsed
 	return event, nil
+}
+
+func invalidFTSQueryError(query string, err error) error {
+	message := classifyFTSQueryError(query, err)
+	return domain.NewError(domain.CodeInvalidArgument, message, false,
+		domain.Detail{Field: "query", Code: "INVALID_FTS_QUERY", Message: message})
+}
+
+func classifyFTSQueryError(query string, err error) string {
+	lowerErr := strings.ToLower(err.Error())
+	trimmed := strings.TrimSpace(query)
+	switch {
+	case strings.Contains(lowerErr, "unterminated string"):
+		return `invalid FTS5 search query: unmatched double quote; close the quote or remove it (for example, "multi-project")`
+	case strings.Contains(lowerErr, "no such column:"):
+		if strings.ContainsAny(query, "-:") {
+			return `invalid FTS5 search query: hyphenated or colon-prefixed terms are parsed as FTS5 syntax; wrap literal terms in double quotes (for example, "ISSUE-123" or "multi-project")`
+		}
+		return `invalid FTS5 search query: unknown column filter; use title: or content:, or wrap literal terms in double quotes`
+	case strings.HasPrefix(trimmed, "*") || strings.Contains(trimmed, " *") || strings.Contains(lowerErr, `syntax error near "*"`):
+		return `invalid FTS5 search query: wildcard * must follow a search term (for example, lease*); wrap literal punctuation in double quotes`
+	default:
+		return `invalid FTS5 search query: check quotes, parentheses, and operators (AND, OR, NOT), or wrap literal terms with punctuation in double quotes (for example, "ISSUE-123")`
+	}
 }
 
 func isFTSQueryError(err error) bool {

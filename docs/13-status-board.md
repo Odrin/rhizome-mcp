@@ -24,11 +24,11 @@ Each surface independently renders the same board result. None carry backwards c
 All routes are GET/HEAD only. Any other HTTP method returns 405 Method Not Allowed with `Allow: GET, HEAD` header.
 
 - **`GET /`** — HTML board page (interactive, conditional `ETag` / `If-None-Match` refresh)
-- **`GET /search`** — HTML search page (issue search and snippet results)
+- **`GET /search`** — HTML search page (safe plain-text token quoting preserving `"quoted phrases"`, implicit multi-term AND matching, and direct `ISSUE-N`/ULID issue matching alongside FTS5 snippet results)
 - **`GET /issues/{id}`** — HTML issue-detail page (including attempts, activities, notes, and related issues)
 - **`GET /api/board`** — JSON board data (supports ETag / If-None-Match for conditional refresh)
 - **`GET /api/events`** — Server-Sent Events (`text/event-stream; charset=utf-8`) live-update stream (`HEAD /api/events` returns headers with `200 OK` and no body)
-- **`GET /api/search`** — JSON search results. Query parameters: `q` (required; omitting it returns 400), `entity_type`, `limit`, `cursor`, `snippet_length`, `include_archived`. Any other query parameter is rejected.
+- **`GET /api/search`** — JSON search results. Query parameters: `q` (required; omitting it returns 400), `entity_type`, `limit`, `cursor`, `snippet_length`, `include_archived`. Any other query parameter is rejected. Plain-text queries are safely token-quoted (preserving explicit `"quoted phrases"`) and multi-word queries match all terms in any order. Exact `ISSUE-N` (case-insensitive) or canonical issue ULID queries surface the matching issue directly alongside FTS5 matches while respecting `entity_type` and `include_archived` filters and avoiding duplicates. Invalid search requests return `400` with JSON `{"error": "..."}` containing an actionable message without leaking SQLite internals.
 - **`GET /api/issues/{id}`** — JSON issue detail (supports ETag / If-None-Match). The bare `/api/issues` path reaches the same handler but has no issue to resolve and returns 404.
 - Anything else — 404 Not Found
 

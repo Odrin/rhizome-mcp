@@ -232,13 +232,16 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 		writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), true)
 		return
 	}
-	page, err := boardService.Search(ctx, input)
+	page, err := executeBoardSearch(ctx, boardService, input)
 	if err != nil {
 		var domainErr *domain.Error
 		if errors.As(err, &domainErr) {
 			if domainErr.Code == domain.CodeInvalidArgument {
 				state.Invalid = true
-				state.StatusMessage = buildBoardSearchStatusMessage(state.Query, 0, false, true, false)
+				state.StatusMessage = strings.TrimSpace(domainErr.Message)
+				if state.StatusMessage == "" {
+					state.StatusMessage = buildBoardSearchStatusMessage(state.Query, 0, false, true, false)
+				}
 			} else {
 				state.Error = true
 				state.StatusMessage = buildBoardSearchStatusMessage(state.Query, 0, false, false, true)
@@ -284,12 +287,20 @@ func serveSearchAPI(w http.ResponseWriter, method string, boardService BoardHTTP
 		writeBoardHTTPResponse(w, http.StatusBadRequest, "application/json; charset=utf-8", []byte(`{"error":"invalid search request"}`), true)
 		return
 	}
-	page, err := boardService.Search(ctx, input)
+	page, err := executeBoardSearch(ctx, boardService, input)
 	if err != nil {
 		var domainErr *domain.Error
 		if errors.As(err, &domainErr) {
 			if domainErr.Code == domain.CodeInvalidArgument {
-				writeBoardHTTPResponse(w, http.StatusBadRequest, "application/json; charset=utf-8", []byte(`{"error":"invalid search request"}`), true)
+				message := strings.TrimSpace(domainErr.Message)
+				if message == "" {
+					message = "invalid search request"
+				}
+				payload, marshalErr := json.Marshal(map[string]string{"error": message})
+				if marshalErr != nil {
+					payload = []byte(`{"error":"invalid search request"}`)
+				}
+				writeBoardHTTPResponse(w, http.StatusBadRequest, "application/json; charset=utf-8", payload, true)
 				return
 			}
 		}

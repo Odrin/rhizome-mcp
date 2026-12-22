@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -369,13 +370,37 @@ func TestBoardHTTPHandlerSearchAPIMapsParamsAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("invalid fts error maps 400", func(t *testing.T) {
-		handler := NewBoardHTTPHandler(&stubBoardService{searchErr: domain.NewError(domain.CodeInvalidArgument, "invalid fts", false)})
+	t.Run("invalid fts error maps 400 with actionable message", func(t *testing.T) {
+		msg := `invalid FTS5 search query: hyphenated or colon-prefixed terms are parsed as FTS5 syntax; wrap literal terms in double quotes (for example, "ISSUE-123" or "multi-project")`
+		handler := NewBoardHTTPHandler(&stubBoardService{searchErr: domain.NewError(domain.CodeInvalidArgument, msg, false, domain.Detail{Field: "query", Code: "INVALID_FTS_QUERY", Message: msg})})
 		recorder := httptest.NewRecorder()
 		request := httptest.NewRequest(http.MethodGet, "/api/search?q=bad", nil)
 		handler.ServeHTTP(recorder, request)
 		if recorder.Code != http.StatusBadRequest {
 			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusBadRequest)
+		}
+		var payload struct {
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode error body: %v (body=%q)", err, recorder.Body.String())
+		}
+		if payload.Error != msg {
+			t.Fatalf("error = %q, want %q", payload.Error, msg)
+		}
+	})
+
+	t.Run("search page surfaces actionable invalid argument message", func(t *testing.T) {
+		msg := `invalid FTS5 search query: unmatched double quote; close the quote or remove it (for example, "multi-project")`
+		handler := NewBoardHTTPHandler(&stubBoardService{board: boardResultFixture(), searchErr: domain.NewError(domain.CodeInvalidArgument, msg, false)})
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodGet, "/search?q=bad", nil)
+		handler.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusOK)
+		}
+		if !strings.Contains(recorder.Body.String(), html.EscapeString(msg)) {
+			t.Fatalf("search page missing actionable message %q: %s", msg, recorder.Body.String())
 		}
 	})
 }
@@ -2177,4 +2202,276 @@ func TestBoardConditionalHTMLSingleSnapshotBudget(t *testing.T) {
 	if recExpired.Header().Get("ETag") == etagActive {
 		t.Fatalf("expected new ETag after clock-only expiry, got unchanged %q", etagActive)
 	}
+}
+
+func TestFormatBoardSearchQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "issue id", raw: "ISSUE-372", want: `"ISSUE-372"`},
+		{name: "hyphenated term", raw: "multi-project", want: `"multi-project"`},
+		{name: "file path", raw: "internal/adapters/cli/board_http.go", want: `"internal/adapters/cli/board_http.go"`},
+		{name: "version string", raw: "v1.7.0", want: `"v1.7.0"`},
+		{name: "multi word plain text", raw: "renewable lease handoff", want: `"renewable" "lease" "handoff"`},
+		{name: "quoted phrase preserved", raw: `"renewable lease" handoff`, want: `"renewable lease" "handoff"`},
+		{name: "escaped inner quote", raw: `"say ""hi""" world`, want: `"say ""hi""" "world"`},
+		{name: "unclosed quote closed safely", raw: `"multi-project router`, want: `"multi-project router"`},
+		{name: "empty quotes skipped", raw: `""   "   "`, want: ""},
+		{name: "boolean keywords treated literally", raw: "foo OR bar NOT baz", want: `"foo" "OR" "bar" "NOT" "baz"`},
+		{name: "colon term quoted", raw: "unknown:term", want: `"unknown:term"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatBoardSearchQuery(tc.raw); got != tc.want {
+				t.Fatalf("formatBoardSearchQuery(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBoardHTTPHandlerPlainTextAndDirectIssueSearchSQLite(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	source := clock.NewFakeClock(now)
+	dbPath := filepath.Join(t.TempDir(), "board-search.db")
+	db, err := sqlite.Open(ctx, dbPath, sqlite.Options{})
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close(ctx) })
+	if _, err := migrations.Migrate(ctx, db, source); err != nil {
+		t.Fatalf("migrations.Migrate: %v", err)
+	}
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO projects(id, next_issue_number, created_at, updated_at) VALUES (?, 1, ?, ?)`,
+			"01ARZ3NDEKTSV4RRFFQ69G5FAV", sqlite.FormatStorageTime(now), sqlite.FormatStorageTime(now))
+		return err
+	}); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+
+	generator, err := ids.NewGenerator(source, rand.Reader)
+	if err != nil {
+		t.Fatalf("ids.NewGenerator: %v", err)
+	}
+	issueRepo, err := sqlite.NewIssueRepository(db)
+	if err != nil {
+		t.Fatalf("NewIssueRepository: %v", err)
+	}
+	commentRepo, err := sqlite.NewCommentRepository(db)
+	if err != nil {
+		t.Fatalf("NewCommentRepository: %v", err)
+	}
+	searchRepo, err := sqlite.NewSearchRepository(db)
+	if err != nil {
+		t.Fatalf("NewSearchRepository: %v", err)
+	}
+	snapshotRepo, err := sqlite.NewBoardSnapshotRepository(db)
+	if err != nil {
+		t.Fatalf("NewBoardSnapshotRepository: %v", err)
+	}
+
+	issueService, err := application.NewIssueService(issueRepo, source, generator)
+	if err != nil {
+		t.Fatalf("NewIssueService: %v", err)
+	}
+	commentService, err := application.NewCommentService(commentRepo, source, generator)
+	if err != nil {
+		t.Fatalf("NewCommentService: %v", err)
+	}
+	searchService, err := application.NewSearchService(searchRepo)
+	if err != nil {
+		t.Fatalf("NewSearchService: %v", err)
+	}
+	boardService, err := application.NewBoardService(snapshotRepo, snapshotRepo, source)
+	if err != nil {
+		t.Fatalf("NewBoardService: %v", err)
+	}
+	issueDetailService, err := application.NewIssueDetailService(snapshotRepo, source)
+	if err != nil {
+		t.Fatalf("NewIssueDetailService: %v", err)
+	}
+
+	targetDesc := "Tracks multi-project router in internal/adapters/cli/board_http.go for v1.7.0 and ISSUE-1"
+	target, err := issueService.CreateIssue(ctx, domain.CreateIssueInput{
+		Type:        domain.TypeTask,
+		Title:       "ISSUE-1 renewable lease handoff",
+		Description: &targetDesc,
+		Status:      domain.StatusReady,
+	})
+	if err != nil {
+		t.Fatalf("CreateIssue(target): %v", err)
+	}
+	other, err := issueService.CreateIssue(ctx, domain.CreateIssueInput{
+		Type:   domain.TypeTask,
+		Title:  "Follow-up verification",
+		Status: domain.StatusOpen,
+	})
+	if err != nil {
+		t.Fatalf("CreateIssue(other): %v", err)
+	}
+	for _, content := range []string{
+		"first mention of " + target.DisplayID,
+		"second mention of " + target.DisplayID,
+		"third mention of " + target.DisplayID,
+	} {
+		if _, err := commentService.AddComment(ctx, domain.AddCommentInput{IssueID: other.ID, Content: content}); err != nil {
+			t.Fatalf("AddComment(%q): %v", content, err)
+		}
+	}
+	archivedIssue, err := issueService.CreateIssue(ctx, domain.CreateIssueInput{
+		Type:   domain.TypeTask,
+		Title:  "Archived lookup target",
+		Status: domain.StatusDone,
+	})
+	if err != nil {
+		t.Fatalf("CreateIssue(archived): %v", err)
+	}
+	currentArchived, err := issueService.GetIssue(ctx, archivedIssue.ID)
+	if err != nil {
+		t.Fatalf("GetIssue(archived): %v", err)
+	}
+	if _, err := issueService.ArchiveIssue(ctx, domain.ArchiveIssueInput{
+		IssueID:         archivedIssue.ID,
+		ExpectedVersion: currentArchived.Version,
+	}); err != nil {
+		t.Fatalf("ArchiveIssue: %v", err)
+	}
+
+	handler := NewBoardHTTPHandler(sqliteBackedBoardHTTPService{
+		boardService:       boardService,
+		issueDetailService: issueDetailService,
+		searchService:      searchService,
+	})
+
+	type searchPayload struct {
+		Results []struct {
+			EntityType string  `json:"entity_type"`
+			EntityID   string  `json:"entity_id"`
+			IssueID    *string `json:"issue_id"`
+			Title      string  `json:"title"`
+			Snippet    string  `json:"snippet"`
+		} `json:"results"`
+		NextCursor *string `json:"next_cursor"`
+		HasMore    bool    `json:"has_more"`
+	}
+	fetchSearch := func(path string) searchPayload {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200 (body=%q)", path, rec.Code, rec.Body.String())
+		}
+		var payload searchPayload
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return payload
+	}
+
+	t.Run("plain-text punctuated and multi-word queries succeed", func(t *testing.T) {
+		for _, tc := range []struct {
+			query     string
+			wantFound bool
+		}{
+			{query: "multi-project", wantFound: true},
+			{query: "internal/adapters/cli/board_http.go", wantFound: true},
+			{query: "v1.7.0", wantFound: true},
+			{query: `"renewable lease" handoff`, wantFound: true},
+			{query: `handoff "renewable lease"`, wantFound: true},
+			{query: "handoff renewable", wantFound: true},
+			{query: "---", wantFound: false},
+			{query: `""`, wantFound: false},
+		} {
+			payload := fetchSearch("/api/search?q=" + url.QueryEscape(tc.query))
+			if tc.wantFound && len(payload.Results) == 0 {
+				t.Fatalf("query %q returned 0 results, want match", tc.query)
+			}
+			if !tc.wantFound && len(payload.Results) != 0 {
+				t.Fatalf("query %q returned %d results, want 0", tc.query, len(payload.Results))
+			}
+		}
+	})
+
+	t.Run("direct ISSUE-N match works case-insensitively without duplicates", func(t *testing.T) {
+		for _, raw := range []string{target.DisplayID, strings.ToLower(target.DisplayID), "  " + target.DisplayID + "  "} {
+			payload := fetchSearch("/api/search?q=" + url.QueryEscape(raw))
+			if len(payload.Results) < 2 {
+				t.Fatalf("query %q results = %+v, want direct issue plus comments", raw, payload.Results)
+			}
+			first := payload.Results[0]
+			if first.EntityType != "issue" || first.EntityID != target.ID || first.IssueID == nil || *first.IssueID != target.DisplayID {
+				t.Fatalf("query %q first result = %+v, want direct %s", raw, first, target.DisplayID)
+			}
+			seen := 0
+			for _, item := range payload.Results {
+				if item.EntityType == "issue" && item.EntityID == target.ID {
+					seen++
+				}
+			}
+			if seen != 1 {
+				t.Fatalf("query %q duplicated target issue %d times: %+v", raw, seen, payload.Results)
+			}
+		}
+
+		pageRec := httptest.NewRecorder()
+		handler.ServeHTTP(pageRec, httptest.NewRequest(http.MethodGet, "/search?q="+url.QueryEscape(target.DisplayID), nil))
+		if pageRec.Code != http.StatusOK {
+			t.Fatalf("GET /search status = %d, want 200", pageRec.Code)
+		}
+		if !strings.Contains(pageRec.Body.String(), `href="/issues/`+target.DisplayID+`"`) {
+			t.Fatalf("GET /search missing direct issue link for %s", target.DisplayID)
+		}
+	})
+
+	t.Run("entity_type filter suppresses direct issue match", func(t *testing.T) {
+		payload := fetchSearch("/api/search?q=" + url.QueryEscape(target.DisplayID) + "&entity_type=comment")
+		if len(payload.Results) != 3 {
+			t.Fatalf("comment-filtered results = %d, want 3", len(payload.Results))
+		}
+		for _, item := range payload.Results {
+			if item.EntityType != "comment" {
+				t.Fatalf("unexpected entity_type %q in comment-filtered search", item.EntityType)
+			}
+		}
+	})
+
+	t.Run("include_archived governs direct issue lookup", func(t *testing.T) {
+		excluded := fetchSearch("/api/search?q=" + url.QueryEscape(archivedIssue.DisplayID))
+		if len(excluded.Results) != 0 {
+			t.Fatalf("archived direct lookup without flag = %+v, want empty", excluded.Results)
+		}
+		included := fetchSearch("/api/search?q=" + url.QueryEscape(archivedIssue.DisplayID) + "&include_archived=true")
+		if len(included.Results) != 1 || included.Results[0].EntityID != archivedIssue.ID || included.Results[0].IssueID == nil || *included.Results[0].IssueID != archivedIssue.DisplayID {
+			t.Fatalf("archived direct lookup with flag = %+v, want %s", included.Results, archivedIssue.DisplayID)
+		}
+	})
+
+	t.Run("pagination does not duplicate or skip items when direct match is prepended", func(t *testing.T) {
+		seen := make(map[string]int)
+		cursor := ""
+		for page := 0; page < 5; page++ {
+			path := "/api/search?q=" + url.QueryEscape(target.DisplayID) + "&limit=2"
+			if cursor != "" {
+				path += "&cursor=" + url.QueryEscape(cursor)
+			}
+			payload := fetchSearch(path)
+			for _, item := range payload.Results {
+				seen[item.EntityType+":"+item.EntityID]++
+			}
+			if !payload.HasMore || payload.NextCursor == nil {
+				break
+			}
+			cursor = *payload.NextCursor
+		}
+		if len(seen) != 4 {
+			t.Fatalf("paginated unique results = %d (%v), want 4 (target issue + 3 comments)", len(seen), seen)
+		}
+		for key, count := range seen {
+			if count != 1 {
+				t.Fatalf("paginated result %s appeared %d times, want 1", key, count)
+			}
+		}
+	})
 }

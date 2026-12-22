@@ -543,3 +543,119 @@ test("default window fetch is bound to window to avoid illegal invocation", asyn
   assert.equal(invoked, true);
   assert.match(results.textContent, /no results/i);
 });
+
+test("surfaces actionable 400 error messages while keeping 500 errors generic", async () => {
+  const harness = createHarness();
+  harness.context.window.__rhizomeBoardSearchTestHooks = {};
+  const scriptSource = extractBoardSearchScript();
+  const context = vm.createContext(harness.context);
+  vm.runInContext(scriptSource, context, { filename: "board_html.go" });
+  const Client = context.window.__rhizomeBoardSearchTestHooks?.BoardSearchClient;
+  assert.ok(Client);
+
+  const root = new FakeElement("div");
+  root.ownerDocument = harness.document;
+  const form = new FakeElement("form", { "data-board-search-form": "" });
+  const input = new FakeElement("input", { name: "search" });
+  const results = new FakeElement("div", { "data-board-search-results": "" });
+  const status = new FakeElement("div", { "data-board-search-status": "" });
+  form.ownerDocument = harness.document;
+  results.ownerDocument = harness.document;
+  status.ownerDocument = harness.document;
+  form.appendChild(input);
+  root.appendChild(form);
+  root.appendChild(results);
+  root.appendChild(status);
+  harness.document.children = [root];
+
+  const hint = 'invalid FTS5 search query: wrap literal terms in double quotes (for example, "ISSUE-123")';
+  harness.state.fetchResponses = [
+    { status: 400, ok: false, headers: { get: () => "application/json" }, json: async () => ({ error: hint }) },
+    { status: 500, ok: false, headers: { get: () => "application/json" }, json: async () => ({ error: "internal secret" }) },
+  ];
+
+  const client = new Client(root, {
+    fetch: harness.fetchImpl,
+    document: harness.document,
+    window: harness.context.window,
+    history: harness.history,
+  });
+
+  await client.runSearch("ISSUE-123", { append: false });
+  assert.equal(status.textContent, hint);
+  assert.equal(results.textContent, "");
+
+  await client.runSearch("boom", { append: false });
+  assert.equal(status.textContent, "Search error. Please try again.");
+  assert.equal(results.textContent, "");
+});
+
+test("renders direct ISSUE-N match link and deduplicates on load more", async () => {
+  const harness = createHarness();
+  harness.context.window.__rhizomeBoardSearchTestHooks = {};
+  const scriptSource = extractBoardSearchScript();
+  const context = vm.createContext(harness.context);
+  vm.runInContext(scriptSource, context, { filename: "board_html.go" });
+  const Client = context.window.__rhizomeBoardSearchTestHooks?.BoardSearchClient;
+  assert.ok(Client);
+
+  const root = new FakeElement("div");
+  root.ownerDocument = harness.document;
+  const form = new FakeElement("form", { "data-board-search-form": "" });
+  const input = new FakeElement("input", { name: "search" });
+  const results = new FakeElement("div", { "data-board-search-results": "" });
+  const status = new FakeElement("div", { "data-board-search-status": "" });
+  form.ownerDocument = harness.document;
+  results.ownerDocument = harness.document;
+  status.ownerDocument = harness.document;
+  form.appendChild(input);
+  root.appendChild(form);
+  root.appendChild(results);
+  root.appendChild(status);
+  harness.document.children = [root];
+
+  harness.state.fetchResponses = [
+    {
+      status: 200,
+      ok: true,
+      headers: { get: () => "application/json" },
+      json: async () => ({
+        results: [
+          { entity_type: "issue", entity_id: "01TARGET", issue_id: "ISSUE-372", title: "Target issue", snippet: "ISSUE-372 · ready", score: 0 },
+        ],
+        next_cursor: "c1",
+        has_more: true,
+      }),
+    },
+    {
+      status: 200,
+      ok: true,
+      headers: { get: () => "application/json" },
+      json: async () => ({
+        results: [
+          { entity_type: "issue", entity_id: "01TARGET", issue_id: "ISSUE-372", title: "Target issue", snippet: "duplicate", score: -1 },
+          { entity_type: "comment", entity_id: "01COMMENT", issue_id: "ISSUE-10", title: "Comment", snippet: "mentions [ISSUE-372]", score: -0.5 },
+        ],
+        next_cursor: null,
+        has_more: false,
+      }),
+    },
+  ];
+
+  const client = new Client(root, {
+    fetch: harness.fetchImpl,
+    document: harness.document,
+    window: harness.context.window,
+    history: harness.history,
+  });
+
+  await client.runSearch("ISSUE-372", { append: false });
+  const link = results.findDescendant((child) => child.tagName === "A");
+  assert.ok(link);
+  assert.equal(link.getAttribute("href"), "/issues/ISSUE-372");
+  assert.equal(link.textContent, "ISSUE-372");
+
+  await client.runSearch("ISSUE-372", { append: true, cursor: "c1" });
+  const items = results.querySelectorAll("[data-board-search-result]");
+  assert.equal(items.length, 2);
+});

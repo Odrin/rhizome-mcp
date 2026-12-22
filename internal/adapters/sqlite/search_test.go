@@ -215,6 +215,52 @@ func TestSearchClassifiesParserNoSuchColumnAsInvalidQuery(t *testing.T) {
 	}
 }
 
+func TestSearchReturnsActionableInvalidFTSQueryMessages(t *testing.T) {
+	service, db, _ := openIssueService(t)
+	ctx := context.Background()
+	if _, err := service.CreateIssue(ctx, domain.CreateIssueInput{Type: domain.TypeTask, Title: "renewable lease", Status: domain.StatusReady}); err != nil {
+		t.Fatalf("create issue: %v", err)
+	}
+	repository, err := sqlite.NewSearchRepository(db)
+	if err != nil {
+		t.Fatalf("NewSearchRepository() error = %v", err)
+	}
+	for _, tc := range []struct {
+		name     string
+		query    string
+		wantHint string
+	}{
+		{name: "hyphenated issue id", query: "ISSUE-372", wantHint: "double quotes"},
+		{name: "hyphenated token", query: "multi-project", wantHint: "double quotes"},
+		{name: "unknown column prefix", query: "unknown:term", wantHint: "double quotes"},
+		{name: "unmatched quote", query: `"unclosed`, wantHint: "quote"},
+		{name: "lone quote", query: `"`, wantHint: "quote"},
+		{name: "standalone wildcard", query: "*", wantHint: "wildcard *"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := repository.Search(ctx, portsSearch(domain.SearchInput{Query: tc.query, Limit: 10}))
+			var domainErr *domain.Error
+			if !errors.As(err, &domainErr) || domainErr.Code != domain.CodeInvalidArgument || len(domainErr.Details) != 1 || domainErr.Details[0].Code != "INVALID_FTS_QUERY" {
+				t.Fatalf("Search(%q) error = %v, want INVALID_FTS_QUERY", tc.query, err)
+			}
+			if domainErr.Retryable {
+				t.Fatalf("Search(%q) retryable = true, want false", tc.query)
+			}
+			if !strings.Contains(strings.ToLower(domainErr.Message), tc.wantHint) {
+				t.Fatalf("Search(%q) message = %q, want hint containing %q", tc.query, domainErr.Message, tc.wantHint)
+			}
+			if domainErr.Details[0].Message != domainErr.Message {
+				t.Fatalf("Search(%q) detail message = %q, want %q", tc.query, domainErr.Details[0].Message, domainErr.Message)
+			}
+			for _, forbidden := range []string{"sqlite", "no such column", "search_index", "fts5:"} {
+				if strings.Contains(strings.ToLower(domainErr.Message), forbidden) {
+					t.Fatalf("Search(%q) leaked internal detail %q in %q", tc.query, forbidden, domainErr.Message)
+				}
+			}
+		})
+	}
+}
+
 func TestSearchPageRenderingMatchesLegacyRankingAndSnippets(t *testing.T) {
 	service, db, now := openIssueService(t)
 	ctx := context.Background()

@@ -168,7 +168,21 @@
           return;
         }
         if (!response || !response.ok) {
-          this.renderErrorState();
+          let errorMessage = "";
+          if (response && response.status === 400 && response.json) {
+            try {
+              const errorPayload = await response.json();
+              if (errorPayload && typeof errorPayload.error === "string") {
+                errorMessage = errorPayload.error.trim();
+              }
+            } catch (parseError) {
+              errorMessage = "";
+            }
+            if (requestId !== this.requestId) {
+              return;
+            }
+          }
+          this.renderErrorState(errorMessage);
           return;
         }
         const payload = response.json ? await response.json() : null;
@@ -212,9 +226,9 @@
       this.setLoading(true);
     }
 
-    renderErrorState(){
+    renderErrorState(message){
       this.setLoading(false);
-      this.renderStatus("Search error. Please try again.");
+      this.renderStatus(message || "Search error. Please try again.");
       this.clearResultsContainer();
     }
 
