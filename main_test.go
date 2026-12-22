@@ -185,8 +185,15 @@ func TestSearchCommandReportsInvalidFTSQuery(t *testing.T) {
 
 	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "search", "multi-project"}, repoRoot, pathInputs); err == nil {
 		t.Fatal("expected invalid search query to fail")
-	} else if !strings.Contains(err.Error(), "search query is invalid") {
-		t.Fatalf("search command error = %v, want invalid FTS query", err)
+	} else {
+		message := err.Error()
+		lowerMessage := strings.ToLower(message)
+		if !strings.Contains(message, "invalid FTS5 search query") || !strings.Contains(lowerMessage, "double quotes") {
+			t.Fatalf("search command error = %v, want actionable invalid FTS5 search query hint", err)
+		}
+		if strings.Contains(lowerMessage, "no such column") || strings.Contains(lowerMessage, "sqlite") {
+			t.Fatalf("search command error leaked internal detail: %v", err)
+		}
 	}
 }
 
