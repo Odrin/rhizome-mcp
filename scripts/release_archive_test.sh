@@ -168,11 +168,11 @@ fi
 exec "$real_bsdtar" "\$@"
 EOF
 else
-  cat > "$tmp/winroot/System32/tar.exe" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
+  python3_bin=$(command -v python3) || fail "python3 is required for non-bsdtar zip fixture"
+  printf '#!/usr/bin/env bash\nset -euo pipefail\nPYTHON3_BIN=%q\n' "$python3_bin" > "$tmp/winroot/System32/tar.exe"
+  cat >> "$tmp/winroot/System32/tar.exe" <<'EOF'
 if [ "${1:-}" = "-tf" ]; then
-  python3 - "$2" <<'PY'
+  "$PYTHON3_BIN" - "$2" <<'PY'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1], "r") as zf:
     for name in zf.namelist():
@@ -181,7 +181,7 @@ PY
   exit 0
 fi
 if [ "${1:-}" = "-xf" ] && [ "${3:-}" = "-C" ] && [ "${5:-}" = "--" ]; then
-  python3 - "$2" "$4" "$6" <<'PY'
+  "$PYTHON3_BIN" - "$2" "$4" "$6" <<'PY'
 import os, sys, zipfile
 archive, dest, member = sys.argv[1], sys.argv[2], sys.argv[3]
 with zipfile.ZipFile(archive, "r") as zf:
