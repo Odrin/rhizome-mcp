@@ -1,0 +1,5 @@
+@media print {
+  .table-scroll, .graph {
+    overflow: visible;
+  }
+}

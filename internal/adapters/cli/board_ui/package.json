@@ -3,11 +3,21 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "typecheck": "vue-tsc --noEmit",
+    "build": "npm run typecheck && vite build && node scripts/assets.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.65.2",
-    "@types/node": "22.20.8"
+    "@types/node": "22.20.8",
+    "vite": "7.3.8",
+    "@vitejs/plugin-vue": "6.1.2",
+    "typescript": "5.9.3",
+    "vue-tsc": "3.4.4"
   },
-  "packageManager": "npm@11.21.3"
+  "packageManager": "npm@11.21.3",
+  "dependencies": {
+    "vue": "3.5.48",
+    "reka-ui": "2.12.0"
+  }
 }

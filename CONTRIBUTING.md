@@ -12,6 +12,15 @@ CGO_ENABLED=0 go build -o rhizome-mcp .
 
 No external dependencies, Docker, or services are required. The binary is self-contained and portable.
 
+To refresh the committed board UI assets, use the Node version in
+`internal/adapters/cli/board_ui/.nvmrc` and npm 11.21.3. Run these commands
+from the repository root.
+
+```bash
+npm --prefix internal/adapters/cli/board_ui ci
+npm --prefix internal/adapters/cli/board_ui run build
+```
+
 ## Test
 
 Run the full test suite:
