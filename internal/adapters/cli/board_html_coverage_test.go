@@ -104,9 +104,25 @@ func TestRenderBoardHTMLCoverage(t *testing.T) {
 				t.Fatalf("served board missing %q:\n%s", want, html)
 			}
 		}
-		for _, want := range []string{"<rect x=", "fill=\"#fecaca\"", "fill=\"#fde68a\"", "fill=\"#bbf7d0\"", "fill=\"#bfdbfe\"", "fill=\"#e2e8f0\""} {
-			if !strings.Contains(html, want) {
-				t.Fatalf("served board SVG missing %q:\n%s", want, html)
+		for _, node := range []struct {
+			status string
+			title  string
+			glyph  string
+		}{
+			{"blocked", "Blocked child", `d="m6 18 12-12"`},
+			{"review", "Review child", `d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"`},
+			{"done", "Done child", `d="m8 12 3 3 5-6"`},
+			{"in-progress", "In progress child", `d="M12 5.5a6.5 6.5 0 0 1 0 13Z"`},
+			{"open", "Open child", `stroke-dasharray="2 4.28"`},
+		} {
+			groupStart := `<g class="graph-status-` + node.status + `">`
+			_, rest, found := strings.Cut(html, groupStart)
+			if !found {
+				t.Fatalf("served board SVG missing node group %q", groupStart)
+			}
+			group, _, closed := strings.Cut(rest, "</g>")
+			if !closed || !strings.Contains(group, "<rect x=") || !strings.Contains(group, node.title) || !strings.Contains(group, node.glyph) {
+				t.Fatalf("served board SVG node %q missing rectangle, title, or glyph: %s", node.status, group)
 			}
 		}
 		if !strings.Contains(html, `<a href="/issues/ISSUE-100"`) {

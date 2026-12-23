@@ -7,6 +7,7 @@
 <style>{{.Style}}</style>
 </head>
 <body>
+{{template "themeControls" .}}
 <h1>{{.Title}}</h1>
 <p class="generated">Generated {{.GeneratedAt}}</p>
 {{template "boardStatusCountsSection" .}}

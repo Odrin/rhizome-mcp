@@ -4,9 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}}</title>
+{{template "themePrepaint" .}}
 <style>{{.Style}}</style>
 </head>
 <body>
+{{template "themeControls" .}}
+{{template "themeInit" .}}
 <main data-board-main data-board-endpoint="{{.BoardEndpoint}}" data-board-route="{{.BoardRoute}}">
 <p><a href="{{.ReturnHref}}">Return to board</a></p>
 <h1>{{.IssueHeading}}</h1>
@@ -62,7 +65,7 @@
 </section>{{end}}
 {{if .GraphSVG}}<section>
 <h2>Related graph</h2>
-{{.GraphSVG}}
+<div class="graph">{{.GraphSVG}}</div>
 </section>{{end}}
 <section>
 <h2>Reservations</h2>

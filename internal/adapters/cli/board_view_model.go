@@ -59,7 +59,7 @@ type boardSearchResultViewModel struct {
 }
 
 type boardStatusCountViewModel struct {
-	Status string
+	Status template.HTML
 	Count  int
 }
 
@@ -124,7 +124,7 @@ type issueDetailPageViewModel struct {
 	BoardRoute          string
 	ReturnHref          string
 	IssueHeading        string
-	StatusLine          string
+	StatusLine          template.HTML
 	Metadata            []issueDetailMetadataViewModel
 	Labels              []string
 	HasLabels           bool
@@ -221,6 +221,15 @@ type issueDetailActivityItemViewModel struct {
 	HasDate    bool
 }
 
+func boardStatusIcon(status domain.EffectiveStatus) string {
+	class, icon := boardGraphStatus(status)
+	return `<svg class="status-icon ` + class + `" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true">` + icon + `</svg>`
+}
+
+func boardStatusLabel(status domain.EffectiveStatus) template.HTML {
+	return template.HTML(boardStatusIcon(status) + ` ` + template.HTMLEscapeString(string(status)))
+}
+
 func newBoardCommonViewModel(result domain.BoardResult, includeIssueLinks bool) boardCommonViewModel {
 	mapping := issueDisplayIDMap(result.PlanningGraph.Nodes)
 	reviewMapping := boardIssueDisplayIDMapping(result)
@@ -245,7 +254,7 @@ func newBoardCommonViewModel(result domain.BoardResult, includeIssueLinks bool) 
 		ReviewRequestsTruncated:     result.Truncation.ReviewRequests,
 	}
 	for _, count := range result.StatusCounts {
-		vm.StatusCounts = append(vm.StatusCounts, boardStatusCountViewModel{Status: string(count.EffectiveStatus), Count: int(count.Count)})
+		vm.StatusCounts = append(vm.StatusCounts, boardStatusCountViewModel{Status: boardStatusLabel(count.EffectiveStatus), Count: int(count.Count)})
 	}
 	reservationsByAttempt := boardReservationsByAttempt(result.ActiveReservations)
 	gatesByAttempt := boardGatesByAttempt(result.AttemptGates)
@@ -367,7 +376,7 @@ func newIssueDetailPageViewModel(detail domain.IssueDetail) issueDetailPageViewM
 		BoardRoute:         "/issues/" + identifier,
 		ReturnHref:         "/",
 		IssueHeading:       detail.Issue.DisplayID,
-		StatusLine:         buildIssueStatusLine(detail),
+		StatusLine:         issueStatusLineHTML(detail),
 		Metadata:           []issueDetailMetadataViewModel{},
 		Labels:             make([]string, 0, len(detail.Issue.Labels)),
 		Description:        issueDetailTextSectionViewModel{Heading: "Description", EmptyMessage: "No description provided."},
@@ -528,8 +537,11 @@ func newIssueDetailGatesViewModel(summary domain.WorkContextGateSummary) issueDe
 	return vm
 }
 
-func buildIssueStatusLine(detail domain.IssueDetail) string {
-	return "Stored status: " + string(detail.Issue.Status) + " · Effective status: " + string(EffectiveStatusForIssue(detail)) + " · Type: " + string(detail.Issue.Type) + " · Priority: " + string(detail.Issue.Priority)
+func issueStatusLineHTML(detail domain.IssueDetail) template.HTML {
+	status := EffectiveStatusForIssue(detail)
+	prefix := "Stored status: " + string(detail.Issue.Status) + " · Effective status: " + string(status)
+	suffix := " · Type: " + string(detail.Issue.Type) + " · Priority: " + string(detail.Issue.Priority)
+	return template.HTML(template.HTMLEscapeString(prefix) + ` ` + boardStatusIcon(status) + template.HTMLEscapeString(suffix))
 }
 
 // boardReservationsByAttempt preserves reservation ordering within each group.
