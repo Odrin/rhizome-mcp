@@ -1,0 +1,13 @@
+{
+  "name": "rhizome-board-baseline",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2",
+    "@types/node": "22.20.8"
+  },
+  "packageManager": "npm@11.21.3"
+}
