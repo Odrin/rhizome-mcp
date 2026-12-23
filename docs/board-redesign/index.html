@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Rhizome · Board design</title>
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="board.css">
+</head>
+<body>
+<svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <symbol id="i-branch" viewBox="0 0 24 24"><path d="M6 3v12m12-6c0 6-12 1-12 8"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="19" r="3"/></symbol>
+    <symbol id="i-board" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="i-graph" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="6" rx="1.4"/><rect x="2" y="16" width="6" height="6" rx="1.4"/><rect x="16" y="16" width="6" height="6" rx="1.4"/><path d="M12 8v4m-7 4v-4h14v4"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15.2 15.2 5.2 5.2"/></symbol>
+    <symbol id="i-system" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></symbol>
+    <symbol id="i-light" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.6 1.6M20 4l-1.6 1.6M4 20l1.6-1.6m12.8 0L20 20"/></symbol>
+    <symbol id="i-dark" viewBox="0 0 24 24"><path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10Z"/></symbol>
+    <symbol id="i-open" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke-dasharray="2 4.28"/></symbol>
+    <symbol id="i-ready" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-running" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path fill="currentColor" stroke="none" d="M12 5.5a6.5 6.5 0 0 1 0 13Z"/></symbol>
+    <symbol id="i-blocked" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m6 18 12-12"/></symbol>
+    <symbol id="i-review" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-done" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+    <symbol id="i-cancelled" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m-6 0 6-6"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M20 12H4m7-7-7 7 7 7"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
+    <symbol id="i-person" viewBox="0 0 24 24"><circle cx="12" cy="7" r="4"/><path d="M4 21v-2c0-7 16-7 16 0v2"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M2 12h5l3-8 4 16 3-8h5"/></symbol>
+    <symbol id="i-comment" viewBox="0 0 24 24"><path d="M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H9l-6 4Z"/></symbol>
+    <symbol id="i-note" viewBox="0 0 24 24"><path d="M5 3h10l4 4v14H5ZM9 11h6m-6 5h4"/></symbol>
+    <symbol id="i-decision" viewBox="0 0 24 24"><path d="m12 2 10 10-10 10L2 12Z"/><path d="m8 12 3 3 5-6"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-fit" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></symbol>
+    <marker id="grey" markerWidth="7" markerHeight="7" refX="5" refY="3.5" orient="auto"><path d="M0 0 6 3.5 0 7Z" fill="var(--edge)"/></marker>
+    <marker id="red" markerWidth="7" markerHeight="7" refX="5" refY="3.5" orient="auto"><path d="M0 0 6 3.5 0 7Z" fill="var(--blocked)"/></marker>
+  </defs>
+</svg>
+<header>
+  <div class="wrap">
+    <a class="logo" href="#overview">
+      <svg width="32" height="34" viewBox="0 0 32 34" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+        <path d="M16 7v8m-11-5 8 7m14-7-8 7M16 22v9m-2-10-9 7m13-7 9 7M13 15H3m16 0h10"/>
+        <circle cx="16" cy="18" r="4" fill="var(--panel)"/>
+        <g stroke="var(--accent)"><circle cx="16" cy="4" r="2.6"/><circle cx="4" cy="8" r="2.5"/><circle cx="28" cy="8" r="2.5"/></g>
+      </svg>Rhizome
+    </a>
+    <nav aria-label="Board views">
+      <a href="#overview"><svg class="icon" aria-hidden="true"><use href="#i-board"/></svg>Overview</a>
+      <a href="#graph"><svg class="icon" aria-hidden="true"><use href="#i-graph"/></svg>Graph</a>
+      <a href="#search"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>Search</a>
+    </nav>
+    <span class="live">Live</span>
+    <div class="themes" role="radiogroup" aria-label="Appearance">
+      <label title="system"><input type="radio" name="theme" aria-label="system" id="system" checked><svg class="icon" aria-hidden="true"><use href="#i-system"/></svg></label>
+      <label title="light"><input type="radio" name="theme" aria-label="light" id="light"><svg class="icon" aria-hidden="true"><use href="#i-light"/></svg></label>
+      <label title="dark"><input type="radio" name="theme" aria-label="dark" id="dark"><svg class="icon" aria-hidden="true"><use href="#i-dark"/></svg></label>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+<section id="overview">
+  <div class="heading"><h1>Status board</h1><span class="hint"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>Updated 10:24:08 UTC</span></div>
+  <div class="metrics panel">
+    <div><span><svg class="icon open" aria-hidden="true"><use href="#i-open"/></svg>Open</span><strong>1</strong></div>
+    <div><span><svg class="icon ready" aria-hidden="true"><use href="#i-ready"/></svg>Ready</span><strong>2</strong></div>
+    <div><span><svg class="icon running" aria-hidden="true"><use href="#i-running"/></svg>In progress</span><strong>2</strong></div>
+    <div><span><svg class="icon blocked" aria-hidden="true"><use href="#i-blocked"/></svg>Blocked</span><strong>1</strong></div>
+    <div><span><svg class="icon review" aria-hidden="true"><use href="#i-review"/></svg>In review</span><strong>2</strong></div>
+    <div><span><svg class="icon done" aria-hidden="true"><use href="#i-done"/></svg>Done</span><strong>18</strong></div>
+    <div><span><svg class="icon cancelled" aria-hidden="true"><use href="#i-cancelled"/></svg>Cancelled</span><strong>0</strong></div>
+  </div>
+  <div class="columns">
+    <div class="stack">
+      <article class="panel attempts">
+        <h2><svg class="icon running" aria-hidden="true"><use href="#i-running"/></svg>Active attempts<small>2</small></h2>
+        <div class="attempt captions"><span>Issue</span><span>Session</span><span>Gates</span><span>Lease left</span></div>
+        <div class="attempt">
+          <div><a href="#issue" class="name"><code>ISSUE-2</code> Add payment provider abstraction</a><span class="resource"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg>internal/payments</span></div>
+          <span>codex-01</span><span class="gate"><svg class="icon running" aria-hidden="true"><use href="#i-running"/></svg>1/2</span><span class="lease">11m 32s</span>
+        </div>
+        <div class="attempt">
+          <div><span class="name"><code>ISSUE-6</code> Fix rounding error in refunds</span></div>
+          <span>claude-02</span><span class="gate"><svg class="icon done" aria-hidden="true"><use href="#i-done"/></svg>2/2</span><span class="lease">08m 14s</span>
+        </div>
+      </article>
+      <article class="panel">
+        <h2><svg class="icon blocked" aria-hidden="true"><use href="#i-blocked"/></svg>Blocked issues<small>2</small></h2>
+        <div class="row"><div><span class="name"><code>ISSUE-4</code> Migrate invoices table</span><p>Waiting for the maintenance window.</p></div><span class="tag blocked">Manual</span></div>
+        <div class="row"><div><span class="name"><code>ISSUE-3</code> Rate-limit webhook retries</span><p>Blocked by <a href="#issue">ISSUE-2</a> · Provider abstraction</p></div><span class="tag ready">Dependency</span></div>
+      </article>
+      <article class="panel">
+        <h2><svg class="icon review" aria-hidden="true"><use href="#i-review"/></svg>Review requests<small>2</small></h2>
+        <div class="row"><span class="name"><code>ISSUE-7</code> Validate signed payment events</span><span class="hint">v4 · 12 min ago</span></div>
+        <div class="row"><span class="name"><code>ISSUE-8</code> Add billing fixtures</span><span class="hint">v2 · 38 min ago</span></div>
+      </article>
+    </div>
+    <article class="panel preview">
+      <h2><svg class="icon graph" aria-hidden="true"><use href="#i-graph"/></svg>Planning graph</h2>
+      <div class="dots">
+        <div class="tree">
+          <svg class="wires" viewBox="0 0 400 340" preserveAspectRatio="none" aria-hidden="true"><path d="M200 75V90Q200 104 185 104H119Q100 104 100 124V139" marker-end="url(#grey)" class=""/><path d="M200 75V90Q200 104 215 104H281Q300 104 300 124V139" marker-end="url(#grey)" class=""/><path d="M100 207V260" marker-end="url(#red)" class="block"/></svg>
+          <div class="node open" style="--x:50%;--y:12px"><div><svg class="icon open" aria-hidden="true"><use href="#i-open"/></svg><code>ISSUE-1</code></div><b>Payments v2</b></div> <a href="#issue" class="node running" style="--x:25%;--y:140px"><div><svg class="icon running" aria-hidden="true"><use href="#i-running"/></svg><code>ISSUE-2</code></div><b>Provider abstraction</b></a> <div class="node blocked" style="--x:75%;--y:140px"><div><svg class="icon blocked" aria-hidden="true"><use href="#i-blocked"/></svg><code>ISSUE-4</code></div><b>Invoice migration</b></div> <div class="node ready" style="--x:25%;--y:261px"><div><svg class="icon ready" aria-hidden="true"><use href="#i-ready"/></svg><code>ISSUE-3</code></div><b>Webhook retries</b></div>
+        </div>
+      </div>
+      <div class="legend"><span><em></em>Parent → child</span><span><em></em>Blocks</span></div>
+      <div class="numbers">
+        <span>Nodes shown<b>4 of 8</b></span>
+        <span>Entry points<b>3</b></span>
+        <span>Blocking issues<b>1</b></span>
+      </div>
+      <a class="cta" href="#graph">Open graph <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+    </article>
+  </div>
+</section>
+<section id="graph">
+  <div class="heading"><h1>Planning graph</h1><span class="hint">8 nodes · 6 edges · 3 entry points</span></div>
+  <article class="panel graphbox">
+    <div class="toolbar">
+      <div class="legend"><span><em></em>Parent → child</span><span><em></em>Blocks</span></div>
+      <span class="hint"><svg class="icon" aria-hidden="true"><use href="#i-minus"/></svg>100% <svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg> <svg class="icon" aria-hidden="true"><use href="#i-fit"/></svg></span>
+    </div>
+    <div class="dots scroll" tabindex="0" aria-label="Scrollable planning graph">
+      <div class="map">
+        <svg class="wires" viewBox="0 0 960 536" preserveAspectRatio="none" aria-hidden="true"><path d="M255 266H280Q300 266 300 246V70Q300 50 320 50H382" marker-end="url(#grey)" class=""/><path d="M255 266H280Q300 266 300 246V178Q300 158 320 158H382" marker-end="url(#grey)" class=""/><path d="M255 266H382" marker-end="url(#grey)" class=""/><path d="M255 266H280Q300 266 300 286V354Q300 374 320 374H382" marker-end="url(#grey)" class=""/><path d="M255 266H280Q300 266 300 286V462Q300 482 320 482H382" marker-end="url(#grey)" class=""/><path d="M572 158H704" marker-end="url(#red)" class="block"/></svg>
+        <div class="node open" style="--x:17%;--y:233px"><div><svg class="icon open" aria-hidden="true"><use href="#i-open"/></svg><code>ISSUE-1</code></div><b>Payments v2</b></div>
+        <div class="node ready" style="--x:50%;--y:17px"><div><svg class="icon ready" aria-hidden="true"><use href="#i-ready"/></svg><code>ISSUE-5</code></div><b>API docs</b></div>
+        <a href="#issue" class="node running" style="--x:50%;--y:125px"><div><svg class="icon running" aria-hidden="true"><use href="#i-running"/></svg><code>ISSUE-2</code></div><b>Provider abstraction</b></a>
+        <div class="node blocked" style="--x:50%;--y:233px"><div><svg class="icon blocked" aria-hidden="true"><use href="#i-blocked"/></svg><code>ISSUE-4</code></div><b>Invoice migration</b></div>
+        <div class="node review" style="--x:50%;--y:341px"><div><svg class="icon review" aria-hidden="true"><use href="#i-review"/></svg><code>ISSUE-7</code></div><b>Signed events</b></div>
+        <div class="node review" style="--x:50%;--y:449px"><div><svg class="icon review" aria-hidden="true"><use href="#i-review"/></svg><code>ISSUE-8</code></div><b>Billing fixtures</b></div>
+        <div class="node ready" style="--x:83%;--y:125px"><div><svg class="icon ready" aria-hidden="true"><use href="#i-ready"/></svg><code>ISSUE-3</code></div><b>Webhook retries</b></div>
+        <div class="node running" style="--x:83%;--y:341px"><div><svg class="icon running" aria-hidden="true"><use href="#i-running"/></svg><code>ISSUE-6</code></div><b>Refund rounding</b></div>
+      </div>
+    </div>
+    <div class="key"><span class="label open"><svg class="icon open" aria-hidden="true"><use href="#i-open"/></svg>Open</span><span class="label ready"><svg class="icon ready" aria-hidden="true"><use href="#i-ready"/></svg>Ready</span><span class="label running"><svg class="icon running" aria-hidden="true"><use href="#i-running"/></svg>In progress</span><span class="label blocked"><svg class="icon blocked" aria-hidden="true"><use href="#i-blocked"/></svg>Blocked</span><span class="label review"><svg class="icon review" aria-hidden="true"><use href="#i-review"/></svg>In review</span></div>
+  </article>
+  <div class="row panel"><b>Mermaid source</b><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg></div>
+</section>
+<section id="search">
+  <div class="heading"><h1>Search</h1></div>
+  <div class="searchbox panel"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>payment<span class="hint">Include archived <span class="switch"></span></span></div>
+  <div class="filters"><b>All</b><span>Issues</span><span>Comments</span><span>Decisions</span><span>Reviews</span><span>Attempt notes</span></div>
+  <article class="panel results">
+    <h2><svg class="icon search" aria-hidden="true"><use href="#i-search"/></svg>Results<small>5</small></h2>
+    <div class="result"><svg class="icon running" aria-hidden="true"><use href="#i-running"/></svg><div><div class="hint">Issue · <code>ISSUE-2</code></div><b>Add payment provider abstraction</b><p>Use one interface for <mark>payment</mark> authorization, capture and refunds.</p></div><a aria-label="View ISSUE-2" href="#issue"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></div>
+    <div class="result"><svg class="icon decision" aria-hidden="true"><use href="#i-decision"/></svg><div><div class="hint">Decision · <code>ISSUE-2</code></div><b>Keep gateway adapters independent</b><p>Each <mark>payment</mark> provider owns its timeout and retry policy.</p></div><a aria-label="View ISSUE-2" href="#issue"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></div>
+    <div class="result"><svg class="icon comment" aria-hidden="true"><use href="#i-comment"/></svg><div><div class="hint">Comment · <code>ISSUE-3</code></div><b>Clarify webhook retry limits</b><p>Can the <mark>payment</mark> gateway send the same event more than once?</p></div></div>
+    <div class="result"><svg class="icon review" aria-hidden="true"><use href="#i-review"/></svg><div><div class="hint">Review · <code>ISSUE-7</code></div><b>Validate signed payment events</b><p>Verify the signature before handling a <mark>payment</mark> event.</p></div></div>
+    <div class="result"><svg class="icon note" aria-hidden="true"><use href="#i-note"/></svg><div><div class="hint">Attempt note · <code>ISSUE-6</code></div><b>Refund rounding tests</b><p>Added a fixture for a partial <mark>payment</mark> in a zero-decimal currency.</p></div></div>
+  </article>
+</section>
+<section id="issue">
+  <a class="hint" href="#overview"><svg class="icon" aria-hidden="true"><use href="#i-back"/></svg>Overview</a>
+  <div class="crumb"><span>Payments v2</span><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg><code>ISSUE-2</code></div>
+  <div class="heading"><h1>Add payment provider abstraction</h1><span class="label running"><svg class="icon running" aria-hidden="true"><use href="#i-running"/></svg>In progress</span></div>
+  <div class="columns">
+    <div class="stack">
+      <article class="panel prose">
+        <h2>Description</h2>
+        <p>Introduce a common interface for payment authorization, capture and refunds. Keep gateway-specific logic inside each provider.</p>
+        <h2>Acceptance criteria</h2>
+        <ul><li>Existing checkout flows use the new interface.</li><li>Contract tests cover successful payments and declined cards.</li></ul>
+      </article>
+      <article class="panel">
+        <h2><svg class="icon running" aria-hidden="true"><use href="#i-running"/></svg>Workflow gates<small>1/2</small></h2>
+        <div class="row"><div><b>provider-contract</b><p>Missing test evidence. Attach the contract test report before completion.</p></div><span class="tag running">Unmet</span></div>
+      </article>
+      <article class="panel">
+        <h2><svg class="icon activity" aria-hidden="true"><use href="#i-activity"/></svg>Recent activity</h2>
+        <div class="row">Reserved internal/payments<span class="hint">10:21 UTC</span></div>
+        <div class="row">codex-01 started work<span class="hint">10:20 UTC</span></div>
+        <div class="row">Linked webhook retries<span class="hint">10:02 UTC</span></div>
+      </article>
+    </div>
+    <div class="stack">
+      <article class="panel">
+        <h2>Properties</h2>
+        <dl><dt>Type</dt><dd>Task</dd><dt>Priority</dt><dd>High</dd><dt>Stored status</dt><dd><span class="label ready"><svg class="icon ready" aria-hidden="true"><use href="#i-ready"/></svg>Ready</span></dd><dt>Version</dt><dd>v3</dd><dt>Labels</dt><dd>payments, api</dd></dl>
+      </article>
+      <article class="panel">
+        <h2><svg class="icon running" aria-hidden="true"><use href="#i-running"/></svg>Active attempt</h2>
+        <dl><dt>Session</dt><dd>codex-01</dd><dt>Lease left</dt><dd>11m 32s</dd><dt>Reservation</dt><dd><code>internal/payments</code></dd></dl>
+      </article>
+      <article class="panel">
+        <h2><svg class="icon graph" aria-hidden="true"><use href="#i-graph"/></svg>Dependencies</h2>
+        <div class="row"><div><span class="hint">Blocks</span><span class="name"><code>ISSUE-3</code> Rate-limit webhook retries</span></div><a href="#graph" aria-label="View graph"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></div>
+      </article>
+    </div>
+  </div>
+</section>
+<section id="system-sheet">
+  <div class="heading"><h1>Design system</h1><span class="hint">Rhizome · Board</span></div>
+  <div class="stack">
+    <article class="panel">
+      <h2>Surfaces &amp; text</h2>
+      <div class="swatches"><div><div style="background:var(--canvas)"></div><code>--canvas</code></div><div><div style="background:var(--panel)"></div><code>--panel</code></div><div><div style="background:var(--subtle)"></div><code>--subtle</code></div><div><div style="background:var(--line)"></div><code>--line</code></div><div><div style="background:var(--ink)"></div><code>--ink</code></div><div><div style="background:var(--muted)"></div><code>--muted</code></div><div><div style="background:var(--accent)"></div><code>--accent</code></div><div><div style="background:var(--focus)"></div><code>--focus</code></div></div>
+    </article>
+    <article class="panel">
+      <h2>Issue states</h2>
+      <div class="key"><span class="label open"><svg class="icon open" aria-hidden="true"><use href="#i-open"/></svg>Open</span><span class="label ready"><svg class="icon ready" aria-hidden="true"><use href="#i-ready"/></svg>Ready</span><span class="label running"><svg class="icon running" aria-hidden="true"><use href="#i-running"/></svg>In progress</span><span class="label blocked"><svg class="icon blocked" aria-hidden="true"><use href="#i-blocked"/></svg>Blocked</span><span class="label review"><svg class="icon review" aria-hidden="true"><use href="#i-review"/></svg>In review</span><span class="label done"><svg class="icon done" aria-hidden="true"><use href="#i-done"/></svg>Done</span><span class="label cancelled"><svg class="icon cancelled" aria-hidden="true"><use href="#i-cancelled"/></svg>Cancelled</span></div>
+    </article>
+    <div class="columns">
+      <article class="panel">
+        <h2>Typography</h2>
+        <div class="row"><span class="headline">Status board</span><code>28/36</code></div>
+        <div class="row"><span class="sectionname">Active attempts</span><code>16/22</code></div>
+        <div class="row">Add payment provider abstraction<code>14/21</code></div>
+        <div class="row"><span class="hint">Updated 10:24 UTC</span><code>12/18</code></div>
+        <div class="row"><code>ISSUE-2</code><code>12/18 mono</code></div>
+      </article>
+      <div class="stack">
+        <article class="panel">
+          <h2>Spacing · px</h2>
+          <div class="ruler"><span><em style="height:var(--s1)"></em>4</span><span><em style="height:var(--s2)"></em>8</span><span><em style="height:var(--s3)"></em>12</span><span><em style="height:var(--s4)"></em>16</span><span><em style="height:var(--s5)"></em>20</span><span><em style="height:var(--s6)"></em>24</span><span><em style="height:var(--s8)"></em>32</span></div>
+        </article>
+        <article class="panel">
+          <h2>Components</h2>
+          <div class="key"><a class="cta" href="#graph">Open graph <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a><span class="tag blocked">Manual</span><span class="live">Live</span></div>
+        </article>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+<footer class="wrap"><span>Rhizome MCP · Design preview</span><a href="#issue">Issue detail</a><a href="#system-sheet">Design system</a></footer>
+</body>
+</html>
