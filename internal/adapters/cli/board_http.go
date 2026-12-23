@@ -341,12 +341,11 @@ func serveIssueDetailAPI(w http.ResponseWriter, method string, boardService Boar
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return
 	}
-	payload, err := json.Marshal(result)
+	payload, etag, err := issueDetailJSON(result)
 	if err != nil {
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "application/json; charset=utf-8", []byte(`{"error":"internal server error"}`), true)
 		return
 	}
-	etag := semanticETag(payload)
 	if etagMatches(ifNoneMatch, etag) {
 		w.Header().Set("ETag", etag)
 		writeBoardHTTPResponse(w, http.StatusNotModified, "application/json; charset=utf-8", nil, false)
@@ -358,6 +357,19 @@ func serveIssueDetailAPI(w http.ResponseWriter, method string, boardService Boar
 		return
 	}
 	writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", payload, true)
+}
+
+type issueDetailResponse struct {
+	domain.IssueDetail
+	EffectiveStatus string `json:"effective_status"`
+}
+
+func issueDetailJSON(detail domain.IssueDetail) ([]byte, string, error) {
+	payload, err := json.Marshal(issueDetailResponse{IssueDetail: detail, EffectiveStatus: string(domain.ResolveIssueDetailEffectiveStatus(detail))})
+	if err != nil {
+		return nil, "", err
+	}
+	return payload, semanticETag(payload), nil
 }
 
 func parseIssueDetailRoute(path string) (string, int, error) {
@@ -470,8 +482,11 @@ func boardSearchResponseFromDomain(page domain.SearchPage) map[string]any {
 			"snippet":     item.Snippet,
 			"score":       item.Score,
 		}
-		if item.IssueID != nil {
+		if item.IssueID != nil && !item.IssueOwnerMissing {
 			result["issue_id"] = *item.IssueID
+		}
+		if item.IssueID != nil && !item.IssueOwnerMissing && item.IssueDisplayID != "" {
+			result["issue_display_id"] = item.IssueDisplayID
 		}
 		results[index] = result
 	}
@@ -511,7 +526,7 @@ func serveBoardAPI(w http.ResponseWriter, method string, boardService BoardHTTPS
 }
 
 func semanticBoardETag(result domain.BoardResult) string {
-	payload := boardETagPayload{StatusCounts: make([]boardETagStatusCount, len(result.StatusCounts)), ActiveAttempts: make([]boardETagActiveAttempt, len(result.ActiveAttempts)), AttemptGates: boardAttemptGatesFromDomain(result.AttemptGates), ActiveReservations: make([]boardETagReservation, len(result.ActiveReservations)), BlockedIssues: make([]IssueSummary, len(result.BlockedIssues)), ReviewRequests: make([]boardETagReviewRequest, len(result.ReviewRequests)), PlanningGraph: boardETagGraph{Nodes: make([]IssueSummary, len(result.PlanningGraph.Nodes)), Edges: result.PlanningGraph.Edges, EntryPoints: result.PlanningGraph.EntryPoints, BlockingNodes: result.PlanningGraph.BlockingNodes, Summary: result.PlanningGraph.Summary, Truncated: result.PlanningGraph.Truncated, RetainedNodeCount: len(result.PlanningGraph.Nodes)}, Truncation: BoardTruncation{BlockedIssues: result.Truncation.BlockedIssues, ActiveAttempts: result.Truncation.ActiveAttempts, ActiveReservations: result.Truncation.ActiveReservations, ReviewRequests: result.Truncation.ReviewRequests}}
+	payload := boardETagPayload{StatusCounts: make([]boardETagStatusCount, len(result.StatusCounts)), ActiveAttempts: make([]boardETagActiveAttempt, len(result.ActiveAttempts)), AttemptGates: boardAttemptGatesFromDomain(result.AttemptGates), ActiveReservations: make([]boardETagReservation, len(result.ActiveReservations)), BlockedIssues: make([]IssueSummary, len(result.BlockedIssues)), ReviewRequests: make([]boardETagReviewRequest, len(result.ReviewRequests)), PlanningGraph: boardETagGraph{Nodes: make([]IssueSummary, len(result.PlanningGraph.Nodes)), Edges: result.PlanningGraph.Edges, EntryPoints: result.PlanningGraph.EntryPoints, BlockingNodes: result.PlanningGraph.BlockingNodes, Summary: result.PlanningGraph.Summary, Truncated: result.PlanningGraph.Truncated, RetainedNodeCount: len(result.PlanningGraph.Nodes), TruncationReason: boardTruncationReason(result.PlanningGraph.TruncationReason)}, Truncation: BoardTruncation{BlockedIssues: result.Truncation.BlockedIssues, ActiveAttempts: result.Truncation.ActiveAttempts, ActiveReservations: result.Truncation.ActiveReservations, ReviewRequests: result.Truncation.ReviewRequests}}
 	for index, item := range result.StatusCounts {
 		payload.StatusCounts[index] = boardETagStatusCount{EffectiveStatus: string(item.EffectiveStatus), Count: item.Count}
 	}
@@ -536,7 +551,7 @@ func semanticBoardETag(result domain.BoardResult) string {
 		payload.BlockedIssues[index] = issueFromDomainProjection(item)
 	}
 	for index, item := range result.ReviewRequests {
-		payload.ReviewRequests[index] = boardETagReviewRequest{ID: item.ID, IssueID: item.IssueID, IssueDisplayID: issueDisplayIDs[item.IssueID], Status: string(item.Status), TargetIssueVersion: item.TargetIssueVersion, CreatedAt: item.CreatedAt.UTC()}
+		payload.ReviewRequests[index] = boardETagReviewRequest{ID: item.ID, IssueID: item.IssueID, IssueDisplayID: issueDisplayIDs[item.IssueID], IssueTitle: result.IssueTitles[item.IssueID], Status: string(item.Status), TargetIssueVersion: item.TargetIssueVersion, CreatedAt: item.CreatedAt.UTC()}
 	}
 	for index, item := range result.PlanningGraph.Nodes {
 		payload.PlanningGraph.Nodes[index] = issueFromDomainProjection(item)
@@ -649,6 +664,7 @@ type boardETagActiveAttempt struct {
 }
 
 type boardETagReviewRequest struct {
+	IssueTitle         string    `json:"issue_title,omitempty"`
 	ID                 string    `json:"id"`
 	IssueID            string    `json:"issue_id"`
 	IssueDisplayID     string    `json:"issue_display_id"`
@@ -658,6 +674,7 @@ type boardETagReviewRequest struct {
 }
 
 type boardETagGraph struct {
+	TruncationReason  *string             `json:"truncation_reason,omitempty"`
 	Nodes             []IssueSummary      `json:"nodes"`
 	Edges             []domain.GraphEdge  `json:"edges"`
 	EntryPoints       []string            `json:"entry_points"`

@@ -134,7 +134,7 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 		if err != nil {
 			return err
 		}
-		issueDisplayIDs, err := loadBoardIssueDisplayIDs(ctx, query, reviewRequests, activeReservations)
+		issueDisplayIDs, issueTitles, err := loadBoardIssueDisplayIDs(ctx, query, reviewRequests, activeReservations)
 		if err != nil {
 			return err
 		}
@@ -154,6 +154,7 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 			ReviewRequests:     reviewRequests,
 			PlanningGraph:      planningGraph,
 			IssueDisplayIDs:    issueDisplayIDs,
+			IssueTitles:        issueTitles,
 			Truncation: domain.BoardTruncation{
 				BlockedIssues:      hasMoreBlocked,
 				ActiveAttempts:     activeAttempts.HasMore,
@@ -567,8 +568,9 @@ func loadOpenReviewRequestsSnapshot(ctx context.Context, query Queryer, limit in
 	return items, hasMore, nil
 }
 
-func loadBoardIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests []domain.ReviewRequest, reservations []domain.Reservation) (map[string]string, error) {
+func loadBoardIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests []domain.ReviewRequest, reservations []domain.Reservation) (map[string]string, map[string]string, error) {
 	mapping := make(map[string]string)
+	titles := make(map[string]string)
 	issueIDs := make([]string, 0, len(reviewRequests)+len(reservations))
 	seen := make(map[string]struct{}, cap(issueIDs))
 	addIssue := func(id string) {
@@ -584,7 +586,7 @@ func loadBoardIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests
 		addIssue(reservation.IssueID)
 	}
 	if len(issueIDs) == 0 {
-		return mapping, nil
+		return mapping, titles, nil
 	}
 
 	args := make([]any, len(issueIDs))
@@ -593,30 +595,31 @@ func loadBoardIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests
 	}
 	rows, err := query.QueryContext(
 		ctx,
-		`SELECT id, sequence_no FROM issues WHERE id IN (`+graphPlaceholders(len(issueIDs))+`)`,
+		`SELECT id, sequence_no, title FROM issues WHERE id IN (`+graphPlaceholders(len(issueIDs))+`)`,
 		args...,
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 
 	for rows.Next() {
-		var issueID string
+		var issueID, title string
 		var sequenceNo int64
-		if err := rows.Scan(&issueID, &sequenceNo); err != nil {
-			return nil, err
+		if err := rows.Scan(&issueID, &sequenceNo, &title); err != nil {
+			return nil, nil, err
 		}
 		identifier, err := domain.ParseIssueIdentifier(fmt.Sprintf("ISSUE-%d", sequenceNo))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		mapping[issueID] = identifier.Value
+		titles[issueID] = title
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return mapping, nil
+	return mapping, titles, nil
 }
 
 func loadBoardPlanningGraphSnapshot(ctx context.Context, query Queryer, now time.Time) (domain.GraphResult, error) {

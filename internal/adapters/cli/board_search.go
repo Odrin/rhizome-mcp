@@ -163,12 +163,13 @@ func lookupDirectBoardSearchIssue(ctx context.Context, boardService BoardHTTPSer
 		title = displayID
 	}
 	return &domain.SearchResult{
-		EntityType: domain.SearchEntityTypeIssue,
-		EntityID:   issueID,
-		IssueID:    &displayID,
-		Title:      title,
-		Snippet:    buildDirectIssueSnippet(detail, displayID, input.SnippetLength),
-		Score:      0,
+		EntityType:     domain.SearchEntityTypeIssue,
+		EntityID:       issueID,
+		IssueID:        &displayID,
+		IssueDisplayID: strings.TrimSpace(detail.Issue.DisplayID),
+		Title:          title,
+		Snippet:        buildDirectIssueSnippet(detail, displayID, input.SnippetLength),
+		Score:          0,
 	}, nil
 }
 

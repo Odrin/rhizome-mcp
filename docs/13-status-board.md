@@ -32,6 +32,8 @@ All routes are GET/HEAD only. Any other HTTP method returns 405 Method Not Allow
 - **`GET /api/issues/{id}`** — JSON issue detail (supports ETag / If-None-Match). The bare `/api/issues` path reaches the same handler but has no issue to resolve and returns 404.
 - Anything else — 404 Not Found
 
+Board CLI JSON and `/api/board` share a response shape. Review requests may include `"issue_display_id":"ISSUE-42"` and `"issue_title":"Example"` when known, including for issues outside the planning graph. `planning_graph.truncation_reason` is optional and, when known, is `"node_limit"` or `"entry_point_limit"`. Unknown values are omitted. `/api/search` results may include `"issue_display_id":"ISSUE-42"` alongside the existing `issue_id`; results without an owner, including stale indexed references to a missing issue, omit both. CLI, MCP, and served HTML search retain the indexed `issue_id` for stale references. The issue-detail API preserves its existing capitalized domain keys (such as `Issue`, `Graph`, and `Gates`) and adds a top-level `"effective_status":"ready"`, computed by the server. Internal lookup maps and live status bookkeeping are not serialized.
+
 If the underlying board service is unavailable, all routes return 503 Service Unavailable with body `service unavailable` (omitting the body for `HEAD` requests).
 
 ## 4. Live updates (SSE), ETag semantics, and polling fallback
@@ -54,7 +56,7 @@ ETags on `/`, `/api/board`, and `/api/issues/{id}` are semantic, derived from th
 
 `GET` and `HEAD /` emit both `ETag` and `X-Board-ETag` equal to the `/api/board` semantic validator derived from the exact `BoardResult` snapshot used to render that HTML (keeping `Cache-Control: no-store`). When `If-None-Match` matches on `/`, the server returns `304 Not Modified` with no body and both validator headers before rendering HTML/SVG. The served HTML embeds the same validator in `<main data-board-etag="...">` so `BoardLiveClient` seeds its initial validator without an extra `/api/board` roundtrip and refreshes via a single conditional `GET /` request (`If-None-Match`). If `ETag` and `X-Board-ETag` disagree, if the embedded `data-board-etag` disagrees with the response header validator, if a `200` response lacks a valid validator or usable `main[data-board-main]`, or if a `304` response arrives without a client validator or with a mismatched validator, the client leaves the prior DOM and validator unchanged, marks the live refresh stale, and retries with bounded exponential backoff even while SSE is healthy.
 
-The served board search page (`/search`) continues to carry `X-Board-ETag` and embed `data-board-etag` derived from the rendered `BoardResult` snapshot, without returning HTML `304` (because search results depend on query parameters). The `/api/board` and `/api/issues/{id}` JSON API contracts remain unchanged for API clients. The semantic board digest includes review-request issue display IDs (rendered in the board HTML) and active-reservation issue display IDs (rendered in both the board HTML and JSON API).
+The served board search page (`/search`) continues to carry `X-Board-ETag` and embed `data-board-etag` derived from the rendered `BoardResult` snapshot, without returning HTML `304` (because search results depend on query parameters). The JSON contracts evolve additively. The semantic board digest includes the projected review-request display ID and title, known graph truncation reason, and active-reservation display ID.
 
 A conditional request with an `If-None-Match` header matching the current ETag returns `304 Not Modified` with no body. This makes both SSE-triggered refreshes and fallback polling safe: if content has not changed, the response carries no data and the client's parse/render burden is zero.
 Repeated `If-None-Match` header fields on `/`, `/api/board`, and `/api/issues/{id}` are combined as one comma-separated list before matching, preserving weak ETag and wildcard behavior.
@@ -120,7 +122,7 @@ the separately bounded attempt list are shown in their own grouped section.
 
 The planning graph is bounded separately, by a node budget (default 100 nodes,
 maximum 500), and it *does* report its cut: the response carries `truncated`
-and a single-valued `truncation_reason` whenever a *budget* dropped something a
+and, when available, a single-valued `truncation_reason` whenever a *budget* dropped something a
 larger budget would have kept — `"node_limit"` for the node budget,
 `"entry_point_limit"` for the entry-point cap, with `node_limit` taking
 precedence when both apply (which in practice it always does, since every entry

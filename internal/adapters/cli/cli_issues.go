@@ -651,6 +651,8 @@ type BoardReservation struct {
 
 // BoardReviewRequest is a stable CLI projection of one open review request.
 type BoardReviewRequest struct {
+	IssueDisplayID     string    `json:"issue_display_id,omitempty"`
+	IssueTitle         string    `json:"issue_title,omitempty"`
 	ID                 string    `json:"id"`
 	IssueID            string    `json:"issue_id"`
 	Status             string    `json:"status"`
@@ -660,6 +662,7 @@ type BoardReviewRequest struct {
 
 // BoardGraph is a stable CLI projection of the board's planning graph.
 type BoardGraph struct {
+	TruncationReason  *string             `json:"truncation_reason,omitempty"`
 	Nodes             []IssueSummary      `json:"nodes"`
 	Edges             []domain.GraphEdge  `json:"edges"`
 	EntryPoints       []string            `json:"entry_points"`
@@ -706,7 +709,7 @@ func boardResponseFromDomain(result domain.BoardResult) BoardResponse {
 	reviews := make([]BoardReviewRequest, len(result.ReviewRequests))
 	for index, item := range result.ReviewRequests {
 		reviews[index] = BoardReviewRequest{
-			ID: item.ID, IssueID: item.IssueID, Status: string(item.Status),
+			ID: item.ID, IssueID: item.IssueID, IssueDisplayID: issueDisplayIDs[item.IssueID], IssueTitle: result.IssueTitles[item.IssueID], Status: string(item.Status),
 			TargetIssueVersion: item.TargetIssueVersion, CreatedAt: item.CreatedAt.UTC(),
 		}
 	}
@@ -725,7 +728,7 @@ func boardResponseFromDomain(result domain.BoardResult) BoardResponse {
 		PlanningGraph: BoardGraph{
 			Nodes: nodes, Edges: result.PlanningGraph.Edges, EntryPoints: result.PlanningGraph.EntryPoints,
 			BlockingNodes: result.PlanningGraph.BlockingNodes, Summary: result.PlanningGraph.Summary, Truncated: result.PlanningGraph.Truncated,
-			RetainedNodeCount: len(result.PlanningGraph.Nodes),
+			RetainedNodeCount: len(result.PlanningGraph.Nodes), TruncationReason: boardTruncationReason(result.PlanningGraph.TruncationReason),
 		},
 		Truncation: BoardTruncation{
 			BlockedIssues:      result.Truncation.BlockedIssues,
@@ -816,4 +819,11 @@ func escapeMermaidValue(value string) string {
 	value = strings.ReplaceAll(value, "\"", "\\\"")
 	value = strings.ReplaceAll(value, "\n", " ")
 	return value
+}
+
+func boardTruncationReason(reason *string) *string {
+	if reason != nil && (*reason == "node_limit" || *reason == "entry_point_limit") {
+		return copyOptionalString(reason)
+	}
+	return nil
 }

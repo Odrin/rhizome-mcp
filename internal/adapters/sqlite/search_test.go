@@ -369,10 +369,10 @@ func legacySearchPage(t *testing.T, db *sqlite.DB, input domain.SearchInput) dom
 		where = append(where, "search_index.entity_type IN ("+strings.Join(placeholders, ",")+")")
 	}
 	statement := `WITH matches AS MATERIALIZED (
-	 SELECT search_index.entity_type,search_index.entity_id,search_index.issue_id,search_index.title,
+	 SELECT search_index.entity_type,search_index.entity_id,search_index.issue_id,search_index.title, issues.sequence_no,
 	 substr(snippet(search_index,-1,'[',']','...',64),1,?) AS snippet,bm25(search_index) AS score
 	 FROM search_index LEFT JOIN issues ON issues.id = search_index.issue_id WHERE ` + strings.Join(where, " AND ") + `)
-	 SELECT entity_type,entity_id,issue_id,title,snippet,score FROM matches`
+	 SELECT entity_type,entity_id,issue_id,title,snippet,score,sequence_no FROM matches`
 	codec := pagination.NewCodec[searchPageBenchmarkCursor](0)
 	if input.Cursor != "" {
 		after, err := codec.Decode(input.Cursor)
@@ -394,11 +394,16 @@ func legacySearchPage(t *testing.T, db *sqlite.DB, input domain.SearchInput) dom
 		for rows.Next() {
 			var item domain.SearchResult
 			var issueID sql.NullString
-			if err := rows.Scan(&item.EntityType, &item.EntityID, &issueID, &item.Title, &item.Snippet, &item.Score); err != nil {
+			var sequenceNo sql.NullInt64
+			if err := rows.Scan(&item.EntityType, &item.EntityID, &issueID, &item.Title, &item.Snippet, &item.Score, &sequenceNo); err != nil {
 				return err
 			}
 			if issueID.Valid {
 				item.IssueID = &issueID.String
+				item.IssueOwnerMissing = !sequenceNo.Valid
+				if sequenceNo.Valid && sequenceNo.Int64 > 0 {
+					item.IssueDisplayID = fmt.Sprintf("ISSUE-%d", sequenceNo.Int64)
+				}
 			}
 			result.Results = append(result.Results, item)
 		}
@@ -517,4 +522,63 @@ func portsSearch(input domain.SearchInput) ports.SearchCommand {
 
 func portsChanges(input domain.GetChangesInput) ports.GetChangesCommand {
 	return ports.GetChangesCommand{Input: input}
+}
+
+func TestSearchOwnerMetadataPreservesStaleIndexedID(t *testing.T) {
+	service, db, _ := openIssueService(t)
+	ctx := context.Background()
+	issue, err := service.CreateIssue(ctx, domain.CreateIssueInput{Type: domain.TypeTask, Title: "ownerneedle"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleID := "01ARZ3NDEKTSV4RRFFQ69G5FA9"
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		for _, row := range []struct {
+			id    string
+			owner any
+		}{{"01ARZ3NDEKTSV4RRFFQ69G5FA7", staleID}, {"01ARZ3NDEKTSV4RRFFQ69G5FA8", nil}} {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO search_index(entity_type, entity_id, issue_id, title, content) VALUES ('comment', ?, ?, 'ownerneedle', 'ownerneedle')`, row.id, row.owner); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repo, err := sqlite.NewSearchRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := repo.Search(ctx, portsSearch(domain.SearchInput{Query: "ownerneedle"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Results) != 3 {
+		t.Fatalf("results = %#v", page.Results)
+	}
+	for _, result := range page.Results {
+		switch result.EntityID {
+		case issue.ID:
+			if result.IssueID == nil || *result.IssueID != issue.ID || result.IssueDisplayID != issue.DisplayID || result.IssueOwnerMissing {
+				t.Fatalf("valid owner = %#v", result)
+			}
+		case "01ARZ3NDEKTSV4RRFFQ69G5FA7":
+			if result.IssueID == nil || *result.IssueID != staleID || result.IssueDisplayID != "" || !result.IssueOwnerMissing {
+				t.Fatalf("stale owner = %#v", result)
+			}
+		case "01ARZ3NDEKTSV4RRFFQ69G5FA8":
+			if result.IssueID != nil || result.IssueDisplayID != "" || result.IssueOwnerMissing {
+				t.Fatalf("ownerless = %#v", result)
+			}
+		default:
+			t.Fatalf("unexpected result %#v", result)
+		}
+		encoded, err := json.Marshal(result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(encoded), "IssueOwnerMissing") || strings.Contains(string(encoded), "IssueDisplayID") {
+			t.Fatalf("internal metadata serialized: %s", encoded)
+		}
+	}
 }

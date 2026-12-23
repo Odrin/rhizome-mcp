@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2347,11 +2348,12 @@ func TestBoardHTTPHandlerPlainTextAndDirectIssueSearchSQLite(t *testing.T) {
 
 	type searchPayload struct {
 		Results []struct {
-			EntityType string  `json:"entity_type"`
-			EntityID   string  `json:"entity_id"`
-			IssueID    *string `json:"issue_id"`
-			Title      string  `json:"title"`
-			Snippet    string  `json:"snippet"`
+			EntityType     string  `json:"entity_type"`
+			EntityID       string  `json:"entity_id"`
+			IssueID        *string `json:"issue_id"`
+			IssueDisplayID string  `json:"issue_display_id"`
+			Title          string  `json:"title"`
+			Snippet        string  `json:"snippet"`
 		} `json:"results"`
 		NextCursor *string `json:"next_cursor"`
 		HasMore    bool    `json:"has_more"`
@@ -2369,6 +2371,61 @@ func TestBoardHTTPHandlerPlainTextAndDirectIssueSearchSQLite(t *testing.T) {
 		}
 		return payload
 	}
+
+	t.Run("stale and absent owners preserve legacy search projections", func(t *testing.T) {
+		staleID := "01ARZ3NDEKTSV4RRFFQ69G5FA9"
+		if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+			for _, row := range []struct {
+				id    string
+				owner any
+			}{{"01ARZ3NDEKTSV4RRFFQ69G5FA7", staleID}, {"01ARZ3NDEKTSV4RRFFQ69G5FA8", nil}} {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO search_index(entity_type, entity_id, issue_id, title, content) VALUES ('comment', ?, ?, 'staleownerneedle', 'staleownerneedle')`, row.id, row.owner); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		page, err := searchService.Search(ctx, domain.SearchInput{Query: "staleownerneedle"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy := searchResponseFromDomain(page)
+		if len(legacy.Results) != 2 {
+			t.Fatalf("legacy results = %#v", legacy.Results)
+		}
+		found := false
+		for _, item := range legacy.Results {
+			if item.EntityID == "01ARZ3NDEKTSV4RRFFQ69G5FA7" {
+				found = item.IssueID != nil && *item.IssueID == staleID
+			}
+		}
+		if !found {
+			t.Fatalf("stale legacy owner lost: %#v", legacy.Results)
+		}
+		encoded, err := json.Marshal(legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(encoded), "issue_display_id") || strings.Contains(string(encoded), "IssueOwnerMissing") {
+			t.Fatalf("legacy shape changed: %s", encoded)
+		}
+		api := fetchSearch("/api/search?q=staleownerneedle")
+		if len(api.Results) != 2 {
+			t.Fatalf("API results = %#v", api.Results)
+		}
+		for _, item := range api.Results {
+			if item.IssueID != nil || item.IssueDisplayID != "" {
+				t.Fatalf("API owner leaked: %#v", item)
+			}
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/search?q=staleownerneedle", nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `href="/issues/`+staleID+`"`) {
+			t.Fatalf("legacy HTML owner link lost: %d %s", rec.Code, rec.Body.String())
+		}
+	})
 
 	t.Run("plain-text punctuated and multi-word queries succeed", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -2401,7 +2458,7 @@ func TestBoardHTTPHandlerPlainTextAndDirectIssueSearchSQLite(t *testing.T) {
 				t.Fatalf("query %q results = %+v, want direct issue plus comments", raw, payload.Results)
 			}
 			first := payload.Results[0]
-			if first.EntityType != "issue" || first.EntityID != target.ID || first.IssueID == nil || *first.IssueID != target.DisplayID {
+			if first.EntityType != "issue" || first.EntityID != target.ID || first.IssueID == nil || *first.IssueID != target.DisplayID || first.IssueDisplayID != target.DisplayID {
 				t.Fatalf("query %q first result = %+v, want direct %s", raw, first, target.DisplayID)
 			}
 			seen := 0
@@ -2431,8 +2488,8 @@ func TestBoardHTTPHandlerPlainTextAndDirectIssueSearchSQLite(t *testing.T) {
 			t.Fatalf("comment-filtered results = %d, want 3", len(payload.Results))
 		}
 		for _, item := range payload.Results {
-			if item.EntityType != "comment" {
-				t.Fatalf("unexpected entity_type %q in comment-filtered search", item.EntityType)
+			if item.EntityType != "comment" || item.IssueID == nil || *item.IssueID != other.ID || item.IssueDisplayID != other.DisplayID {
+				t.Fatalf("unexpected FTS owner: %+v", item)
 			}
 		}
 	})
@@ -2475,3 +2532,124 @@ func TestBoardHTTPHandlerPlainTextAndDirectIssueSearchSQLite(t *testing.T) {
 		}
 	})
 }
+
+func TestBoardAdditiveJSONAndValidators(t *testing.T) {
+	id := "issue-42"
+	reason := "node_limit"
+	board := domain.BoardResult{ReviewRequests: []domain.ReviewRequest{{IssueID: id}}, IssueDisplayIDs: map[string]string{id: "ISSUE-42"}, IssueTitles: map[string]string{id: "Off graph"}, PlanningGraph: domain.GraphResult{Truncated: true, TruncationReason: &reason}}
+	payload, err := json.Marshal(boardResponseFromDomain(board))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"issue_id":"issue-42"`, `"issue_display_id":"ISSUE-42"`, `"issue_title":"Off graph"`, `"truncation_reason":"node_limit"`} {
+		if !strings.Contains(string(payload), want) {
+			t.Fatalf("missing %s in %s", want, payload)
+		}
+	}
+	handler := NewBoardHTTPHandler(&stubBoardService{board: board})
+	htmlRec, apiRec := httptest.NewRecorder(), httptest.NewRecorder()
+	handler.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	handler.ServeHTTP(apiRec, httptest.NewRequest(http.MethodGet, "/api/board", nil))
+	if htmlRec.Header().Get("ETag") != apiRec.Header().Get("ETag") || apiRec.Header().Get("ETag") != semanticBoardETag(board) {
+		t.Fatalf("board validators disagree: %q %q", htmlRec.Header().Get("ETag"), apiRec.Header().Get("ETag"))
+	}
+	base := semanticBoardETag(board)
+	board.GeneratedAt = time.Now()
+	if semanticBoardETag(board) != base {
+		t.Fatal("generated_at changed ETag")
+	}
+	board.IssueTitles = map[string]string{id: "Changed"}
+	if semanticBoardETag(board) == base {
+		t.Fatal("title did not change ETag")
+	}
+	board.IssueTitles = map[string]string{id: "Off graph"}
+	reason = "entry_point_limit"
+	if semanticBoardETag(board) == base {
+		t.Fatal("reason did not change ETag")
+	}
+	reason = "unknown"
+	unknownETag := semanticBoardETag(board)
+	reason = "unrecognized"
+	if semanticBoardETag(board) != unknownETag {
+		t.Fatal("unknown reasons changed ETag")
+	}
+	reason = "unknown"
+	unknown, err := json.Marshal(boardResponseFromDomain(board))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(unknown), `"truncation_reason"`) {
+		t.Fatalf("unknown reason leaked: %s", unknown)
+	}
+	board.IssueDisplayIDs = map[string]string{id: "ISSUE-43"}
+	if semanticBoardETag(board) == unknownETag {
+		t.Fatal("display ID did not change ETag")
+	}
+	board.IssueDisplayIDs = nil
+	board.IssueTitles = nil
+	missing, err := json.Marshal(boardResponseFromDomain(board))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(missing), `"issue_display_id"`) || strings.Contains(string(missing), `"issue_title"`) {
+		t.Fatalf("unknown owner fields: %s", missing)
+	}
+}
+
+func TestIssueDetailJSONEffectiveStatusAndValidator(t *testing.T) {
+	detail := domain.IssueDetail{Issue: domain.Issue{ID: "one", Status: domain.StatusOpen}, RootIssueProjection: &domain.IssueProjection{Issue: domain.Issue{ID: "other"}, EffectiveStatus: domain.EffectiveStatusBlocked}, LiveEffectiveStatus: domain.EffectiveStatusReady, Graph: domain.GraphResult{RootIssueID: ptrStringForBoardTest("other")}, Reservations: domain.SummarizeReservations([]domain.Reservation{{DisplayValue: "visible", ComparisonValue: "secret-comparison"}})}
+	payload, etag, err := issueDetailJSON(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["effective_status"] != string(domain.EffectiveStatusReady) || decoded["Issue"] == nil || decoded["Graph"] == nil || decoded["LiveEffectiveStatus"] != nil || etag != semanticETag(payload) {
+		t.Fatalf("unexpected issue detail: %s", payload)
+	}
+	original, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oldKeys map[string]any
+	if err := json.Unmarshal(original, &oldKeys); err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range oldKeys {
+		if !reflect.DeepEqual(decoded[key], value) {
+			t.Fatalf("legacy key %q changed: %#v != %#v", key, decoded[key], value)
+		}
+	}
+	if len(decoded) != len(oldKeys)+1 {
+		t.Fatalf("unexpected additional detail fields: %s", payload)
+	}
+	if strings.Contains(string(payload), "secret-comparison") || strings.Contains(string(payload), "ComparisonValue") {
+		t.Fatalf("reservation secret leaked: %s", payload)
+	}
+	handler := NewBoardHTTPHandler(&stubBoardService{detail: detail})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/issues/one", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != string(payload) || rec.Header().Get("ETag") != etag {
+		t.Fatalf("detail HTTP response = %d %q %s", rec.Code, rec.Header().Get("ETag"), rec.Body.String())
+	}
+	conditional := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/issues/one", nil)
+	req.Header.Set("If-None-Match", etag)
+	handler.ServeHTTP(conditional, req)
+	if conditional.Code != http.StatusNotModified || conditional.Body.Len() != 0 {
+		t.Fatalf("conditional detail = %d %s", conditional.Code, conditional.Body.String())
+	}
+}
+
+func TestBoardSearchOwnerProjection(t *testing.T) {
+	owner := "owner"
+	response := boardSearchResponseFromDomain(domain.SearchPage{Results: []domain.SearchResult{{IssueID: &owner, IssueDisplayID: "ISSUE-42"}, {IssueDisplayID: "ISSUE-99"}, {IssueID: &owner, IssueOwnerMissing: true}}})
+	results := response["results"].([]map[string]any)
+	if results[0]["issue_display_id"] != "ISSUE-42" || results[1]["issue_display_id"] != nil || results[1]["issue_id"] != nil || results[2]["issue_id"] != nil || results[2]["issue_display_id"] != nil {
+		t.Fatalf("unexpected owners: %#v", results)
+	}
+}
+
+func ptrStringForBoardTest(value string) *string { return &value }

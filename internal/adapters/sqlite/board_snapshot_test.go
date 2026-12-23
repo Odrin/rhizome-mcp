@@ -370,6 +370,22 @@ func TestBoardSnapshotMapsReviewIssueAbsentFromEmptyPlanningGraph(t *testing.T) 
 	if got := result.IssueDisplayIDs[doneReviewIssue.ID]; got != doneReviewIssue.DisplayID {
 		t.Fatalf("IssueDisplayIDs[%q] = %q, want %q", doneReviewIssue.ID, got, doneReviewIssue.DisplayID)
 	}
+	if got := result.IssueTitles[doneReviewIssue.ID]; got != doneReviewIssue.Issue.Title {
+		t.Fatalf("IssueTitles[%q] = %q, want %q", doneReviewIssue.ID, got, doneReviewIssue.Issue.Title)
+	}
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE issues SET title = ? WHERE id = ?`, "Renamed off graph", doneReviewIssue.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := repository.LoadBoardSnapshot(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := updated.IssueTitles[doneReviewIssue.ID]; got != "Renamed off graph" {
+		t.Fatalf("updated title = %q", got)
+	}
 }
 
 func TestBoardSnapshotRepositoryGetBoardConsistentUnderConcurrentWriters(t *testing.T) {
