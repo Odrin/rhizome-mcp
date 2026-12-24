@@ -6,12 +6,14 @@ import {
   normalizeIssueDetail,
 } from "../api/issue";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
+import { normalizeIssueGraph } from "../graph/layout";
 import SectionPanel from "../components/SectionPanel.vue";
 import StatusLabel from "../components/StatusLabel.vue";
 import IssueLink from "../components/IssueLink.vue";
 import GateProgress from "../components/GateProgress.vue";
 import ActivityList from "../components/ActivityList.vue";
 import ReservationList from "../components/ReservationList.vue";
+import GraphCanvas from "../components/GraphCanvas.vue";
 
 const props = defineProps<{
   data: IssueDTO;
@@ -20,6 +22,9 @@ const props = defineProps<{
 }>();
 
 const detail = computed(() => normalizeIssueDetail(props.data));
+const normalizedIssueGraph = computed(() =>
+  normalizeIssueGraph(props.data.Graph),
+);
 const searchReturnPath = ref<string | null>(null);
 const expandedSections = ref<Record<string, boolean>>({});
 
@@ -223,22 +228,13 @@ function setExpanded(key: string, event: Event) {
             <summary>
               {{ detail.graph.nodes.length }} node(s), {{ detail.graph.edges.length }} relation(s)
             </summary>
-            <ul class="graph-list">
-              <li v-for="node in detail.graph.nodes" :key="node.id" class="graph-node-item">
-                <IssueLink :display-id="node.displayId" :id="node.id" />
-                <span class="graph-node-title">{{ node.title }}</span>
-              </li>
-            </ul>
-            <ul v-if="detail.graph.edges.length" class="graph-list graph-edges">
-              <li
-                v-for="(edge, idx) in detail.graph.edges"
-                :key="`${edge.sourceId}::${edge.type}::${edge.targetId}::${idx}`"
-              >
-                <IssueLink :display-id="edge.sourceLabel" :id="edge.sourceId" />
-                <span class="edge-type"> {{ edge.type }} </span>
-                <IssueLink :display-id="edge.targetLabel" :id="edge.targetId" />
-              </li>
-            </ul>
+            <div class="issue-graph-wrap">
+              <GraphCanvas
+                mode="full"
+                :graph="normalizedIssueGraph"
+                show-legend
+              />
+            </div>
           </details>
         </SectionPanel>
       </div>
@@ -346,27 +342,7 @@ function setExpanded(key: string, event: Event) {
   padding: 1px 8px;
   color: var(--ink);
 }
-.graph-list {
-  margin: var(--s2) 0 0;
-  padding: 0;
-  list-style: none;
-  display: grid;
-  gap: var(--s1);
-  font: var(--small);
-}
-.graph-node-item {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--s2);
-}
-.graph-node-title {
-  color: var(--muted);
-}
-.graph-edges {
-  padding-top: var(--s2);
-  border-top: 1px solid var(--line);
-}
-.edge-type {
-  color: var(--muted);
+.issue-graph-wrap {
+  margin-top: var(--s3);
 }
 </style>

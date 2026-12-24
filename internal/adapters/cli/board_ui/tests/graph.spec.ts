@@ -1,0 +1,126 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { BoardFixture, expect, root, test } from "./fixtures.js";
+import { computeGraphLayers } from "../src/graph/layout.ts";
+import { renderMermaid } from "../src/graph/mermaid.ts";
+
+test("TS layout and Mermaid match Go golden fixture byte-for-byte", async () => {
+  const raw = await readFile(
+    path.join(root, "internal/adapters/cli/testdata/board_graph.json"),
+    "utf8",
+  );
+  const cases = JSON.parse(raw) as {
+    name: string;
+    nodes: { id: string; display_id: string; title: string; effective_status: string }[];
+    edges: { source_issue_id: string; target_issue_id: string; type: string }[];
+    expected_layers: Record<string, number>;
+    expected_mermaid: string;
+  }[];
+
+  for (const tc of cases) {
+    const normalizedNodes = tc.nodes.map((n) => ({
+      id: n.id,
+      displayId: n.display_id,
+      title: n.title,
+      effectiveStatus: n.effective_status,
+    }));
+    expect(computeGraphLayers(normalizedNodes, tc.edges), tc.name).toEqual(
+      tc.expected_layers,
+    );
+    expect(renderMermaid(normalizedNodes, tc.edges), tc.name).toBe(
+      tc.expected_mermaid,
+    );
+  }
+});
+
+test("real board serves preview on overview, full graph on /#graph with single SSE, zoom persistence, and issue graph", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "seeded");
+  const app = page.locator("#board-app");
+  const sseRequests: string[] = [];
+  page.on("request", (req) => {
+    if (new URL(req.url()).pathname === "/api/events") {
+      sseRequests.push(req.url());
+    }
+  });
+  try {
+    // Overview shows up to 4-node preview while retained graph has 6.
+    await page.goto(fixture.url);
+    await expect(app.locator(".connection")).toHaveText("Live");
+    await expect(app.locator(".graph-preview-meta")).toContainText(
+      "Showing 4 of 6 retained",
+    );
+    await expect(app.locator('.graph-canvas[data-graph-mode="preview"] .graph-node-row')).toHaveCount(4);
+
+    // Pure hash transition to /#graph keeps ONE SSE subscription.
+    await app.getByRole("link", { name: "View all →" }).click();
+    await expect(
+      app.getByRole("heading", { name: "Planning graph", exact: true }),
+    ).toBeVisible();
+    await expect(app.locator(".graph-node-row")).toHaveCount(6);
+    expect(sseRequests).toHaveLength(1);
+
+    // Verify arrow direction for A blocks B and contains.
+    await expect(app.locator('path[data-edge-type="blocks"]')).toHaveAttribute(
+      "marker-end",
+      /url\(#arrow-blocks-/,
+    );
+    await expect(app.locator('path[data-edge-type="contains"]').first()).toHaveAttribute(
+      "marker-end",
+      /url\(#arrow-contains-/,
+    );
+
+    // Zoom persists across live SSE update.
+    await app.getByRole("button", { name: "Zoom in" }).click();
+    await expect(app.locator(".zoom-readout")).toHaveText("125%");
+    await fixture.call("update_issue", {
+      issue_id: "ISSUE-2",
+      expected_version: 1,
+      changes: { title: "Hostile <script>window.__xss=1</script> title" },
+    });
+    await app.locator(".graph-node-row").first().focus();
+    await expect
+      .poll(() => app.locator(".zoom-readout").innerText(), { timeout: 10_000 })
+      .toBe("125%");
+
+    // Verify hostile title escaped cleanly in SVG and Mermaid.
+    await app.locator(".graph-mermaid summary").click();
+    await expect(app.locator(".mermaid-pre")).toContainText("graph TD");
+    expect(await page.evaluate(() => (window as any).__xss ?? null)).toBeNull();
+    expect(sseRequests).toHaveLength(1);
+
+    // Back hash navigation keeps single SSE subscription.
+    await page.goBack();
+    await expect(app.getByRole("heading", { name: "Rhizome status board" })).toBeVisible();
+    expect(sseRequests).toHaveLength(1);
+
+    // Issue detail page renders typed Vue SVG graph.
+    await page.goto(`${fixture.url}/issues/ISSUE-2`);
+    await expect(app.locator('.graph-canvas[data-graph-mode="full"]')).toBeVisible();
+    await expect(app.locator(".graph-edge-list")).toContainText("blocks");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("100-node real graph scrolls inside viewport without page overflow", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "100");
+  const app = page.locator("#board-app");
+  try {
+    await page.setViewportSize({ width: 390, height: 900 });
+    await page.goto(`${fixture.url}/#graph`);
+    await expect(app.locator(".graph-node-row")).toHaveCount(100);
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
+  } finally {
+    await fixture.close();
+  }
+});

@@ -1,0 +1,573 @@
+import type { BoardDTO, IssueDTO } from "../api/decoders";
+
+export interface GraphNodeInput {
+  id: string;
+  displayId: string;
+  title: string;
+  effectiveStatus: string;
+}
+
+export interface GraphEdgeInput {
+  source_issue_id: string;
+  target_issue_id: string;
+  type: string;
+}
+
+export interface NormalizedGraph {
+  nodes: GraphNodeInput[];
+  edges: GraphEdgeInput[];
+  entryPoints: string[];
+  blockingNodes: string[];
+  summary: {
+    nodeCount: number;
+    edgeCount: number;
+    entryPointCount: number;
+    blockingNodeCount: number;
+  };
+  truncated: boolean;
+  truncationReason: string | null;
+  retainedNodeCount: number;
+}
+
+export interface PositionedNode extends GraphNodeInput {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  layer: number;
+  column: number;
+}
+
+export interface PositionedEdge extends GraphEdgeInput {
+  key: string;
+  sourceLabel: string;
+  targetLabel: string;
+  path: string;
+  labelX: number;
+  labelY: number;
+  directed: boolean;
+}
+
+export interface GraphLayout {
+  width: number;
+  height: number;
+  nodes: PositionedNode[];
+  edges: PositionedEdge[];
+  layers: Record<string, number>;
+}
+
+export const FULL_BOX_WIDTH = 184;
+export const FULL_BOX_HEIGHT = 66;
+export const FULL_COLUMN_GAP = 72;
+export const FULL_ROW_GAP = 32;
+export const FULL_PADDING = 20;
+export const FULL_MAX_PER_COLUMN = 8;
+
+export const PREVIEW_BOX_WIDTH = 184;
+export const PREVIEW_BOX_HEIGHT = 66;
+export const PREVIEW_H_GAP = 24;
+export const PREVIEW_V_GAP = 40;
+export const PREVIEW_PADDING = 16;
+
+function nonEmpty(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+export function normalizeBoardGraph(
+  graph: BoardDTO["planning_graph"],
+): NormalizedGraph {
+  const nodes: GraphNodeInput[] = (graph.nodes ?? []).map((raw) => {
+    const id = nonEmpty(raw.id);
+    const displayId = nonEmpty(raw.display_id) || id;
+    return {
+      id,
+      displayId,
+      title: typeof raw.title === "string" ? raw.title : displayId,
+      effectiveStatus:
+        nonEmpty(raw.effective_status) || nonEmpty(raw.status) || "open",
+    };
+  });
+  const edges: GraphEdgeInput[] = (graph.edges ?? []).map((edge) => ({
+    source_issue_id: nonEmpty(edge.source_issue_id),
+    target_issue_id: nonEmpty(edge.target_issue_id),
+    type: nonEmpty(edge.type),
+  }));
+  return {
+    nodes,
+    edges,
+    entryPoints: Array.isArray(graph.entry_points)
+      ? graph.entry_points.map(nonEmpty).filter(Boolean)
+      : [],
+    blockingNodes: Array.isArray(graph.blocking_nodes)
+      ? graph.blocking_nodes.map(nonEmpty).filter(Boolean)
+      : [],
+    summary: {
+      nodeCount: Number(graph.summary?.node_count ?? nodes.length),
+      edgeCount: Number(graph.summary?.edge_count ?? edges.length),
+      entryPointCount: Number(graph.summary?.entry_point_count ?? 0),
+      blockingNodeCount: Number(graph.summary?.blocking_node_count ?? 0),
+    },
+    truncated: Boolean(graph.truncated),
+    truncationReason:
+      typeof graph.truncation_reason === "string" && graph.truncation_reason
+        ? graph.truncation_reason
+        : null,
+    retainedNodeCount: Number(graph.retained_node_count ?? nodes.length),
+  };
+}
+
+export function normalizeIssueGraph(graph: IssueDTO["Graph"]): NormalizedGraph {
+  const nodes: GraphNodeInput[] = (graph.nodes ?? []).map((raw) => {
+    const id = nonEmpty(raw.ID);
+    const displayId = nonEmpty(raw.DisplayID) || id;
+    return {
+      id,
+      displayId,
+      title: typeof raw.Title === "string" ? raw.Title : displayId,
+      effectiveStatus:
+        nonEmpty(raw.EffectiveStatus) || nonEmpty(raw.Status) || "open",
+    };
+  });
+  const edges: GraphEdgeInput[] = (graph.edges ?? []).map((edge) => ({
+    source_issue_id: nonEmpty(edge.source_issue_id),
+    target_issue_id: nonEmpty(edge.target_issue_id),
+    type: nonEmpty(edge.type),
+  }));
+  return {
+    nodes,
+    edges,
+    entryPoints: Array.isArray(graph.entry_points)
+      ? graph.entry_points.map(nonEmpty).filter(Boolean)
+      : [],
+    blockingNodes: Array.isArray(graph.blocking_nodes)
+      ? graph.blocking_nodes.map(nonEmpty).filter(Boolean)
+      : [],
+    summary: {
+      nodeCount: Number(graph.summary?.node_count ?? nodes.length),
+      edgeCount: Number(graph.summary?.edge_count ?? edges.length),
+      entryPointCount: Number(graph.summary?.entry_point_count ?? 0),
+      blockingNodeCount: Number(graph.summary?.blocking_node_count ?? 0),
+    },
+    truncated: Boolean(graph.truncated),
+    truncationReason:
+      typeof graph.truncation_reason === "string" && graph.truncation_reason
+        ? graph.truncation_reason
+        : null,
+    retainedNodeCount: nodes.length,
+  };
+}
+
+export function filterValidEdges(
+  nodes: readonly GraphNodeInput[],
+  edges: readonly GraphEdgeInput[],
+): GraphEdgeInput[] {
+  const known = new Set(nodes.map((node) => node.id));
+  return edges.filter(
+    (edge) =>
+      Boolean(edge.type) &&
+      Boolean(edge.source_issue_id) &&
+      Boolean(edge.target_issue_id) &&
+      edge.source_issue_id !== edge.target_issue_id &&
+      known.has(edge.source_issue_id) &&
+      known.has(edge.target_issue_id),
+  );
+}
+
+/**
+ * Exact TypeScript port of boardGraphLayers in internal/adapters/cli/board_graph.go.
+ */
+export function computeGraphLayers(
+  nodes: readonly GraphNodeInput[],
+  edges: readonly GraphEdgeInput[],
+): Record<string, number> {
+  const indegree = new Map<string, number>();
+  const adjacency = new Map<string, string[]>();
+  const known = new Set<string>();
+
+  for (const node of nodes) {
+    known.add(node.id);
+    indegree.set(node.id, 0);
+  }
+
+  for (const edge of edges) {
+    if (edge.type === "related_to") {
+      continue;
+    }
+    if (
+      !known.has(edge.source_issue_id) ||
+      !known.has(edge.target_issue_id) ||
+      edge.source_issue_id === edge.target_issue_id
+    ) {
+      continue;
+    }
+    let list = adjacency.get(edge.source_issue_id);
+    if (!list) {
+      list = [];
+      adjacency.set(edge.source_issue_id, list);
+    }
+    list.push(edge.target_issue_id);
+    indegree.set(
+      edge.target_issue_id,
+      (indegree.get(edge.target_issue_id) ?? 0) + 1,
+    );
+  }
+
+  const layer: Record<string, number> = {};
+  const visited = new Set<string>();
+  const queue: string[] = [];
+
+  for (const node of nodes) {
+    if ((indegree.get(node.id) ?? 0) === 0) {
+      layer[node.id] = 0;
+      visited.add(node.id);
+      queue.push(node.id);
+    }
+  }
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    const currentLayer = layer[current] ?? 0;
+    const neighbors = adjacency.get(current) ?? [];
+    for (const neighbor of neighbors) {
+      if (currentLayer + 1 > (layer[neighbor] ?? 0)) {
+        layer[neighbor] = currentLayer + 1;
+      }
+      const nextIn = (indegree.get(neighbor) ?? 0) - 1;
+      indegree.set(neighbor, nextIn);
+      if (nextIn <= 0 && !visited.has(neighbor)) {
+        visited.add(neighbor);
+        queue.push(neighbor);
+      }
+    }
+  }
+
+  let maxLayer = 0;
+  for (const value of Object.values(layer)) {
+    if (value > maxLayer) {
+      maxLayer = value;
+    }
+  }
+
+  let hasLeftover = false;
+  for (const node of nodes) {
+    if (!visited.has(node.id)) {
+      hasLeftover = true;
+      break;
+    }
+  }
+
+  if (hasLeftover) {
+    maxLayer += 1;
+    for (const node of nodes) {
+      if (!visited.has(node.id)) {
+        layer[node.id] = maxLayer;
+      }
+    }
+  }
+
+  return layer;
+}
+
+export function selectPreviewGraph(graph: NormalizedGraph): {
+  nodes: GraphNodeInput[];
+  edges: GraphEdgeInput[];
+  seedId: string | null;
+} {
+  if (graph.nodes.length === 0) {
+    return { nodes: [], edges: [], seedId: null };
+  }
+  const known = new Set(graph.nodes.map((node) => node.id));
+  const seedId =
+    graph.blockingNodes.find((id) => known.has(id)) ??
+    graph.entryPoints.find((id) => known.has(id)) ??
+    graph.nodes[0]!.id;
+
+  const validEdges = filterValidEdges(graph.nodes, graph.edges);
+  const neighbors = new Map<string, string[]>();
+  const addNeighbor = (from: string, to: string) => {
+    let list = neighbors.get(from);
+    if (!list) {
+      list = [];
+      neighbors.set(from, list);
+    }
+    list.push(to);
+  };
+  for (const edge of validEdges) {
+    addNeighbor(edge.source_issue_id, edge.target_issue_id);
+    addNeighbor(edge.target_issue_id, edge.source_issue_id);
+  }
+
+  const selected = new Set<string>([seedId]);
+  const queue: string[] = [seedId];
+  while (queue.length > 0 && selected.size < 4) {
+    const current = queue.shift()!;
+    for (const next of neighbors.get(current) ?? []) {
+      if (selected.has(next)) continue;
+      selected.add(next);
+      queue.push(next);
+      if (selected.size >= 4) break;
+    }
+  }
+
+  const nodes = graph.nodes.filter((node) => selected.has(node.id));
+  const edges = validEdges.filter(
+    (edge) =>
+      selected.has(edge.source_issue_id) && selected.has(edge.target_issue_id),
+  );
+  return { nodes, edges, seedId };
+}
+
+export function layoutFullGraph(
+  nodes: readonly GraphNodeInput[],
+  edges: readonly GraphEdgeInput[],
+): GraphLayout {
+  if (nodes.length === 0) {
+    return { width: 420, height: 90, nodes: [], edges: [], layers: {} };
+  }
+
+  const layers = computeGraphLayers(nodes, edges);
+  let maxLayer = 0;
+  const byLayer = new Map<number, GraphNodeInput[]>();
+  for (const node of nodes) {
+    const l = layers[node.id] ?? 0;
+    if (l > maxLayer) maxLayer = l;
+    let bucket = byLayer.get(l);
+    if (!bucket) {
+      bucket = [];
+      byLayer.set(l, bucket);
+    }
+    bucket.push(node);
+  }
+
+  // Wrap any layer taller than FULL_MAX_PER_COLUMN into multiple columns.
+  const columns: { layer: number; nodes: GraphNodeInput[] }[] = [];
+  for (let l = 0; l <= maxLayer; l += 1) {
+    const bucket = byLayer.get(l) ?? [];
+    for (let i = 0; i < bucket.length; i += FULL_MAX_PER_COLUMN) {
+      columns.push({
+        layer: l,
+        nodes: bucket.slice(i, i + FULL_MAX_PER_COLUMN),
+      });
+    }
+  }
+
+  const maxRows = Math.max(...columns.map((col) => col.nodes.length), 1);
+  const contentHeight =
+    maxRows * FULL_BOX_HEIGHT + (maxRows - 1) * FULL_ROW_GAP;
+  const contentWidth =
+    columns.length * FULL_BOX_WIDTH + (columns.length - 1) * FULL_COLUMN_GAP;
+
+  const validEdges = filterValidEdges(nodes, edges);
+  const colIndexById = new Map<string, number>();
+  columns.forEach((col, colIdx) => {
+    for (const node of col.nodes) {
+      colIndexById.set(node.id, colIdx);
+    }
+  });
+
+  // Expand vertical/horizontal padding slightly if same-column or back edges exist.
+  let hasBackEdge = false;
+  let hasSameColEdge = false;
+  for (const edge of validEdges) {
+    const sc = colIndexById.get(edge.source_issue_id) ?? 0;
+    const tc = colIndexById.get(edge.target_issue_id) ?? 0;
+    if (tc < sc) hasBackEdge = true;
+    if (tc === sc) hasSameColEdge = true;
+  }
+
+  const topExtra = hasBackEdge ? 32 : 0;
+  const rightExtra = hasSameColEdge ? 28 : 0;
+  const width = Math.max(320, FULL_PADDING * 2 + contentWidth + rightExtra);
+  const height = FULL_PADDING * 2 + contentHeight + topExtra;
+
+  const positionedNodes: PositionedNode[] = [];
+  const byId = new Map<string, PositionedNode>();
+
+  columns.forEach((col, colIdx) => {
+    const colHeight =
+      col.nodes.length * FULL_BOX_HEIGHT + (col.nodes.length - 1) * FULL_ROW_GAP;
+    const startY = FULL_PADDING + topExtra + (contentHeight - colHeight) / 2;
+    const x = FULL_PADDING + colIdx * (FULL_BOX_WIDTH + FULL_COLUMN_GAP);
+    col.nodes.forEach((node, rowIdx) => {
+      const y = startY + rowIdx * (FULL_BOX_HEIGHT + FULL_ROW_GAP);
+      const positioned: PositionedNode = {
+        ...node,
+        x,
+        y,
+        width: FULL_BOX_WIDTH,
+        height: FULL_BOX_HEIGHT,
+        layer: col.layer,
+        column: colIdx,
+      };
+      positionedNodes.push(positioned);
+      byId.set(node.id, positioned);
+    });
+  });
+
+  const positionedEdges: PositionedEdge[] = validEdges.map((edge, idx) => {
+    const source = byId.get(edge.source_issue_id)!;
+    const target = byId.get(edge.target_issue_id)!;
+    const directed = edge.type !== "related_to";
+    let path: string;
+    let labelX: number;
+    let labelY: number;
+
+    if (target.column > source.column) {
+      const sx = source.x + source.width;
+      const sy = source.y + source.height / 2;
+      const tx = target.x;
+      const ty = target.y + target.height / 2;
+      const dx = Math.max(24, (tx - sx) * 0.5);
+      path = `M ${sx} ${sy} C ${sx + dx} ${sy}, ${tx - dx} ${ty}, ${tx} ${ty}`;
+      labelX = (sx + tx) / 2;
+      labelY = (sy + ty) / 2 - 6;
+    } else if (target.column === source.column) {
+      const sx = source.x + source.width;
+      const sy = source.y + source.height / 2;
+      const tx = target.x + target.width;
+      const ty = target.y + target.height / 2;
+      const offset = 36 + Math.min(24, Math.abs(ty - sy) * 0.15);
+      path = `M ${sx} ${sy} C ${sx + offset} ${sy}, ${tx + offset} ${ty}, ${tx} ${ty}`;
+      labelX = sx + offset - 6;
+      labelY = (sy + ty) / 2;
+    } else {
+      const sx = source.x + source.width / 2;
+      const sy = source.y;
+      const tx = target.x + target.width / 2;
+      const ty = target.y;
+      const arcY = Math.max(8, Math.min(sy, ty) - 34);
+      path = `M ${sx} ${sy} C ${sx} ${arcY}, ${tx} ${arcY}, ${tx} ${ty}`;
+      labelX = (sx + tx) / 2;
+      labelY = arcY - 2;
+    }
+
+    return {
+      ...edge,
+      key: `${edge.source_issue_id}::${edge.type}::${edge.target_issue_id}::${idx}`,
+      sourceLabel: source.displayId || source.id,
+      targetLabel: target.displayId || target.id,
+      path,
+      labelX,
+      labelY,
+      directed,
+    };
+  });
+
+  return {
+    width,
+    height,
+    nodes: positionedNodes,
+    edges: positionedEdges,
+    layers,
+  };
+}
+
+export function layoutPreviewGraph(
+  nodes: readonly GraphNodeInput[],
+  edges: readonly GraphEdgeInput[],
+): GraphLayout {
+  if (nodes.length === 0) {
+    return { width: 320, height: 90, nodes: [], edges: [], layers: {} };
+  }
+
+  const layers = computeGraphLayers(nodes, edges);
+  const inputOrder = new Map<string, number>();
+  nodes.forEach((n, i) => inputOrder.set(n.id, i));
+  const ordered = [...nodes].sort((a, b) => {
+    const la = layers[a.id] ?? 0;
+    const lb = layers[b.id] ?? 0;
+    if (la !== lb) return la - lb;
+    return (inputOrder.get(a.id) ?? 0) - (inputOrder.get(b.id) ?? 0);
+  });
+
+  const rows: GraphNodeInput[][] = [];
+  for (let i = 0; i < ordered.length; i += 2) {
+    rows.push(ordered.slice(i, i + 2));
+  }
+
+  const maxCols = Math.max(...rows.map((r) => r.length), 1);
+  const width =
+    PREVIEW_PADDING * 2 +
+    maxCols * PREVIEW_BOX_WIDTH +
+    (maxCols - 1) * PREVIEW_H_GAP;
+  const height =
+    PREVIEW_PADDING * 2 +
+    rows.length * PREVIEW_BOX_HEIGHT +
+    (rows.length - 1) * PREVIEW_V_GAP;
+
+  const positionedNodes: PositionedNode[] = [];
+  const byId = new Map<string, PositionedNode>();
+
+  rows.forEach((row, rowIdx) => {
+    const rowWidth =
+      row.length * PREVIEW_BOX_WIDTH + (row.length - 1) * PREVIEW_H_GAP;
+    const startX = (width - rowWidth) / 2;
+    const y = PREVIEW_PADDING + rowIdx * (PREVIEW_BOX_HEIGHT + PREVIEW_V_GAP);
+    row.forEach((node, colIdx) => {
+      const x = startX + colIdx * (PREVIEW_BOX_WIDTH + PREVIEW_H_GAP);
+      const positioned: PositionedNode = {
+        ...node,
+        x,
+        y,
+        width: PREVIEW_BOX_WIDTH,
+        height: PREVIEW_BOX_HEIGHT,
+        layer: layers[node.id] ?? 0,
+        column: colIdx,
+      };
+      positionedNodes.push(positioned);
+      byId.set(node.id, positioned);
+    });
+  });
+
+  const validEdges = filterValidEdges(nodes, edges);
+  const positionedEdges: PositionedEdge[] = validEdges.map((edge, idx) => {
+    const source = byId.get(edge.source_issue_id)!;
+    const target = byId.get(edge.target_issue_id)!;
+    const directed = edge.type !== "related_to";
+    let path: string;
+    let labelX: number;
+    let labelY: number;
+
+    if (target.y > source.y) {
+      const sx = source.x + source.width / 2;
+      const sy = source.y + source.height;
+      const tx = target.x + target.width / 2;
+      const ty = target.y;
+      const dy = Math.max(18, (ty - sy) * 0.5);
+      path = `M ${sx} ${sy} C ${sx} ${sy + dy}, ${tx} ${ty - dy}, ${tx} ${ty}`;
+      labelX = (sx + tx) / 2;
+      labelY = (sy + ty) / 2 - 4;
+    } else if (target.y === source.y) {
+      const right = target.x > source.x;
+      const sx = right ? source.x + source.width : source.x;
+      const sy = source.y + source.height / 2;
+      const tx = right ? target.x : target.x + target.width;
+      const ty = target.y + target.height / 2;
+      path = `M ${sx} ${sy} C ${(sx + tx) / 2} ${sy}, ${(sx + tx) / 2} ${ty}, ${tx} ${ty}`;
+      labelX = (sx + tx) / 2;
+      labelY = sy - 6;
+    } else {
+      const sx = source.x + source.width / 2;
+      const sy = source.y;
+      const tx = target.x + target.width / 2;
+      const ty = target.y + target.height;
+      const ctrlOffset = 40;
+      path = `M ${sx} ${sy} C ${sx - ctrlOffset} ${sy}, ${tx - ctrlOffset} ${ty}, ${tx} ${ty}`;
+      labelX = Math.min(sx, tx) - ctrlOffset + 4;
+      labelY = (sy + ty) / 2;
+    }
+
+    return {
+      ...edge,
+      key: `${edge.source_issue_id}::${edge.type}::${edge.target_issue_id}::${idx}`,
+      sourceLabel: source.displayId || source.id,
+      targetLabel: target.displayId || target.id,
+      path,
+      labelX,
+      labelY,
+      directed,
+    };
+  });
+
+  return { width, height, nodes: positionedNodes, edges: positionedEdges, layers };
+}

@@ -9,6 +9,7 @@ import Panel from "./examples/PanelExample.vue";
 import SearchHit from "./examples/SearchHitExample.vue";
 import IssueDetailExample from "./examples/IssueDetailExample.vue";
 import OverviewExample from "./examples/OverviewExample.vue";
+import GraphExample from "./examples/GraphExample.vue";
 
 function forSection(component: Component, section: string): Component {
   return defineComponent({
@@ -138,6 +139,21 @@ export const catalog: readonly CatalogItem[] = [
     title: "Overview",
     example: forSection(OverviewExample, "overview"),
     variants: ["list-100", "list-101"],
+  },
+  {
+    id: "graph",
+    title: "Graph",
+    example: GraphExample,
+    variants: [
+      "empty",
+      "isolated",
+      "preview",
+      "dependency",
+      "cycle",
+      "wide",
+      "truncated",
+      "large",
+    ],
   },
 ];
 const ids = new Set<string>();

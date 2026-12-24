@@ -2,6 +2,8 @@
 import { computed, nextTick, ref, watch } from "vue";
 import type { BoardDTO } from "../api/decoders";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
+import { normalizeBoardGraph } from "../graph/layout";
+import GraphCanvas from "../components/GraphCanvas.vue";
 import StatusCounts from "../components/StatusCounts.vue";
 import AttemptRow from "../components/AttemptRow.vue";
 import BlockerRow, { type IncomingBlocker } from "../components/BlockerRow.vue";
@@ -35,6 +37,9 @@ function formatUTC(value: string | Date): string {
 const generatedUTC = computed(() => formatUTC(props.data.generated_at));
 const lastSyncUTC = computed(() =>
   props.lastSuccess ? formatUTC(props.lastSuccess) : null,
+);
+const normalizedGraph = computed(() =>
+  normalizeBoardGraph(props.data.planning_graph),
 );
 
 // Compute all lookup maps once per snapshot update.
@@ -362,6 +367,24 @@ watch(
           </div>
         </div>
       </section>
+
+      <section class="board-panel">
+        <h2 tabindex="-1">
+          Graph preview
+          <small>{{ normalizedGraph.summary.nodeCount }}</small>
+        </h2>
+        <div class="board-panel-body">
+          <div class="preview-header-row">
+            <p class="graph-summary">
+              {{ normalizedGraph.summary.nodeCount }} nodes,
+              {{ normalizedGraph.summary.edgeCount }} edges,
+              {{ normalizedGraph.summary.entryPointCount }} entry points.
+            </p>
+            <a href="/#graph" class="open-full-graph">View all →</a>
+          </div>
+          <GraphCanvas mode="preview" :graph="normalizedGraph" />
+        </div>
+      </section>
     </template>
   </div>
 </template>
@@ -464,6 +487,21 @@ watch(
   margin: 0 0 var(--s3);
   font: var(--small);
   color: var(--muted);
+}
+.preview-header-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--s2);
+  margin-bottom: var(--s3);
+}
+.preview-header-row .graph-summary {
+  margin: 0;
+}
+.open-full-graph {
+  font: var(--small);
+  font-weight: 500;
 }
 .graph-node-list {
   margin: 0;
