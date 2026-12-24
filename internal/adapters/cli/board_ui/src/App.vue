@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import { Primitive } from 'reka-ui';
+import BoardShell from "./components/BoardShell.vue";
+import type { Bootstrap } from "./api/bootstrap";
+defineProps<{ seed: Bootstrap }>();
 </script>
-
-<template>
-  <Primitive as="div" class="rhizome-board" />
-</template>
+<template><BoardShell :page="seed.page" /></template>

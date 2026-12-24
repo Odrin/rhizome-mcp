@@ -183,3 +183,9 @@ behavior without publishing anything.
 - Active backlog and implementation status live in MCP issues, not Markdown
 
 See [SPEC.md](SPEC.md) for the specification index and [docs/06-deferred-and-open.md](docs/06-deferred-and-open.md) for known trade-offs and future work.
+
+## Board component playground
+
+Run `npm --prefix internal/adapters/cli/board_ui run playground` and open [the playground](http://127.0.0.1:4173/playground/). Stop it with Ctrl-C. Run `npm --prefix internal/adapters/cli/board_ui run test:playground` for its isolated browser checks.
+
+The catalog and deterministic examples live in `internal/adapters/cli/board_ui/playground`. To add a variant, add its name to the catalog entry and handle it in the corresponding example. Use `board --serve` for visual checks against the production board.

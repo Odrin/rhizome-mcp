@@ -1,3 +1,230 @@
+body:has(> #board-app:not([hidden])) {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+}
+
 .rhizome-board {
   box-sizing: border-box;
+  color: var(--ink);
+  font: var(--body);
+  background: var(--canvas);
+  min-height: 100vh;
+}
+.rhizome-board *,
+.themes * {
+  box-sizing: border-box;
+}
+.rhizome-board a {
+  color: var(--accent);
+  text-decoration: none;
+}
+.rhizome-board a:hover {
+  text-decoration: underline;
+}
+.rhizome-board :focus-visible,
+.themes :focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 3px;
+}
+.board-wrap {
+  width: min(1184px, 92%);
+  margin: auto;
+}
+.board-header {
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+.board-header-inner {
+  min-height: 68px;
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+.board-logo {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 20px;
+  font-weight: 680;
+  color: var(--ink) !important;
+  letter-spacing: -0.7px;
+}
+.board-header nav {
+  margin-left: 46px;
+  align-self: stretch;
+  display: flex;
+  gap: var(--s8);
+}
+.board-header nav a {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-weight: 500;
+}
+.board-header nav a[aria-current] {
+  color: var(--accent);
+  box-shadow: inset 0 -2px;
+}
+.board-actions {
+  display: flex;
+  gap: var(--s4);
+  align-items: center;
+  margin-left: auto;
+}
+.board-content {
+  padding-top: var(--s8);
+}
+.board-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.68fr) minmax(0, 1fr);
+  gap: 20px;
+}
+.icon {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.85;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+.themes {
+  display: flex;
+  padding: 3px;
+  gap: 2px;
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.themes button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--control);
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+}
+.themes button[data-state="checked"] {
+  background: var(--panel);
+  box-shadow: 0 1px 4px #10192320;
+  color: var(--ink);
+}
+.connection {
+  font-size: 13px;
+  color: var(--accent);
+}
+.connection::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 0 4px color-mix(in srgb, currentColor 10%, transparent);
+}
+.connection.stale {
+  color: var(--blocked);
+}
+.board-panel {
+  min-width: 0;
+  background: var(--panel);
+  border-radius: var(--card);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.board-panel h2 {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 0;
+  padding: var(--s4) var(--s5);
+  font: var(--heading);
+}
+.board-panel h2 small {
+  font: var(--small);
+  background: var(--subtle);
+  border-radius: var(--control);
+  padding: 1px 7px;
+}
+.board-panel-body {
+  border-top: 1px solid var(--line);
+  padding: var(--s4) var(--s5);
+  overflow-wrap: anywhere;
+}
+.status-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+.status-label.ready {
+  color: var(--ready);
+}
+.status-label.running {
+  color: var(--running);
+}
+.status-label.blocked {
+  color: var(--blocked);
+}
+.status-label.review {
+  color: var(--review);
+}
+.status-label.done {
+  color: var(--done);
+}
+@media (max-width: 940px) {
+  .board-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .board-header nav {
+    margin-left: var(--s4);
+    gap: var(--s4);
+  }
+}
+@media (max-width: 720px) {
+  .board-header-inner {
+    flex-wrap: wrap;
+    padding-top: var(--s3);
+  }
+  .board-header nav {
+    order: 4;
+    width: 100%;
+    height: 44px;
+    margin: 0;
+    justify-content: space-around;
+  }
+  .board-content {
+    padding-top: var(--s5);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rhizome-board *,
+  .themes * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+@media (max-width: 720px) {
+  .board-logo {
+    font-size: 17px;
+    gap: var(--s1);
+  }
+  .board-logo svg {
+    width: 26px;
+  }
+}
+@media (max-width: 380px) {
+  .themes button {
+    width: 27px;
+  }
 }

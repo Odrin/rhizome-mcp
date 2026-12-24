@@ -5,7 +5,9 @@
   "scripts": {
     "test:e2e": "playwright test",
     "typecheck": "vue-tsc --noEmit",
-    "build": "npm run typecheck && vite build && node scripts/assets.mjs"
+    "build": "npm run typecheck && vite build && node scripts/assets.mjs",
+    "playground": "vite --config vite.playground.config.mts",
+    "test:playground": "playwright test --config playwright.playground.config.ts"
   },
   "devDependencies": {
     "@playwright/test": "1.65.2",

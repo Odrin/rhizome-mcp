@@ -1,0 +1,92 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import ThemeSelector from "./ThemeSelector.vue";
+import ConnectionStatus from "./ConnectionStatus.vue";
+const props = defineProps<{
+  page: "board" | "search" | "issue";
+  connection?: "connecting" | "live" | "polling" | "stale";
+  lastSuccess?: string;
+  initialHash?: string;
+}>();
+const hash = ref(props.initialHash ?? location.hash);
+const sync = () => {
+  hash.value = location.hash;
+};
+onMounted(() => window.addEventListener("hashchange", sync));
+onUnmounted(() => window.removeEventListener("hashchange", sync));
+const active = computed(() =>
+  props.page === "search"
+    ? "search"
+    : props.page === "board" && hash.value === "#graph"
+      ? "graph"
+      : "overview",
+);
+</script>
+<template>
+  <div class="rhizome-board">
+    <header class="board-header">
+      <div class="board-wrap board-header-inner">
+        <a href="/" class="board-logo"
+          ><svg
+            width="32"
+            height="34"
+            viewBox="0 0 32 34"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.4"
+            stroke-linecap="round"
+            aria-hidden="true"
+          >
+            <path
+              d="M16 7v8m-11-5 8 7m14-7-8 7M16 22v9m-2-10-9 7m13-7 9 7M13 15H3m16 0h10"
+            />
+            <circle cx="16" cy="18" r="4" fill="var(--panel)" />
+            <g stroke="var(--accent)">
+              <circle cx="16" cy="4" r="2.6" />
+              <circle cx="4" cy="8" r="2.5" />
+              <circle cx="28" cy="8" r="2.5" />
+            </g>
+          </svg>
+          Rhizome</a
+        >
+        <nav aria-label="Main navigation">
+          <a href="/" :aria-current="active === 'overview' ? 'page' : undefined"
+            ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1.5" />
+              <rect x="14" y="3" width="7" height="7" rx="1.5" />
+              <rect x="3" y="14" width="7" height="7" rx="1.5" />
+              <rect x="14" y="14" width="7" height="7" rx="1.5" />
+            </svg>
+            Overview</a
+          ><a
+            href="/#graph"
+            :aria-current="active === 'graph' ? 'page' : undefined"
+            ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="9" y="2" width="6" height="6" rx="1.4" />
+              <rect x="2" y="16" width="6" height="6" rx="1.4" />
+              <rect x="16" y="16" width="6" height="6" rx="1.4" />
+              <path d="M12 8v4m-7 4v-4h14v4" />
+            </svg>
+            Graph</a
+          ><a
+            href="/search"
+            :aria-current="active === 'search' ? 'page' : undefined"
+            ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="10" cy="10" r="7" />
+              <path d="m15.2 15.2 5.2 5.2" />
+            </svg>
+            Search</a
+          >
+        </nav>
+        <div class="board-actions">
+          <slot name="actions" /><ConnectionStatus
+            v-if="connection && page !== 'search'"
+            :state="connection"
+            :last-success="lastSuccess"
+          /><ThemeSelector />
+        </div>
+      </div>
+    </header>
+    <div class="board-wrap board-content"><slot :active="active" /></div>
+  </div>
+</template>
