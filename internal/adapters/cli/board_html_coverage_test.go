@@ -94,6 +94,80 @@ func TestRenderBoardHTMLCoverage(t *testing.T) {
 		}
 	})
 
+	t.Run("static snapshot contract", func(t *testing.T) {
+		nonUTC := time.FixedZone("UTC+2", 2*3600)
+		nonUTCResult := result
+		nonUTCResult.GeneratedAt = time.Date(2026, 8, 6, 14, 0, 0, 0, nonUTC)
+		nonUTCResult.ActiveAttempts = []domain.ActiveAttemptSummary{
+			{
+				AttemptID:      "attempt-work",
+				IssueID:        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+				IssueDisplayID: "ISSUE-100",
+				IssueTitle:     "Implement export",
+				Kind:           domain.AttemptKindWork,
+				StartedAt:      time.Date(2026, 8, 6, 14, 1, 0, 0, nonUTC),
+				LeaseExpiresAt: time.Date(2026, 8, 6, 14, 16, 0, 0, nonUTC),
+			},
+		}
+		nonUTCResult.ReviewRequests = []domain.ReviewRequest{{
+			ID:                 "review-1",
+			IssueID:            "01ARZ3NDEKTSV4RRFFQ69G5FAV4",
+			Status:             domain.ReviewRequestStatusOpen,
+			TargetIssueVersion: 4,
+			CreatedAt:          time.Date(2026, 8, 6, 14, 5, 0, 0, nonUTC),
+		}}
+
+		html, err := renderBoardHTML(nonUTCResult)
+		if err != nil {
+			t.Fatalf("renderBoardHTML: %v", err)
+		}
+		for _, want := range []string{
+			`<body class="board-snapshot">`,
+			`<header class="snapshot-header">`,
+			`<main>`,
+			`id="theme-system"`,
+			`id="theme-light"`,
+			`id="theme-dark"`,
+			`url(#board-arrow)`,
+			`<details>`,
+			`Mermaid source`,
+			`Generated 2026-08-06T12:00:00Z`,
+			`2026-08-06T12:01:00Z`,
+			`2026-08-06T12:16:00Z`,
+			`2026-08-06T12:05:00Z`,
+		} {
+			if !strings.Contains(html, want) {
+				t.Fatalf("static snapshot missing %q", want)
+			}
+		}
+		for _, forbidden := range []string{
+			"<script",
+			"localStorage",
+			"<form",
+			"/issues/",
+			"http://",
+			"https://",
+			`<link rel="stylesheet"`,
+		} {
+			if strings.Contains(html, forbidden) {
+				t.Fatalf("static snapshot unexpectedly contained %q", forbidden)
+			}
+		}
+		styleStart := strings.Index(html, "<style>")
+		styleEnd := strings.Index(html, "</style>")
+		if styleStart < 0 || styleEnd <= styleStart {
+			t.Fatalf("static snapshot missing inline <style> block")
+		}
+		style := html[styleStart:styleEnd]
+		tokensIdx := strings.Index(style, "--canvas:")
+		boardCSSIdx := strings.Index(style, ".theme-controls {")
+		snapshotCSSIdx := strings.Index(style, "body.board-snapshot {")
+		printIdx := strings.Index(style, "@media print {")
+		if tokensIdx < 0 || boardCSSIdx <= tokensIdx || snapshotCSSIdx <= boardCSSIdx || printIdx <= snapshotCSSIdx {
+			t.Fatalf("inline stylesheet order mismatch: tokens=%d board=%d snapshot=%d print=%d", tokensIdx, boardCSSIdx, snapshotCSSIdx, printIdx)
+		}
+	})
+
 	t.Run("served board", func(t *testing.T) {
 		html, err := renderServedBoardHTML(result)
 		if err != nil {

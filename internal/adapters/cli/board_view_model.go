@@ -237,7 +237,7 @@ func newBoardCommonViewModel(result domain.BoardResult, includeIssueLinks bool) 
 	graphSVG := renderBoardGraphSVGWithLinks(result.PlanningGraph, includeIssueLinks)
 	vm := boardCommonViewModel{
 		Title:                       "Rhizome status board",
-		GeneratedAt:                 result.GeneratedAt.Format(time.RFC3339),
+		GeneratedAt:                 result.GeneratedAt.UTC().Format(time.RFC3339),
 		Style:                       template.CSS(boardHTMLStyle),
 		StatusCounts:                make([]boardStatusCountViewModel, 0, len(result.StatusCounts)),
 		ActiveAttempts:              make([]boardActiveAttemptViewModel, 0, len(result.ActiveAttempts)),
@@ -268,8 +268,8 @@ func newBoardCommonViewModel(result domain.BoardResult, includeIssueLinks bool) 
 			IssueTitle:      attempt.IssueTitle,
 			Kind:            string(attempt.Kind),
 			SessionLabel:    sessionLabel(attempt.SessionLabel),
-			StartedAt:       attempt.StartedAt.Format(time.RFC3339),
-			LeaseExpiresAt:  attempt.LeaseExpiresAt.Format(time.RFC3339),
+			StartedAt:       attempt.StartedAt.UTC().Format(time.RFC3339),
+			LeaseExpiresAt:  attempt.LeaseExpiresAt.UTC().Format(time.RFC3339),
 			Reservations:    reservations,
 			HasReservations: len(reservations) > 0,
 			GateProgress:    boardGateProgressText(gates, hasGates),
@@ -302,7 +302,7 @@ func newBoardCommonViewModel(result domain.BoardResult, includeIssueLinks bool) 
 			IssueLabel:    label,
 			Status:        string(request.Status),
 			TargetVersion: int(request.TargetIssueVersion),
-			CreatedAt:     request.CreatedAt.Format(time.RFC3339),
+			CreatedAt:     request.CreatedAt.UTC().Format(time.RFC3339),
 		}
 		if includeIssueLinks {
 			row.IssueHref = boardIssuePath(request.IssueID, label)
@@ -314,8 +314,10 @@ func newBoardCommonViewModel(result domain.BoardResult, includeIssueLinks bool) 
 }
 
 func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewModel {
+	common := newBoardCommonViewModel(result, false)
+	common.Style = template.CSS(boardHTMLStyle + "\n" + boardSnapshotStyle)
 	return boardStaticPageViewModel{
-		boardCommonViewModel: newBoardCommonViewModel(result, false),
+		boardCommonViewModel: common,
 	}
 }
 

@@ -214,33 +214,72 @@ func TestIntegrationBoardCommand(t *testing.T) {
 		t.Fatalf("truncation flags should all be false on small fixture project: %#v", board.Truncation)
 	}
 
-	// --output writes a fully self-contained HTML board.
+	// --output writes a fully self-contained HTML board alongside table or JSON stdout.
 	htmlPath := filepath.Join(t.TempDir(), "board.html")
-	runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--output", htmlPath)
-	htmlBytes, err := os.ReadFile(htmlPath)
-	if err != nil {
-		t.Fatalf("read board HTML output: %v", err)
+	tableWithOutput := runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--output", htmlPath)
+	if !strings.Contains(string(tableWithOutput), claim.Attempt.ID) {
+		t.Fatalf("board --output table stdout missing attempt %s:\n%s", claim.Attempt.ID, tableWithOutput)
 	}
-	htmlText := string(htmlBytes)
-	if len(strings.TrimSpace(htmlText)) == 0 {
-		t.Fatalf("board HTML output is empty")
-	}
-	if strings.Contains(htmlText, "<script src=") {
-		t.Fatalf("board HTML unexpectedly references an external script:\n%s", htmlText)
-	}
-	if strings.Contains(htmlText, `<link rel="stylesheet" href=`) {
-		t.Fatalf("board HTML unexpectedly references an external stylesheet:\n%s", htmlText)
-	}
-	if strings.Contains(htmlText, "http://") || strings.Contains(htmlText, "https://") {
-		t.Fatalf("board HTML unexpectedly contains a network URL:\n%s", htmlText)
-	}
-	if !strings.Contains(htmlText, "<svg") {
-		t.Fatalf("board HTML missing an inline <svg> planning graph:\n%s", htmlText)
-	}
-	for _, want := range []string{openIssue.DisplayID, readyIssue.DisplayID, blockedIssue.DisplayID, reviewIssue.DisplayID, claim.Attempt.ID, reviewRequest.ID} {
-		if !strings.Contains(htmlText, want) {
-			t.Fatalf("board HTML missing identifier %q", want)
+	assertSelfContainedSnapshot := func(path string) {
+		t.Helper()
+		htmlBytes, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read board HTML output: %v", err)
 		}
+		htmlText := string(htmlBytes)
+		if len(strings.TrimSpace(htmlText)) == 0 {
+			t.Fatalf("board HTML output is empty")
+		}
+		for _, forbidden := range []string{
+			"<script",
+			"localStorage",
+			"/issues/",
+			"<form",
+			`<link rel="stylesheet" href=`,
+			"http://",
+			"https://",
+		} {
+			if strings.Contains(htmlText, forbidden) {
+				t.Fatalf("board HTML unexpectedly contains %q:\n%s", forbidden, htmlText)
+			}
+		}
+		for _, want := range []string{
+			`<body class="board-snapshot">`,
+			`id="theme-system"`,
+			`@media print`,
+			`Mermaid source`,
+			`<svg`,
+			openIssue.DisplayID,
+			readyIssue.DisplayID,
+			blockedIssue.DisplayID,
+			reviewIssue.DisplayID,
+			claim.Attempt.ID,
+			reviewRequest.ID,
+		} {
+			if !strings.Contains(htmlText, want) {
+				t.Fatalf("board HTML missing %q", want)
+			}
+		}
+	}
+	assertSelfContainedSnapshot(htmlPath)
+
+	jsonHTMLPath := filepath.Join(t.TempDir(), "board-json.html")
+	jsonWithOutput := runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--format", "json", "--output", jsonHTMLPath)
+	var boardWithOutput struct {
+		ActiveAttempts []struct {
+			AttemptID string `json:"attempt_id"`
+		} `json:"active_attempts"`
+	}
+	if err := json.Unmarshal(jsonWithOutput, &boardWithOutput); err != nil {
+		t.Fatalf("decode board --format json --output stdout: %v\noutput:\n%s", err, jsonWithOutput)
+	}
+	assertSelfContainedSnapshot(jsonHTMLPath)
+
+	// --serve and --output remain mutually exclusive.
+	mutualPath := filepath.Join(t.TempDir(), "mutual.html")
+	mutualStdout, mutualStderr, _ := runIntegrationCommandExpectingFailure(t, env.repository, "--data-root", env.dataRoot, "board", "--serve", "--output", mutualPath)
+	if !strings.Contains(mutualStdout+mutualStderr, "mutually exclusive") {
+		t.Fatalf("expected mutual-exclusion error, got stdout=%q stderr=%q", mutualStdout, mutualStderr)
 	}
 }
 

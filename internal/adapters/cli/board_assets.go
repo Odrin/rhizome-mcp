@@ -19,6 +19,7 @@ var boardAssetsFS embed.FS
 
 var (
 	boardHTMLStyle         = mustReadBoardAsset("board_ui/src/styles/tokens.css") + "\n" + mustReadBoardAsset("board_assets/board.css")
+	boardSnapshotStyle     = mustReadBoardAsset("board_ui/dist/snapshot.css")
 	boardLiveRefreshScript = mustReadBoardAsset("board_assets/board_live.js")
 	boardSearchScript      = mustReadBoardAsset("board_assets/board_search.js")
 	boardPreviewStyle      = mustReadBoardAsset("board_ui/dist/board.css")
