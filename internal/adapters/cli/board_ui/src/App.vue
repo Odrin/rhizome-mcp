@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import BoardShell from "./components/BoardShell.vue";
 import Search from "./pages/Search.vue";
 import Issue from "./pages/Issue.vue";
@@ -42,9 +42,59 @@ const issueLive =
     : null;
 
 const activeLive = boardLive ?? issueLive;
+const searchConnection = ref<"connecting" | "live" | "stale">("connecting");
+let searchEvents: EventSource | undefined;
+function stopSearchEvents() {
+  searchEvents?.close();
+  searchEvents = undefined;
+}
+function startSearchEvents() {
+  if (
+    props.seed.page !== "search" ||
+    searchEvents ||
+    document.visibilityState === "hidden"
+  )
+    return;
+  searchConnection.value = "connecting";
+  try {
+    searchEvents = new EventSource("/api/events");
+    searchEvents.addEventListener("open", () => {
+      searchConnection.value = "live";
+    });
+    searchEvents.addEventListener("ready", () => {
+      searchConnection.value = "live";
+    });
+    searchEvents.addEventListener("board_error", () => {
+      searchConnection.value = "stale";
+    });
+    searchEvents.addEventListener("error", () => {
+      searchConnection.value = "stale";
+    });
+  } catch {
+    searchConnection.value = "stale";
+  }
+}
+function searchVisibility() {
+  if (document.visibilityState === "hidden") stopSearchEvents();
+  else startSearchEvents();
+}
+onMounted(() => {
+  if (props.seed.page !== "search") return;
+  startSearchEvents();
+  document.addEventListener("visibilitychange", searchVisibility);
+  window.addEventListener("pagehide", stopSearchEvents);
+  window.addEventListener("pageshow", startSearchEvents);
+});
+onUnmounted(() => {
+  stopSearchEvents();
+  document.removeEventListener("visibilitychange", searchVisibility);
+  window.removeEventListener("pagehide", stopSearchEvents);
+  window.removeEventListener("pageshow", startSearchEvents);
+});
 
 const shellConnection = computed(() => {
-  if (!activeLive) return undefined;
+  if (!activeLive)
+    return props.seed.page === "search" ? searchConnection.value : undefined;
   return activeLive.status.value === "unavailable"
     ? "stale"
     : activeLive.status.value;

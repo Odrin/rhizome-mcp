@@ -23,7 +23,7 @@ test("direct search hydrates server seed without extra /api/search or stuck Sear
       "2 results",
     );
     expect(searchRequests).toEqual([]);
-    expect(eventsRequests).toEqual([]);
+    expect(eventsRequests).toHaveLength(1);
     const duplicateIds = await page.evaluate(() => {
       const ids = Array.from(document.querySelectorAll("[id]"), (el) => el.id);
       return ids.length - new Set(ids).size;
@@ -54,12 +54,12 @@ test("empty query resets without API call; direct ISSUE-N and ULID queries work"
     expect(searchRequests).toEqual([]);
 
     await app.getByLabel("Search query").fill("   ");
-    await app.getByRole("button", { name: "Search" }).click();
+    await app.getByLabel("Search query").press("Enter");
     expect(searchRequests).toEqual([]);
 
     // Direct ISSUE-N match
     await app.getByLabel("Search query").fill("ISSUE-2");
-    await app.getByRole("button", { name: "Search" }).click();
+    await app.getByLabel("Search query").press("Enter");
     await expect(app.locator("[data-board-search-results] li").first()).toContainText(
       "ISSUE-2",
     );
@@ -69,10 +69,8 @@ test("empty query resets without API call; direct ISSUE-N and ULID queries work"
     const issues = await fixture.call("list_issues", {});
     const issue2 = issues.items.find((i: any) => i.display_id === "ISSUE-2");
     await app.getByLabel("Search query").fill(issue2.id);
-    await app.getByRole("button", { name: "Search" }).click();
-    await expect(app.locator("[data-board-search-results] li").first()).toContainText(
-      issue2.id,
-    );
+    await app.getByLabel("Search query").press("Enter");
+    await expect(app.locator("[data-board-search-results] li").first()).toContainText("ISSUE-2");
     expect(searchRequests).toHaveLength(2);
   } finally {
     await fixture.close();
@@ -153,9 +151,9 @@ test("multi-type URL preserved, abort races drop stale responses, history restor
     });
 
     await app.getByLabel("Search query").fill("slow_query");
-    await app.getByRole("button", { name: "Search" }).click();
+    await app.getByLabel("Search query").press("Enter");
     await app.getByLabel("Search query").fill("fast_query");
-    await app.getByRole("button", { name: "Search" }).click();
+    await app.getByLabel("Search query").press("Enter");
     await expect(app.getByText("Winning fast result")).toBeVisible();
     releaseSlow();
     await page.waitForTimeout(200);
@@ -299,14 +297,14 @@ test("deduplication, append retry retaining rows, 400 safe error, and hostile/or
 
     // 400 safe error
     await app.getByLabel("Search query").fill("bad_400");
-    await app.getByRole("button", { name: "Search" }).click();
+    await app.getByLabel("Search query").press("Enter");
     await expect(app.locator("[data-board-search-status]")).toContainText(
       "invalid entity type filter",
     );
 
     // 500 error + retry
     await app.getByLabel("Search query").fill("flaky_500");
-    await app.getByRole("button", { name: "Search" }).click();
+    await app.getByLabel("Search query").press("Enter");
     await expect(app.locator("[data-board-search-status]")).toContainText(
       "Search temporarily unavailable",
     );
@@ -315,7 +313,7 @@ test("deduplication, append retry retaining rows, 400 safe error, and hostile/or
 
     // Paged results + hostile snippet + orphan + append failure retains rows + dedupe
     await app.getByLabel("Search query").fill("paged");
-    await app.getByRole("button", { name: "Search" }).click();
+    await app.getByLabel("Search query").press("Enter");
     await expect(app.locator("[data-board-search-results] li")).toHaveCount(2);
     expect(await page.evaluate(() => (window as any).__xss ?? null)).toBeNull();
     await expect(
@@ -353,10 +351,30 @@ test("include_archived=true query parameter is preserved on /search", async ({
     await page.goto(`${fixture.url}/search?q=payment&include_archived=true`);
     await expect(app.getByText("Including archived records.")).toBeVisible();
     await app.getByLabel("Search query").fill("webhook");
-    await app.getByRole("button", { name: "Search" }).click();
+    await app.getByLabel("Search query").press("Enter");
     await expect.poll(() => seenParams.length).toBe(1);
     expect(seenParams[0]).toBe("true");
   } finally {
     await fixture.close();
   }
+});
+
+test("archived switch responds to keyboard and clearing resets results", async ({ binary, page }) => {
+  const fixture = await BoardFixture.create(binary, "seeded");
+  const app = page.locator("#board-app");
+  const requests: string[] = [];
+  page.on("request", (req) => { if (new URL(req.url()).pathname === "/api/search") requests.push(req.url()); });
+  try {
+    await page.goto(`${fixture.url}/search?q=payment`);
+    const toggle = app.getByRole("switch", { name: "Include archived" });
+    await toggle.focus();
+    await page.keyboard.press("Space");
+    await expect(toggle).toHaveAttribute("data-state", "checked");
+    await expect.poll(() => requests.length).toBe(1);
+    expect(new URL(requests[0]!).searchParams.get("include_archived")).toBe("true");
+    await expect(page).toHaveURL(/include_archived=true/);
+    await app.getByLabel("Search query").fill("");
+    await expect(app.locator("[data-board-search-results] li")).toHaveCount(0);
+    expect(requests).toHaveLength(1);
+  } finally { await fixture.close(); }
 });

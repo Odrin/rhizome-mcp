@@ -77,9 +77,14 @@ body:has(> #board-app:not([hidden])) {
 .board-content {
   padding-top: var(--s8);
 }
+.board-footer { padding: var(--s6) 0 var(--s8); color: var(--muted); font: var(--small); }
+.rhizome-board .board-logo:hover, .rhizome-board .board-header nav a:hover { text-decoration: none; color: var(--ink); }
+.themes button:hover { color: var(--accent); }
+.rhizome-board h1 { letter-spacing: -.9px; }
+.rhizome-board h2 { letter-spacing: -.3px; }
 .board-columns {
   display: grid;
-  grid-template-columns: minmax(0, 1.68fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.68fr) minmax(368px, 1fr);
   gap: 20px;
 }
 .icon {
@@ -118,6 +123,7 @@ body:has(> #board-app:not([hidden])) {
   color: var(--ink);
 }
 .connection {
+  font-weight: 500;
   font-size: 13px;
   color: var(--accent);
 }

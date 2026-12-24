@@ -24,11 +24,12 @@ for (const kind of ['board', 'issue', 'search']) {
     await expect(page.locator('main[data-board-main]')).toHaveCount(1);
     await expect(page.locator('main[data-board-main]')).toHaveAttribute('id', 'board-app');
     expect(await page.locator('main:not([hidden])').count()).toBe(1);
+    await expect(page.locator('footer:visible')).toHaveCount(1);
     expect(await page.evaluate(() => { const ids = Array.from(document.querySelectorAll('[id]'), el => el.id); return ids.length === new Set(ids).size; })).toBe(true);
     if (kind !== 'board') expect(await page.locator('script').count()).toBeGreaterThan(0);
   });
   test(`${kind} malformed seed preserves Go fallback`, async ({ page, html }) => {
-    await page.setContent(corrupt(html[kind]!)); await expect(page.locator('main[data-board-main]')).toBeVisible(); await expect(page.locator('#board-app')).toBeHidden();
+    await page.setContent(corrupt(html[kind]!)); await expect(page.locator('main[data-board-main]')).toBeVisible(); await expect(page.locator('#board-app')).toBeHidden(); await expect(page.locator('body > footer')).toBeVisible();
   });
 }
 test('rejects malformed required fields in actual Go payloads', async ({ page, html }) => {
@@ -99,6 +100,7 @@ test('shipped binary keeps all routes legacy', async ({ binary, page }) => {
         await expect(page.locator('main[data-board-main]')).toHaveAttribute('id', 'board-app');
         await expect(page.locator('main[data-board-main]')).toBeVisible();
         await expect(page.locator('main:not([hidden])')).toHaveCount(1);
+        await expect(page.locator('footer:visible')).toHaveCount(1);
       } else {
         await expect(page.locator('#board-bootstrap')).toHaveCount(0);
         await expect(page.locator('main[data-board-main]')).toBeVisible();

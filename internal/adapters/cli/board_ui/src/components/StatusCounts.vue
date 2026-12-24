@@ -23,6 +23,7 @@ const props = withDefaults(
   defineProps<{
     counts: readonly StatusCountItem[];
     valid?: boolean;
+    interactive?: boolean;
   }>(),
   { valid: true },
 );
@@ -53,7 +54,7 @@ const items = computed<StatusCountItem[]>(() => {
 </script>
 
 <template>
-  <section class="status-counts" aria-label="Status counts">
+  <section class="status-counts metrics panel" aria-label="Status counts">
     <p v-if="!valid" class="status-counts-unavailable">
       Status counts unavailable.
     </p>
@@ -64,8 +65,10 @@ const items = computed<StatusCountItem[]>(() => {
         class="status-count-card"
         :data-status="item.effective_status"
       >
-        <StatusLabel :status="item.effective_status" />
-        <strong class="status-count-value">{{ item.count }}</strong>
+        <slot name="item" :item="item" :interactive="interactive">
+          <StatusLabel :status="item.effective_status" />
+          <strong class="status-count-value">{{ item.count }}</strong>
+        </slot>
       </li>
     </ul>
   </section>
@@ -82,32 +85,107 @@ const items = computed<StatusCountItem[]>(() => {
 }
 .status-counts-grid {
   margin: 0;
-  padding: 0;
+  padding: var(--s4) 0;
   list-style: none;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
-  gap: var(--s3);
-}
-.status-count-card {
-  display: grid;
-  gap: var(--s2);
-  padding: var(--s3) var(--s4);
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: var(--card);
   box-shadow: var(--shadow);
+}
+.status-count-card {
   min-width: 0;
+  padding: 0 var(--s6);
+  border-left: 1px solid var(--line);
+}
+.status-count-card:first-child {
+  border: 0;
+}
+.status-count-card :deep(.status-label) {
+  color: var(--muted);
+}
+.status-count-card :deep(.status-label.ready .icon) {
+  color: var(--ready);
+}
+.status-count-card :deep(.status-label.running .icon) {
+  color: var(--running);
+}
+.status-count-card :deep(.status-label.blocked .icon) {
+  color: var(--blocked);
+}
+.status-count-card :deep(.status-label.review .icon) {
+  color: var(--review);
+}
+.status-count-card :deep(.status-label.done .icon) {
+  color: var(--done);
 }
 .status-count-value {
+  display: block;
+  margin-top: var(--s1);
   font-size: 26px;
   line-height: 30px;
   font-weight: 650;
   font-variant-numeric: tabular-nums;
   color: var(--ink);
 }
+@media (max-width: 1150px) {
+  .status-count-card {
+    padding-inline: var(--s3);
+  }
+}
+@media (max-width: 940px) {
+  .status-counts-grid {
+    grid-template-columns: repeat(4, 1fr);
+    row-gap: var(--s5);
+  }
+  .status-count-card:nth-child(5) {
+    border: 0;
+  }
+}
 @media (max-width: 720px) {
   .status-counts-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(3, 1fr);
+    gap: var(--s3) 0;
+  }
+  .status-count-card {
+    padding-inline: var(--s2);
+  }
+  .status-count-card:nth-child(5) {
+    border-left: 1px solid var(--line);
+  }
+  .status-count-card:nth-child(3n + 1) {
+    border: 0;
+  }
+  .status-count-card :deep(.status-label) {
+    color: var(--muted);
+  }
+  .status-count-card :deep(.status-label.ready .icon) {
+    color: var(--ready);
+  }
+  .status-count-card :deep(.status-label.running .icon) {
+    color: var(--running);
+  }
+  .status-count-card :deep(.status-label.blocked .icon) {
+    color: var(--blocked);
+  }
+  .status-count-card :deep(.status-label.review .icon) {
+    color: var(--review);
+  }
+  .status-count-card :deep(.status-label.done .icon) {
+    color: var(--done);
+  }
+  .status-count-value {
+    font-size: 21px;
+    line-height: 24px;
+  }
+}
+@media (max-width: 380px) {
+  .status-counts-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .status-count-card:nth-child(n) {
+    border: 0;
   }
 }
 </style>

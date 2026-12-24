@@ -19,7 +19,7 @@ test("seeded overview separates blocked status from blocked rows, groups attempt
   });
   try {
     await page.goto(fixture.url);
-    await expect(app.getByRole("heading", { name: "Rhizome status board" })).toBeVisible();
+    await expect(app.getByRole("heading", { name: "Status board" })).toBeVisible();
     await expect(app.locator(".connection")).toHaveText("Live");
 
     // Seeded fixture has 1 issue with effective_status=blocked (ISSUE-4),
@@ -36,7 +36,7 @@ test("seeded overview separates blocked status from blocked rows, groups attempt
     await expect(app.locator(".res-path")).toContainText("internal/payments");
 
     // Hash toggle to #graph keeps single /api/events SSE stream mounted.
-    await app.getByRole("link", { name: "Graph" }).click();
+    await app.getByRole("link", { name: "Graph", exact: true }).click();
     await expect(
       app.getByRole("heading", { name: "Planning graph", exact: true }),
     ).toBeVisible();
@@ -45,7 +45,7 @@ test("seeded overview separates blocked status from blocked rows, groups attempt
 
     // Pure hash change back to Overview (note: BoardShell's href="/" triggers a document reload).
     await page.goBack();
-    await expect(app.getByRole("heading", { name: "Rhizome status board" })).toBeVisible();
+    await expect(app.getByRole("heading", { name: "Status board" })).toBeVisible();
     expect(sseRequests).toHaveLength(1);
 
     const duplicateIds = await page.evaluate(() => {
@@ -112,7 +112,7 @@ test("overview preserves open disclosures across live SSE update and restores fo
     });
     await expect(app.locator(".attempt-row")).toHaveCount(1, { timeout: 10_000 });
     await expect(
-      app.getByRole("heading", { name: /Active \(leased\) attempts/ }),
+      app.getByRole("heading", { name: /Active attempts/ }),
     ).toBeFocused();
   } finally {
     await fixture.close();
@@ -129,7 +129,7 @@ test("overview handles 100 vs 101 boundary and responsive viewports without over
     try {
       await page.goto(fixture.url);
       await expect(app.locator(".connection")).toHaveText("Live");
-      await app.getByRole("link", { name: "Graph" }).click();
+      await app.getByRole("link", { name: "Graph", exact: true }).click();
       await expect(app.locator(".graph-node-row")).toHaveCount(100);
       if (kind === "101") {
         await expect(app.locator(".truncation")).toBeVisible();

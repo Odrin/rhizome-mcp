@@ -29,7 +29,7 @@ test("status-counts, attempt-row, blocker-row, and review-row cover all required
   await toggle.focus();
   await page.keyboard.press("Enter");
   await expect(page.getByText("01ATT00000000000000000001")).toBeVisible();
-  await expect(page.getByText("internal/payments")).toBeVisible();
+  await expect(page.locator(".attempt-details").getByText("internal/payments")).toBeVisible();
 
   // Unnamed session + none apply gates
   await page.goto("/playground/?example=attempt-row&variant=unnamed");
@@ -43,7 +43,7 @@ test("status-counts, attempt-row, blocker-row, and review-row cover all required
   // Combined blocker shows both manual reason and dependency count
   await page.goto("/playground/?example=blocker-row&variant=combined");
   await expect(page.getByText("Frozen until release sign-off.")).toBeVisible();
-  await expect(page.getByText(/Unresolved dependencies:/)).toBeVisible();
+  await expect(page.getByText(/Blocked by/)).toBeVisible();
 
   // Review missing owner falls back safely to issue_id
   await page.goto("/playground/?example=review-row&variant=missing-owner");

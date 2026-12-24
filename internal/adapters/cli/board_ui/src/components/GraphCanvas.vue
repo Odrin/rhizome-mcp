@@ -10,6 +10,7 @@ import {
 import { renderMermaid } from "../graph/mermaid";
 import GraphNode from "./GraphNode.vue";
 import IssueLink from "./IssueLink.vue";
+import StatusLabel from "./StatusLabel.vue";
 import EmptyState from "./EmptyState.vue";
 import TruncationNotice from "./TruncationNotice.vue";
 
@@ -71,9 +72,7 @@ watch(
 );
 
 const mermaidText = computed(() =>
-  props.showMermaid
-    ? renderMermaid(props.graph.nodes, props.graph.edges)
-    : "",
+  props.showMermaid ? renderMermaid(props.graph.nodes, props.graph.edges) : "",
 );
 
 const svgWidth = computed(() =>
@@ -92,9 +91,6 @@ function zoomIn() {
 }
 function zoomOut() {
   zoom.value = Math.max(25, zoom.value - 25);
-}
-function resetZoom() {
-  zoom.value = 100;
 }
 function fitZoom() {
   const el = viewportRef.value;
@@ -133,26 +129,42 @@ function onFocusNode(node: PositionedNode) {
 
 <template>
   <div class="graph-canvas" :data-graph-mode="mode">
-    <div v-if="mode === 'preview' && graph.nodes.length" class="graph-preview-meta">
-      <span>
-        Showing {{ displayNodes.length }} of {{ graph.retainedNodeCount }} retained
-        node(s)
-      </span>
-      <span v-if="graph.summary.entryPointCount > 0">
-        · {{ graph.summary.entryPointCount }} entry point(s)
-      </span>
-    </div>
-
-    <div v-if="mode === 'full' && layout.nodes.length" class="graph-toolbar" role="toolbar" aria-label="Graph zoom controls">
-      <button type="button" class="graph-btn" :disabled="zoom <= 25" @click="zoomOut">
-        Zoom out
+    <div
+      v-if="mode === 'full' && layout.nodes.length"
+      class="graph-toolbar"
+      role="toolbar"
+      aria-label="Graph zoom controls"
+    >
+      <span class="edge-key"
+        ><span><i class="legend-line"></i> Parent → child</span
+        ><span><i class="legend-line blocks"></i> Blocks</span></span
+      ><slot name="toolbar-controls" />
+      <button
+        type="button"
+        class="graph-btn"
+        aria-label="Zoom out"
+        :disabled="zoom <= 25"
+        @click="zoomOut"
+      >
+        −
       </button>
-      <span class="zoom-readout" role="status" aria-live="polite">{{ zoom }}%</span>
-      <button type="button" class="graph-btn" :disabled="zoom >= 200" @click="zoomIn">
-        Zoom in
+      <span class="zoom-readout" role="status" aria-live="polite"
+        >{{ zoom }}%</span
+      >
+      <button
+        type="button"
+        class="graph-btn"
+        aria-label="Zoom in"
+        :disabled="zoom >= 200"
+        @click="zoomIn"
+      >
+        +
       </button>
-      <button type="button" class="graph-btn" @click="resetZoom">100%</button>
-      <button type="button" class="graph-btn" @click="fitZoom">Fit</button>
+      <button type="button" class="graph-btn" aria-label="Fit" @click="fitZoom">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5" />
+        </svg>
+      </button>
     </div>
 
     <div v-if="focusedNode" class="focused-readout" role="status">
@@ -172,7 +184,9 @@ function onFocusNode(node: PositionedNode) {
         :width="svgWidth"
         :height="svgHeight"
         role="img"
-        :aria-label="mode === 'preview' ? 'Planning graph preview' : 'Planning graph'"
+        :aria-label="
+          mode === 'preview' ? 'Planning graph preview' : 'Planning graph'
+        "
       >
         <defs>
           <marker
@@ -255,11 +269,16 @@ function onFocusNode(node: PositionedNode) {
       </svg>
     </div>
 
-    <div v-if="showLegend" class="graph-legend" aria-label="Edge legend">
-      <span class="legend-item"><i class="swatch-contains" aria-hidden="true"></i> contains</span>
-      <span class="legend-item"><i class="swatch-blocks" aria-hidden="true"></i> blocks (dashed)</span>
-      <span class="legend-item"><i class="swatch-related" aria-hidden="true"></i> related_to (dotted, undirected)</span>
-      <span class="legend-item"><i class="swatch-duplicates" aria-hidden="true"></i> duplicates</span>
+    <div v-if="mode === 'preview'" class="preview-legend">
+      <span><i class="legend-line"></i> Parent → child</span
+      ><span><i class="legend-line blocks"></i> Blocks</span>
+    </div>
+    <div v-if="showLegend" class="graph-legend" aria-label="Status legend">
+      <StatusLabel
+        v-for="status in ['open', 'ready', 'in_progress', 'blocked', 'review']"
+        :key="status"
+        :status="status"
+      />
     </div>
 
     <TruncationNotice
@@ -269,7 +288,11 @@ function onFocusNode(node: PositionedNode) {
     />
 
     <div v-if="unretainedEntryPoints.length" class="unretained-entries">
-      <strong>Additional entry points outside retained graph ({{ unretainedEntryPoints.length }}):</strong>
+      <strong
+        >Additional entry points outside retained graph ({{
+          unretainedEntryPoints.length
+        }}):</strong
+      >
       <ul class="entry-list">
         <li v-for="id in unretainedEntryPoints" :key="id">
           <IssueLink :id="id" />
@@ -277,13 +300,22 @@ function onFocusNode(node: PositionedNode) {
       </ul>
     </div>
 
-    <details v-if="layout.edges.length" class="graph-edge-details" :open="mode === 'full'">
+    <details
+      v-if="mode === 'full' && layout.edges.length"
+      class="graph-edge-details"
+    >
       <summary>Relations ({{ layout.edges.length }})</summary>
       <ul class="graph-edge-list">
         <li v-for="edge in layout.edges" :key="edge.key">
-          <IssueLink :display-id="edge.sourceLabel" :id="edge.source_issue_id" />
+          <IssueLink
+            :display-id="edge.sourceLabel"
+            :id="edge.source_issue_id"
+          />
           <span class="edge-dir"> {{ edgeDirectionText(edge.type) }} </span>
-          <IssueLink :display-id="edge.targetLabel" :id="edge.target_issue_id" />
+          <IssueLink
+            :display-id="edge.targetLabel"
+            :id="edge.target_issue_id"
+          />
         </li>
       </ul>
     </details>
@@ -298,14 +330,40 @@ function onFocusNode(node: PositionedNode) {
 <style scoped>
 .graph-canvas {
   display: grid;
-  gap: var(--s3);
   min-width: 0;
 }
 .graph-preview-meta {
   font: var(--small);
   color: var(--muted);
 }
+.legend-line {
+  display: inline-block;
+  width: 22px;
+  border-top: 2px solid var(--edge);
+  vertical-align: middle;
+}
+.legend-line.blocks {
+  border-top: 2px dashed var(--blocked);
+}
+.preview-legend {
+  display: flex;
+  justify-content: center;
+  gap: var(--s5);
+  text-align: center;
+  padding: var(--s3);
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font: var(--small);
+}
+.edge-key {
+  display: flex;
+  gap: var(--s5);
+  margin-right: auto;
+  color: var(--muted);
+  font: var(--small);
+}
 .graph-toolbar {
+  padding: var(--s3);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -343,18 +401,34 @@ function onFocusNode(node: PositionedNode) {
 .graph-viewport {
   overflow: auto;
   max-width: 100%;
-  border: 1px solid var(--line);
-  border-radius: var(--control);
-  background: var(--canvas);
+  border-block: 1px solid var(--line);
+  background:
+    radial-gradient(
+        color-mix(in srgb, var(--muted) 23%, transparent) 0.8px,
+        transparent 1px
+      )
+      center/16px 16px,
+    var(--canvas);
+}
+.graph-canvas[data-graph-mode="full"] .graph-viewport {
+  min-height: 536px;
+  display: flex;
+  align-items: center;
+}
+.graph-canvas[data-graph-mode="full"] .graph-svg {
+  margin: auto;
+  flex: none;
 }
 .graph-svg {
   display: block;
 }
 .graph-bg {
-  fill: var(--canvas);
+  fill: transparent;
 }
 .graph-edge {
   stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 .edge-contains {
   stroke: var(--edge);
@@ -387,7 +461,9 @@ function onFocusNode(node: PositionedNode) {
 .graph-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--s3);
+  gap: var(--s5);
+  justify-content: center;
+  padding: var(--s5);
   font: var(--small);
   color: var(--muted);
 }
@@ -439,6 +515,10 @@ function onFocusNode(node: PositionedNode) {
 .edge-dir {
   color: var(--muted);
   font: var(--code);
+}
+.graph-edge-details,
+.graph-mermaid {
+  padding: var(--s3) var(--s5);
 }
 .graph-edge-details summary,
 .graph-mermaid summary {

@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from "vue";
 import type { BoardDTO } from "../api/decoders";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
-import { normalizeBoardGraph } from "../graph/layout";
+import { normalizeBoardGraph, selectPreviewGraph } from "../graph/layout";
 import GraphCanvas from "../components/GraphCanvas.vue";
 import StatusCounts from "../components/StatusCounts.vue";
 import AttemptRow from "../components/AttemptRow.vue";
@@ -52,7 +52,10 @@ const indexed = computed(() => {
   const visibleAttemptIds = new Set(
     props.data.active_attempts.map((a) => a.attempt_id),
   );
-  const reservationsByAttempt = new Map<string, BoardDTO["active_reservations"]>();
+  const reservationsByAttempt = new Map<
+    string,
+    BoardDTO["active_reservations"]
+  >();
   const unlistedGroups: {
     attemptId: string;
     issueId: string;
@@ -86,13 +89,17 @@ const indexed = computed(() => {
   }
 
   const nodeLabelById = new Map<string, string>();
+  const nodeTitleById = new Map<string, string>();
   for (const node of props.data.planning_graph.nodes) {
     const id = String(node.id ?? "");
     const displayId =
       typeof node.display_id === "string" && node.display_id.trim()
         ? node.display_id.trim()
         : id;
-    if (id) nodeLabelById.set(id, displayId);
+    if (id) {
+      nodeLabelById.set(id, displayId);
+      nodeTitleById.set(id, String(node.title ?? ""));
+    }
   }
 
   const incomingBlockersByIssue = new Map<string, IncomingBlocker[]>();
@@ -105,7 +112,9 @@ const indexed = computed(() => {
     }
     list.push({
       id: edge.source_issue_id,
-      displayId: nodeLabelById.get(edge.source_issue_id) ?? edge.source_issue_id,
+      displayId:
+        nodeLabelById.get(edge.source_issue_id) ?? edge.source_issue_id,
+      title: nodeTitleById.get(edge.source_issue_id),
     });
   }
 
@@ -156,7 +165,8 @@ watch(
     }
 
     const lostAttemptFocus =
-      focusedAttemptId.value !== null && !attemptIds.has(focusedAttemptId.value);
+      focusedAttemptId.value !== null &&
+      !attemptIds.has(focusedAttemptId.value);
     const lostReviewFocus =
       focusedReviewId.value !== null && !reviewIds.has(focusedReviewId.value);
 
@@ -180,212 +190,265 @@ watch(
   <div class="overview-page">
     <header class="overview-header">
       <div>
-        <h1>{{ active === "graph" ? "Planning graph" : "Rhizome status board" }}</h1>
+        <h1>Status board</h1>
         <p class="overview-timestamps">
-          Snapshot generated: <span class="mono">{{ generatedUTC }}</span>
-          <template v-if="lastSyncUTC">
-            · Last sync: <span class="mono">{{ lastSyncUTC }}</span>
-          </template>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 7v5l3 2" />
+          </svg>
+          Updated <span>{{ generatedUTC.slice(11) }}</span>
         </p>
       </div>
       <p v-if="status === 'stale'" class="stale-banner" role="status">
-        Data may be stale. Showing last good snapshot<template v-if="lastSyncUTC">
-          from {{ lastSyncUTC }}
-        </template>.
+        Data may be stale. Showing last good snapshot<template
+          v-if="lastSyncUTC"
+        >
+          from {{ lastSyncUTC }} </template
+        >.
       </p>
     </header>
 
-    <template v-if="active === 'graph'">
-      <section class="board-panel">
-        <h2 tabindex="-1">
-          Planning graph
-          <small>{{ data.planning_graph.summary.node_count }}</small>
-        </h2>
-        <div class="board-panel-body">
-          <p class="graph-summary">
-            {{ data.planning_graph.summary.node_count }} nodes,
-            {{ data.planning_graph.summary.edge_count }} edges,
-            {{ data.planning_graph.summary.entry_point_count }} entry points,
-            {{ data.planning_graph.summary.blocking_node_count }} blocking nodes.
-          </p>
-          <EmptyState
-            v-if="!data.planning_graph.nodes.length"
-            message="No issues yet."
-          />
-          <ul v-else class="graph-node-list">
-            <li
-              v-for="node in data.planning_graph.nodes"
-              :key="String(node.id)"
-              class="graph-node-row"
+    <StatusCounts :counts="data.status_counts" />
+    <div class="board-columns overview-columns">
+      <div class="overview-stack">
+        <slot name="before-attempts" />
+
+        <section class="board-panel" @focusin="onAttemptsFocusIn">
+          <h2 ref="attemptsHeading" tabindex="-1">
+            <svg
+              class="icon running-icon"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
             >
-              <IssueLink
-                :display-id="typeof node.display_id === 'string' ? node.display_id : null"
-                :id="String(node.id)"
-              />
-              <StatusLabel :status="String(node.effective_status ?? node.status ?? '')" />
-              <span class="graph-node-title">{{ String(node.title ?? "") }}</span>
-            </li>
-          </ul>
-          <TruncationNotice
-            :truncated="data.planning_graph.truncated"
-            :limit="data.planning_graph.retained_node_count || 100"
-            noun="graph nodes"
-          />
-        </div>
-      </section>
-    </template>
-
-    <template v-else>
-      <StatusCounts :counts="data.status_counts" />
-
-      <section class="board-panel" @focusin="onAttemptsFocusIn">
-        <h2 ref="attemptsHeading" tabindex="-1">
-          Active (leased) attempts
-          <small>{{ countLabel(data.active_attempts.length, data.truncation.active_attempts) }}</small>
-        </h2>
-        <div class="board-panel-body panel-flush">
-          <div v-if="!data.active_attempts.length" class="panel-pad">
-            <EmptyState message="No active attempts." />
-          </div>
-          <template v-else>
-            <div class="attempt-col-headers" aria-hidden="true">
-              <span>Issue</span>
-              <span>Session</span>
-              <span>Gates</span>
-              <span>Lease expires</span>
-              <span></span>
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 5v14" />
+            </svg>
+            Active attempts
+            <small>{{
+              countLabel(
+                data.active_attempts.length,
+                data.truncation.active_attempts,
+              )
+            }}</small
+            ><slot name="header-actions" panel="attempts" />
+          </h2>
+          <div class="board-panel-body panel-flush">
+            <div v-if="!data.active_attempts.length" class="panel-pad">
+              <EmptyState message="No active attempts." />
             </div>
-            <ul class="row-list">
-              <AttemptRow
-                v-for="attempt in data.active_attempts"
-                :key="attempt.attempt_id"
-                :attempt="attempt"
-                :gate="indexed.gatesByAttempt.get(attempt.attempt_id) ?? null"
-                :reservations="indexed.reservationsByAttempt.get(attempt.attempt_id) ?? []"
-                :expanded="Boolean(expandedAttempts[attempt.attempt_id])"
-                @toggle="toggleAttempt(attempt.attempt_id)"
+            <template v-else>
+              <div class="attempt-col-headers" aria-hidden="true">
+                <span>Issue</span>
+                <span>Session</span>
+                <span>Gates</span>
+                <span>Lease left</span>
+                <span></span>
+              </div>
+              <ul class="row-list">
+                <AttemptRow
+                  v-for="attempt in data.active_attempts"
+                  :key="attempt.attempt_id"
+                  :attempt="attempt"
+                  :snapshot-at="data.generated_at"
+                  :gate="indexed.gatesByAttempt.get(attempt.attempt_id) ?? null"
+                  :reservations="
+                    indexed.reservationsByAttempt.get(attempt.attempt_id) ?? []
+                  "
+                  :expanded="Boolean(expandedAttempts[attempt.attempt_id])"
+                  @toggle="toggleAttempt(attempt.attempt_id)"
+                />
+              </ul>
+            </template>
+            <div
+              v-if="
+                data.truncation.active_attempts ||
+                data.truncation.active_reservations
+              "
+              class="panel-pad notices"
+            >
+              <TruncationNotice
+                :truncated="data.truncation.active_attempts"
+                :limit="100"
+                noun="active attempts"
+              />
+              <TruncationNotice
+                :truncated="data.truncation.active_reservations"
+                :limit="100"
+                noun="active reservations"
+              />
+            </div>
+          </div>
+        </section>
+
+        <section v-if="indexed.unlistedGroups.length" class="board-panel">
+          <h2 tabindex="-1">
+            Unlisted reservation holders
+            <small>{{ indexed.unlistedGroups.length }}</small
+            ><slot name="header-actions" panel="unlisted" />
+          </h2>
+          <div class="board-panel-body">
+            <ul class="unlisted-list">
+              <li
+                v-for="group in indexed.unlistedGroups"
+                :key="group.attemptId"
+                class="unlisted-group"
+              >
+                <div class="unlisted-head">
+                  <IssueLink
+                    :display-id="group.issueDisplayId"
+                    :id="group.issueId"
+                  />
+                  <code class="mono break-all">{{ group.attemptId }}</code>
+                </div>
+                <ul class="unlisted-res">
+                  <li v-for="res in group.items" :key="res.id">
+                    <span class="res-kind">{{ res.kind }}</span>
+                    <code class="mono break-all">{{ res.display_value }}</code>
+                  </li>
+                </ul>
+              </li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="board-panel">
+          <h2 tabindex="-1">
+            <svg
+              class="icon blocked-icon"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="9" />
+              <path d="m6 18 12-12" />
+            </svg>
+            Blocked issues
+            <small>{{
+              countLabel(
+                data.blocked_issues.length,
+                data.truncation.blocked_issues,
+              )
+            }}</small
+            ><slot name="header-actions" panel="blockers" />
+          </h2>
+          <div class="board-panel-body panel-flush">
+            <div v-if="!data.blocked_issues.length" class="panel-pad">
+              <EmptyState message="No blocked issues." />
+            </div>
+            <ul v-else class="row-list">
+              <BlockerRow
+                v-for="issue in data.blocked_issues"
+                :key="String(issue.id)"
+                :id="String(issue.id)"
+                :display-id="
+                  typeof issue.display_id === 'string' ? issue.display_id : null
+                "
+                :title="String(issue.title ?? '')"
+                :effective-status="
+                  String(issue.effective_status ?? issue.status ?? '')
+                "
+                :blocked-reason="
+                  typeof issue.blocked_reason === 'string'
+                    ? issue.blocked_reason
+                    : null
+                "
+                :unresolved-blocker-count="
+                  Number(issue.unresolved_blocker_count ?? 0)
+                "
+                :incoming-blockers="
+                  indexed.incomingBlockersByIssue.get(String(issue.id)) ?? []
+                "
               />
             </ul>
-          </template>
-          <div
-            v-if="data.truncation.active_attempts || data.truncation.active_reservations"
-            class="panel-pad notices"
-          >
-            <TruncationNotice
-              :truncated="data.truncation.active_attempts"
-              :limit="100"
-              noun="active attempts"
-            />
-            <TruncationNotice
-              :truncated="data.truncation.active_reservations"
-              :limit="100"
-              noun="active reservations"
-            />
+            <div
+              v-if="data.truncation.blocked_issues"
+              class="panel-pad notices"
+            >
+              <TruncationNotice
+                :truncated="data.truncation.blocked_issues"
+                :limit="100"
+                noun="blocked issues"
+              />
+            </div>
           </div>
-        </div>
-      </section>
+        </section>
 
-      <section v-if="indexed.unlistedGroups.length" class="board-panel">
+        <section class="board-panel" @focusin="onReviewsFocusIn">
+          <h2 ref="reviewsHeading" tabindex="-1">
+            <svg
+              class="icon review-icon"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+            Review requests
+            <small>{{
+              countLabel(
+                data.review_requests.length,
+                data.truncation.review_requests,
+              )
+            }}</small
+            ><slot name="header-actions" panel="reviews" />
+          </h2>
+          <div class="board-panel-body panel-flush">
+            <div v-if="!data.review_requests.length" class="panel-pad">
+              <EmptyState message="No open review requests." />
+            </div>
+            <ul v-else class="row-list">
+              <ReviewRow
+                v-for="review in data.review_requests"
+                :key="review.id"
+                :review="review"
+                :snapshot-at="data.generated_at"
+                :expanded="Boolean(expandedReviews[review.id])"
+                @toggle="toggleReview(review.id)"
+              />
+            </ul>
+            <div
+              v-if="data.truncation.review_requests"
+              class="panel-pad notices"
+            >
+              <TruncationNotice
+                :truncated="data.truncation.review_requests"
+                :limit="100"
+                noun="review requests"
+              />
+            </div>
+          </div>
+        </section>
+      </div>
+      <section class="board-panel overview-preview">
         <h2 tabindex="-1">
-          Unlisted reservation holders
-          <small>{{ indexed.unlistedGroups.length }}</small>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="9" y="2" width="6" height="6" rx="1" />
+            <rect x="2" y="16" width="6" height="6" rx="1" />
+            <rect x="16" y="16" width="6" height="6" rx="1" />
+            <path d="M12 8v4m-7 4v-4h14v4" />
+          </svg>
+          Planning graph <slot name="header-actions" panel="graph" />
         </h2>
-        <div class="board-panel-body">
-          <ul class="unlisted-list">
-            <li v-for="group in indexed.unlistedGroups" :key="group.attemptId" class="unlisted-group">
-              <div class="unlisted-head">
-                <IssueLink :display-id="group.issueDisplayId" :id="group.issueId" />
-                <code class="mono break-all">{{ group.attemptId }}</code>
-              </div>
-              <ul class="unlisted-res">
-                <li v-for="res in group.items" :key="res.id">
-                  <span class="res-kind">{{ res.kind }}</span>
-                  <code class="mono break-all">{{ res.display_value }}</code>
-                </li>
-              </ul>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <section class="board-panel">
-        <h2 tabindex="-1">
-          Blocked issues
-          <small>{{ countLabel(data.blocked_issues.length, data.truncation.blocked_issues) }}</small>
-        </h2>
-        <div class="board-panel-body panel-flush">
-          <div v-if="!data.blocked_issues.length" class="panel-pad">
-            <EmptyState message="No blocked issues." />
-          </div>
-          <ul v-else class="row-list">
-            <BlockerRow
-              v-for="issue in data.blocked_issues"
-              :key="String(issue.id)"
-              :id="String(issue.id)"
-              :display-id="typeof issue.display_id === 'string' ? issue.display_id : null"
-              :title="String(issue.title ?? '')"
-              :effective-status="String(issue.effective_status ?? issue.status ?? '')"
-              :blocked-reason="typeof issue.blocked_reason === 'string' ? issue.blocked_reason : null"
-              :unresolved-blocker-count="Number(issue.unresolved_blocker_count ?? 0)"
-              :incoming-blockers="indexed.incomingBlockersByIssue.get(String(issue.id)) ?? []"
-            />
-          </ul>
-          <div v-if="data.truncation.blocked_issues" class="panel-pad notices">
-            <TruncationNotice
-              :truncated="data.truncation.blocked_issues"
-              :limit="100"
-              noun="blocked issues"
-            />
-          </div>
-        </div>
-      </section>
-
-      <section class="board-panel" @focusin="onReviewsFocusIn">
-        <h2 ref="reviewsHeading" tabindex="-1">
-          Open review requests
-          <small>{{ countLabel(data.review_requests.length, data.truncation.review_requests) }}</small>
-        </h2>
-        <div class="board-panel-body panel-flush">
-          <div v-if="!data.review_requests.length" class="panel-pad">
-            <EmptyState message="No open review requests." />
-          </div>
-          <ul v-else class="row-list">
-            <ReviewRow
-              v-for="review in data.review_requests"
-              :key="review.id"
-              :review="review"
-              :expanded="Boolean(expandedReviews[review.id])"
-              @toggle="toggleReview(review.id)"
-            />
-          </ul>
-          <div v-if="data.truncation.review_requests" class="panel-pad notices">
-            <TruncationNotice
-              :truncated="data.truncation.review_requests"
-              :limit="100"
-              noun="review requests"
-            />
-          </div>
-        </div>
-      </section>
-
-      <section class="board-panel">
-        <h2 tabindex="-1">
-          Graph preview
-          <small>{{ normalizedGraph.summary.nodeCount }}</small>
-        </h2>
-        <div class="board-panel-body">
-          <div class="preview-header-row">
-            <p class="graph-summary">
-              {{ normalizedGraph.summary.nodeCount }} nodes,
-              {{ normalizedGraph.summary.edgeCount }} edges,
-              {{ normalizedGraph.summary.entryPointCount }} entry points.
-            </p>
-            <a href="/#graph" class="open-full-graph">View all →</a>
-          </div>
+        <div class="board-panel-body preview-body">
           <GraphCanvas mode="preview" :graph="normalizedGraph" />
+          <div class="preview-numbers">
+            <span
+              >Nodes shown:
+              <b
+                >{{ selectPreviewGraph(normalizedGraph).nodes.length }} of
+                {{ normalizedGraph.summary.nodeCount }}</b
+              ></span
+            ><span
+              >Entry points:
+              <b>{{ normalizedGraph.summary.entryPointCount }}</b></span
+            ><span
+              >Blocking issues:
+              <b>{{ normalizedGraph.summary.blockingNodeCount }}</b></span
+            >
+          </div>
+          <a href="/#graph" class="open-full-graph">Open graph →</a>
         </div>
       </section>
-    </template>
+    </div>
   </div>
 </template>
 
@@ -395,9 +458,68 @@ watch(
   gap: var(--s5);
   padding-bottom: var(--s8);
 }
-.overview-header {
+.running-icon {
+  color: var(--running);
+}
+.blocked-icon {
+  color: var(--blocked);
+}
+.review-icon {
+  color: var(--review);
+}
+.overview-stack {
   display: grid;
+  gap: var(--s4);
+  align-content: start;
+  min-width: 0;
+}
+.overview-preview {
+  align-self: stretch;
+}
+.preview-body {
+  padding: 0;
+}
+.preview-body .open-full-graph {
+  margin: 0 var(--s5) var(--s5);
+}
+.preview-body :deep(.graph-svg) {
+  margin: auto;
+  max-width: 100%;
+  height: auto;
+}
+.preview-numbers {
+  display: flex;
+  justify-content: space-around;
   gap: var(--s2);
+  padding: var(--s4) 0;
+  font: var(--small);
+  color: var(--muted);
+}
+.preview-numbers b {
+  display: block;
+  color: var(--ink);
+}
+.open-full-graph {
+  display: block;
+  text-align: center;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  padding: var(--s2);
+}
+.overview-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--s2);
+}
+.overview-header > div {
+  display: contents;
+}
+@media (max-width: 720px) {
+  .overview-header {
+    flex-direction: column;
+    align-items: flex-start;
+  }
 }
 .overview-header h1 {
   margin: 0;
@@ -405,6 +527,9 @@ watch(
   color: var(--ink);
 }
 .overview-timestamps {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   margin: var(--s1) 0 0;
   font: var(--small);
   color: var(--muted);
@@ -446,7 +571,7 @@ watch(
 }
 .attempt-col-headers {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.3fr) 82px;
+  grid-template-columns: minmax(0, 1fr) 95px 64px 75px 30px;
   gap: var(--s3);
   padding: var(--s2) var(--s4);
   font: var(--small);

@@ -147,9 +147,9 @@ test("examples show their prescribed states and active navigation", async ({
   page,
 }) => {
   await page.goto("/playground/?example=tokens&variant=default");
-  for (const label of ["Semantic colors", "Text sizes", "Spacing", "Radii"])
+  for (const label of ["Surfaces & text", "Issue states", "Typography", "Spacing · px", "Components"])
     await expect(page.getByRole("heading", { name: label })).toBeVisible();
-  await expect(page.locator(".swatch")).toHaveCount(16);
+  await expect(page.locator(".swatch")).toHaveCount(8);
   await page.goto("/playground/?example=status-label&variant=all");
   for (const status of [
     "Open",

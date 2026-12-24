@@ -14,12 +14,18 @@ defineProps<{
     <template v-else>
       <p class="gate-summary" :class="gates.state">
         <template v-if="gates.state === 'complete'">
-          All {{ gates.satisfiedCount }}/{{ gates.requirementCount }} requirements satisfied.
+          All {{ gates.satisfiedCount }}/{{ gates.requirementCount }}
+          requirements satisfied.
         </template>
         <template v-else>
-          {{ gates.satisfiedCount }}/{{ gates.requirementCount }} requirements satisfied.
+          {{ gates.satisfiedCount }}/{{ gates.requirementCount }} requirements
+          satisfied.
         </template>
       </p>
+      <div v-if="gates.satisfiedCount > 0" class="gate-satisfied">
+        <span>{{ gates.satisfiedCount }} requirements</span
+        ><span>Satisfied</span>
+      </div>
       <p class="gate-meta">
         Evaluated at <code>{{ gates.enforcementPoint }}</code>
         <template v-if="gates.snapshotFingerprint">
@@ -28,8 +34,14 @@ defineProps<{
         <template v-else> · live policies</template>
       </p>
       <ul v-if="gates.unmet.length" class="gate-unmet">
-        <li v-for="(item, idx) in gates.unmet" :key="`${item.policyId}::${item.requirementKey}::${idx}`">
-          <div class="gate-key"><code>{{ item.requirementKey }}</code></div>
+        <li
+          v-for="(item, idx) in gates.unmet"
+          :key="`${item.policyId}::${item.requirementKey}::${idx}`"
+        >
+          <div class="gate-key">
+            <code>{{ item.requirementKey }}</code>
+            <span class="gate-tag">Unmet</span>
+          </div>
           <div class="gate-reason">{{ item.reason }}</div>
           <div class="gate-next">
             <strong>Next action:</strong>
@@ -61,6 +73,13 @@ defineProps<{
 .gate-summary.none {
   color: var(--muted);
 }
+.gate-satisfied {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--s2);
+  color: var(--accent);
+  font: var(--small);
+}
 .gate-meta {
   margin: 0;
   font: var(--small);
@@ -70,6 +89,15 @@ defineProps<{
 .gate-key code {
   font: var(--code);
   word-break: break-all;
+}
+.gate-key {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--s2);
+}
+.gate-tag {
+  color: var(--blocked);
+  font: var(--small);
 }
 .gate-unmet {
   margin: 0;

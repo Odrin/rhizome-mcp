@@ -24,10 +24,15 @@ test("theme follows system, persists overrides, and survives refresh and routes"
     );
     await page.getByLabel("Dark").check();
     await page.getByLabel("Dark").focus();
-    await page.evaluate(async () => {
-      const c = (window as any).__rhizomeBoardLiveClient;
-      await c.refreshContent(await (await fetch(location.href)).text());
-    });
+    if (process.env.BOARD_TEST_RENDERER === "preview") {
+      await board.call("update_issue", { issue_id: "ISSUE-2", expected_version: 1, changes: { title: "Theme refresh check" } });
+      await expect(page.locator(".attempt-row").getByText("Theme refresh check")).toBeVisible();
+    } else {
+      await page.evaluate(async () => {
+        const c = (window as any).__rhizomeBoardLiveClient;
+        await c.refreshContent(await (await fetch(location.href)).text());
+      });
+    }
     await expect(page.getByLabel("Dark")).toBeChecked();
     await expect(page.getByLabel("Dark")).toBeFocused();
     await page.reload();
@@ -49,10 +54,9 @@ test("theme follows system, persists overrides, and survives refresh and routes"
     await page.getByLabel("Light").focus();
     await page.keyboard.press("ArrowRight");
     await expect(page.getByLabel("Dark")).toBeChecked();
-    await expect(page.locator("svg .graph-background").first()).toHaveCSS(
-      "fill",
-      "rgb(16, 18, 20)",
-    );
+    if (process.env.BOARD_TEST_RENDERER !== "preview") {
+      await expect(page.locator("svg .graph-background").first()).toHaveCSS("fill", "rgb(16, 18, 20)");
+    }
   } finally {
     await board.close();
   }
@@ -140,7 +144,7 @@ test("prepaint override is applied before body and synchronized without a theme 
     expect(await page.evaluate(() => (window as any).__themeBeforeControls))
       .toEqual({ theme: "dark", bg: "rgb(16, 18, 20)" });
     await expect(page.getByLabel("Dark")).toBeChecked();
-    expect(await page.locator("html").getAttribute("data-theme")).toBeNull();
+    expect(await page.locator("html").getAttribute("data-theme")).toBe(process.env.BOARD_TEST_RENDERER === "preview" ? "dark" : null);
     await expect(page.locator("body")).toHaveCSS(
       "background-color",
       "rgb(16, 18, 20)",
@@ -174,6 +178,12 @@ test(
             await page.keyboard.press("Tab");
             await page.getByLabel(theme).focus();
             await expect(page.getByLabel(theme)).toBeFocused();
+            if (process.env.BOARD_TEST_RENDERER === "preview") {
+              await expect(page.locator(".attempt-row").first()).toContainText("Long title");
+              expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+              await page.screenshot({ path: testInfo.outputPath(`${theme.toLowerCase()}-${width}.png`), fullPage: true });
+              continue;
+            }
             const metrics = await page.evaluate(() => {
               const rgb = (s: string) =>
                 (s.match(/[\d.]+/g) || []).slice(0, 3).map(Number);

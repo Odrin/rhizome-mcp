@@ -10,12 +10,17 @@ defineProps<{
 
 <template>
   <div class="reservation-list">
-    <EmptyState v-if="!reservations.length" message="No reservations recorded." />
+    <EmptyState
+      v-if="!reservations.length"
+      message="No reservations recorded."
+    />
     <ul v-else class="reservation-items">
       <li v-for="item in reservations" :key="item.id" class="reservation-row">
         <div class="reservation-head">
           <span class="reservation-kind">{{ item.kind }}</span>
-          <span class="reservation-status" :class="item.status">{{ item.status }}</span>
+          <span class="reservation-status" :class="item.status">{{
+            item.status
+          }}</span>
         </div>
         <code class="reservation-path">{{ item.displayValue }}</code>
         <div class="reservation-times">
@@ -28,6 +33,7 @@ defineProps<{
     <p v-if="hasMore" class="reservation-more">
       More reservations exist beyond this view.
     </p>
+    <slot name="footer-actions" />
   </div>
 </template>
 

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { SwitchRoot, SwitchThumb } from "reka-ui";
 import type { SearchDTO } from "../api/decoders";
 import { saveSearchReturnMarker } from "../api/issue";
 import { useSearch } from "../composables/useSearch";
@@ -12,13 +13,25 @@ const props = defineProps<{
 
 const search = useSearch(props.seed);
 
-function onFilterChange(event: Event) {
-  search.changeFilter((event.target as HTMLSelectElement).value);
+const filters = [
+  ["all", "All"],
+  ["issue", "Issues"],
+  ["comment", "Comments"],
+  ["decision", "Decisions"],
+  ["review", "Reviews"],
+  ["attempt_note", "Attempt notes"],
+];
+function changeArchived(value: boolean) {
+  search.includeArchived.value = value;
+  if (search.draftQuery.value.trim()) search.submit();
 }
 
 function handleNavigateIssue(target: string) {
   search.saveScrollSnapshot();
-  saveSearchReturnMarker(target, `${window.location.pathname}${window.location.search}`);
+  saveSearchReturnMarker(
+    target,
+    `${window.location.pathname}${window.location.search}`,
+  );
 }
 </script>
 
@@ -36,49 +49,55 @@ function handleNavigateIssue(target: string) {
       data-board-search-form
       @submit.prevent="search.submit()"
     >
-      <div class="search-field">
-        <label for="vue-search-query">Search query</label>
-        <input
-          id="vue-search-query"
-          v-model="search.draftQuery.value"
-          name="search"
-          type="search"
-          placeholder="Search issues, comments, decisions, reviews, notes…"
-          autocomplete="off"
-        />
-      </div>
-
-      <div class="search-field search-filter">
-        <label for="vue-search-type">Type</label>
-        <select
-          id="vue-search-type"
-          name="entity_type"
-          :value="search.selectedFilter.value"
-          @change="onFilterChange"
-        >
-          <option v-if="search.selectedFilter.value === 'multiple'" value="multiple" disabled>
-            Multiple ({{ search.committedEntityTypes.value.length }})
-          </option>
-          <option value="all">All</option>
-          <option value="issue">Issues</option>
-          <option value="comment">Comments</option>
-          <option value="decision">Decisions</option>
-          <option value="review">Reviews</option>
-          <option value="attempt_note">Attempt notes</option>
-        </select>
-      </div>
-
-      <button type="submit" class="search-submit">
-        Search
-      </button>
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="10" cy="10" r="7" />
+        <path d="m15.2 15.2 5.2 5.2" />
+      </svg>
+      <input
+        id="vue-search-query"
+        v-model="search.draftQuery.value"
+        name="search"
+        type="search"
+        aria-label="Search query"
+        @input="!search.draftQuery.value.trim() && search.submit()"
+        placeholder="Search issues, comments, decisions, reviews, notes…"
+        autocomplete="off"
+      />
+      <label for="include-archived">Include archived</label>
+      <SwitchRoot
+        id="include-archived"
+        class="archive-switch"
+        :model-value="search.includeArchived.value"
+        @update:model-value="changeArchived"
+      >
+        <SwitchThumb class="archive-thumb" />
+      </SwitchRoot>
+      <slot name="search-actions" />
     </form>
 
-    <p v-if="search.selectedFilter.value === 'multiple'" class="search-multi-note">
-      Active type filters: {{ search.committedEntityTypes.value.join(", ") }}. Change Type to replace.
+    <div class="filters" aria-label="Filter results by type">
+      <button
+        v-for="[value, label] in filters"
+        :key="value"
+        type="button"
+        :aria-pressed="search.selectedFilter.value === value"
+        @click="search.changeFilter(value!)"
+      >
+        {{ label }}
+      </button>
+    </div>
+
+    <p
+      v-if="search.selectedFilter.value === 'multiple'"
+      class="search-multi-note"
+    >
+      Active type filters: {{ search.committedEntityTypes.value.join(", ") }}.
+      Change Type to replace.
     </p>
 
     <p
       class="search-status"
+      :class="{ 'visually-hidden': search.viewState.value === 'success' }"
       data-board-search-status
       role="status"
       aria-live="polite"
@@ -88,9 +107,18 @@ function handleNavigateIssue(target: string) {
 
     <SectionPanel
       title="Results"
-      :count="search.viewState.value === 'success' ? search.results.value.length : undefined"
+      :count="
+        search.viewState.value === 'success'
+          ? search.results.value.length
+          : undefined
+      "
     >
-      <template v-if="search.viewState.value === 'error' || search.viewState.value === 'invalid'">
+      <template
+        v-if="
+          search.viewState.value === 'error' ||
+          search.viewState.value === 'invalid'
+        "
+      >
         <EmptyState :message="search.statusMessage.value">
           <template v-if="search.viewState.value === 'error'" #retry>
             <button type="button" class="search-action" @click="search.retry()">
@@ -123,7 +151,14 @@ function handleNavigateIssue(target: string) {
             @navigate-issue="handleNavigateIssue"
           />
         </ul>
-        <div v-if="search.canLoadMore.value || search.appendError.value || search.viewState.value === 'loading_more'" class="search-footer-actions">
+        <div
+          v-if="
+            search.canLoadMore.value ||
+            search.appendError.value ||
+            search.viewState.value === 'loading_more'
+          "
+          class="search-footer-actions"
+        >
           <button
             v-if="search.appendError.value"
             type="button"
@@ -133,14 +168,21 @@ function handleNavigateIssue(target: string) {
             Retry load more
           </button>
           <button
-            v-else-if="search.canLoadMore.value || search.viewState.value === 'loading_more'"
+            v-else-if="
+              search.canLoadMore.value ||
+              search.viewState.value === 'loading_more'
+            "
             type="button"
             class="search-action"
             data-board-search-load-more
             :disabled="search.viewState.value === 'loading_more'"
             @click="search.loadMore()"
           >
-            {{ search.viewState.value === "loading_more" ? "Loading…" : "Load more" }}
+            {{
+              search.viewState.value === "loading_more"
+                ? "Loading…"
+                : "Load more"
+            }}
           </button>
         </div>
       </template>
@@ -153,6 +195,8 @@ function handleNavigateIssue(target: string) {
   display: grid;
   gap: var(--s4);
   padding-bottom: var(--s8);
+  max-width: 860px;
+  margin: auto;
 }
 .search-header h1 {
   margin: 0;
@@ -168,13 +212,67 @@ function handleNavigateIssue(target: string) {
 .search-form {
   display: flex;
   flex-wrap: wrap;
-  align-items: end;
+  align-items: center;
   gap: var(--s3);
   padding: var(--s4);
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: var(--card);
   box-shadow: var(--shadow);
+}
+.search-form input {
+  flex: 1 1 240px;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: var(--body);
+  font-size: 16px;
+}
+.search-form label {
+  font: var(--small);
+  color: var(--muted);
+}
+.archive-switch {
+  width: 32px;
+  height: 18px;
+  padding: 3px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--muted);
+  cursor: pointer;
+}
+.archive-switch[data-state="checked"] {
+  background: var(--accent);
+}
+.archive-thumb {
+  display: block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--panel);
+}
+.archive-thumb[data-state="checked"] {
+  transform: translateX(14px);
+}
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s3);
+}
+.filters button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: var(--small);
+  cursor: pointer;
+  padding: var(--s1) var(--s3);
+  border-radius: 4px;
+}
+.filters button[aria-pressed="true"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  font-weight: 600;
 }
 .search-field {
   display: grid;
@@ -221,6 +319,15 @@ function handleNavigateIssue(target: string) {
 .search-action:disabled {
   opacity: 0.65;
   cursor: default;
+}
+.search-status.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 .search-status {
   margin: 0;

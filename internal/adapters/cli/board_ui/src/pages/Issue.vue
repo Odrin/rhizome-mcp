@@ -1,10 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import type { IssueDTO } from "../api/decoders";
-import {
-  consumeSearchReturnMarker,
-  normalizeIssueDetail,
-} from "../api/issue";
+import { consumeSearchReturnMarker, normalizeIssueDetail } from "../api/issue";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
 import { normalizeIssueGraph } from "../graph/layout";
 import SectionPanel from "../components/SectionPanel.vue";
@@ -25,6 +22,30 @@ const detail = computed(() => normalizeIssueDetail(props.data));
 const normalizedIssueGraph = computed(() =>
   normalizeIssueGraph(props.data.Graph),
 );
+const parentIssue = computed(() => {
+  const edge = detail.value.graph.edges.find(
+    (item) => item.type === "contains" && item.targetId === detail.value.id,
+  );
+  const parent =
+    edge && detail.value.graph.nodes.find((item) => item.id === edge.sourceId);
+  return parent
+    ? { id: parent.id, displayId: parent.displayId, title: parent.title }
+    : detail.value.rootIssue;
+});
+const leaseLeft = computed(() => {
+  if (!detail.value.latestAttempt) return "Unavailable";
+  const expiry = Date.parse(
+    detail.value.latestAttempt.leaseExpiresAt
+      .replace(" UTC", "Z")
+      .replace(" ", "T"),
+  );
+  const snapshot = props.lastSuccess?.getTime() ?? Date.now();
+  const seconds = Math.max(0, Math.floor((expiry - snapshot) / 1000));
+  if (!Number.isFinite(seconds)) return "Unavailable";
+  return seconds >= 60
+    ? `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+    : `${seconds}s`;
+});
 const searchReturnPath = ref<string | null>(null);
 const expandedSections = ref<Record<string, boolean>>({});
 
@@ -43,8 +64,27 @@ function handleBackToSearch(event: MouseEvent) {
   }
 }
 
+function proseBlocks(value: string): { list: boolean; lines: string[] }[] {
+  const blocks: { list: boolean; lines: string[] }[] = [];
+  let separate = false;
+  for (const line of value.split(/\r?\n/)) {
+    if (!line.trim()) {
+      separate = true;
+      continue;
+    }
+    const list = /^[-*]\s+/.test(line.trim());
+    const text = list ? line.trim().replace(/^[-*]\s+/, "") : line;
+    const previous = blocks[blocks.length - 1];
+    if (!separate && previous && previous.list === list)
+      previous.lines.push(text);
+    else blocks.push({ list, lines: [text] });
+    separate = false;
+  }
+  return blocks;
+}
+
 function isExpanded(key: string): boolean {
-  return expandedSections.value[key] ?? true;
+  return expandedSections.value[key] ?? false;
 }
 
 function setExpanded(key: string, event: Event) {
@@ -63,7 +103,7 @@ function setExpanded(key: string, event: Event) {
       >
         ← Back to search
       </a>
-      <a href="/" class="back-link">Return to board</a>
+      <a v-else href="/" class="back-link">← Overview</a>
     </nav>
 
     <div
@@ -73,43 +113,70 @@ function setExpanded(key: string, event: Event) {
     >
       <strong>Issue unavailable.</strong>
       This issue could not be found (404). It may have been removed.
-      <a href="/">Return to board</a>
     </div>
 
+    <div class="crumb">
+      <template v-if="parentIssue"
+        ><a
+          :href="`/issues/${encodeURIComponent(parentIssue.displayId || parentIssue.id)}`"
+          >{{ parentIssue.title }}</a
+        >
+        › </template
+      >{{ detail.identifier }}
+    </div>
     <header class="issue-header">
-      <h1>{{ detail.identifier }} — {{ detail.title }}</h1>
+      <h1>{{ detail.title }}</h1>
       <div class="issue-status-row">
         <StatusLabel :status="detail.effectiveStatus" />
-        <span v-if="detail.archivedAt" class="archived-badge">
-          Archived · {{ detail.archivedAt }}
-        </span>
+        <span v-if="detail.archivedAt" class="archived-badge"> Archived </span>
       </div>
+      <slot name="header-actions" />
     </header>
 
     <div class="board-columns">
       <div class="issue-main-col">
-        <SectionPanel v-if="detail.description" title="Description">
-          <p class="pre-text">{{ detail.description }}</p>
-        </SectionPanel>
-
-        <SectionPanel
-          v-if="detail.acceptanceCriteria"
-          title="Acceptance criteria"
+        <section
+          v-if="detail.description || detail.acceptanceCriteria"
+          class="board-panel prose"
         >
-          <p class="pre-text">{{ detail.acceptanceCriteria }}</p>
-        </SectionPanel>
+          <template
+            v-for="[heading, value] in [
+              ['Description', detail.description],
+              ['Acceptance criteria', detail.acceptanceCriteria],
+            ]"
+            :key="heading"
+          >
+            <template v-if="value"
+              ><h2>{{ heading }}</h2>
+              <template
+                v-for="(block, index) in proseBlocks(value)"
+                :key="index"
+                ><ul v-if="block.list">
+                  <li v-for="(line, i) in block.lines" :key="i">{{ line }}</li>
+                </ul>
+                <p v-else class="pre-text">
+                  {{ block.lines.join("\n") }}
+                </p></template
+              ></template
+            >
+          </template>
+        </section>
 
         <SectionPanel v-if="detail.blockedReason" title="Blocked reason">
           <p class="pre-text blocked-text">{{ detail.blockedReason }}</p>
         </SectionPanel>
 
-        <SectionPanel title="Workflow gates">
+        <SectionPanel
+          title="Workflow gates"
+          :count="`${detail.gates.satisfiedCount}/${detail.gates.requirementCount}`"
+        >
           <GateProgress :gates="detail.gates" />
         </SectionPanel>
 
         <SectionPanel
-          title="Activity"
+          title="Recent activity"
           :count="detail.activity.length"
+          class="activity-panel"
         >
           <ActivityList
             :items="detail.activity"
@@ -119,18 +186,18 @@ function setExpanded(key: string, event: Event) {
       </div>
 
       <div class="issue-side-col">
-        <SectionPanel title="Details">
+        <SectionPanel title="Properties" class="properties-panel">
           <dl class="detail-meta">
             <dt>Effective status</dt>
             <dd><StatusLabel :status="detail.effectiveStatus" /></dd>
             <dt>Stored status</dt>
-            <dd>{{ detail.storedStatus }}</dd>
+            <dd><StatusLabel :status="detail.storedStatus" /></dd>
             <dt>Type</dt>
-            <dd>{{ detail.type }}</dd>
+            <dd class="capitalize">{{ detail.type }}</dd>
             <dt>Priority</dt>
-            <dd>{{ detail.priority }}</dd>
+            <dd class="capitalize">{{ detail.priority }}</dd>
             <dt>Version</dt>
-            <dd>{{ detail.version }}</dd>
+            <dd>v{{ detail.version }}</dd>
             <dt>Created</dt>
             <dd>{{ detail.createdAt }}</dd>
             <dt>Updated</dt>
@@ -143,53 +210,123 @@ function setExpanded(key: string, event: Event) {
               <dt>Archived</dt>
               <dd>{{ detail.archivedAt }}</dd>
             </template>
-            <template v-if="detail.rootIssue">
-              <dt>Root issue</dt>
+            <template v-if="detail.labels.length"
+              ><dt>Labels</dt>
               <dd>
-                <IssueLink
-                  :display-id="detail.rootIssue.displayId"
-                  :id="detail.rootIssue.id"
-                />
-              </dd>
-            </template>
+                <span
+                  v-for="label in detail.labels"
+                  :key="label"
+                  class="label-chip"
+                  >{{ label }}</span
+                >
+              </dd></template
+            >
           </dl>
-          <div v-if="detail.labels.length" class="issue-labels">
-            <span v-for="label in detail.labels" :key="label" class="label-chip">
-              {{ label }}
-            </span>
-          </div>
         </SectionPanel>
 
-        <SectionPanel v-if="detail.latestAttempt" title="Latest attempt">
+        <SectionPanel
+          v-if="detail.latestAttempt"
+          :title="
+            detail.latestAttempt.finishedAt
+              ? 'Latest attempt'
+              : 'Active attempt'
+          "
+        >
           <dl class="detail-meta">
-            <dt>ID</dt>
-            <dd><code>{{ detail.latestAttempt.id }}</code></dd>
-            <dt>Kind</dt>
-            <dd>{{ detail.latestAttempt.kind }}</dd>
-            <dt>Status</dt>
-            <dd>{{ detail.latestAttempt.status }}</dd>
-            <template v-if="detail.latestAttempt.agentLabel">
-              <dt>Agent</dt>
-              <dd>{{ detail.latestAttempt.agentLabel }}</dd>
-            </template>
-            <dt>Started</dt>
-            <dd>{{ detail.latestAttempt.startedAt }}</dd>
-            <dt>Lease expires</dt>
-            <dd>{{ detail.latestAttempt.leaseExpiresAt }}</dd>
-            <template v-if="detail.latestAttempt.finishedAt">
-              <dt>Finished</dt>
-              <dd>{{ detail.latestAttempt.finishedAt }}</dd>
-            </template>
+            <dt>Session</dt>
+            <dd>{{ detail.latestAttempt.agentLabel || "Unnamed session" }}</dd>
+            <dt>Lease left</dt>
+            <dd>{{ leaseLeft }}</dd>
+            <template
+              v-if="
+                detail.reservations.some((item) => item.status === 'active')
+              "
+              ><dt>Reservation</dt>
+              <dd>
+                <code>{{
+                  detail.reservations.find((item) => item.status === "active")
+                    ?.displayValue
+                }}</code>
+              </dd></template
+            >
           </dl>
-          <p v-if="detail.latestAttempt.resultSummary" class="pre-text attempt-summary">
+          <details class="technical">
+            <summary>Technical details</summary>
+            <dl class="detail-meta">
+              <dt>ID</dt>
+              <dd>
+                <code>{{ detail.latestAttempt.id }}</code>
+              </dd>
+              <dt>Kind</dt>
+              <dd>{{ detail.latestAttempt.kind }}</dd>
+              <dt>Status</dt>
+              <dd>{{ detail.latestAttempt.status }}</dd>
+              <dt>Started</dt>
+              <dd>{{ detail.latestAttempt.startedAt }}</dd>
+              <dt>Lease expires</dt>
+              <dd>{{ detail.latestAttempt.leaseExpiresAt }}</dd>
+              <template v-if="detail.latestAttempt.finishedAt"
+                ><dt>Finished</dt>
+                <dd>{{ detail.latestAttempt.finishedAt }}</dd></template
+              >
+            </dl>
+          </details>
+          <p
+            v-if="detail.latestAttempt.resultSummary"
+            class="pre-text attempt-summary"
+          >
             {{ detail.latestAttempt.resultSummary }}
           </p>
         </SectionPanel>
 
+        <SectionPanel
+          v-if="
+            detail.graph.edges.some(
+              (edge) =>
+                edge.sourceId === detail.id || edge.targetId === detail.id,
+            )
+          "
+          title="Dependencies"
+        >
+          <ul class="dependency-list">
+            <li
+              v-for="(edge, index) in detail.graph.edges.filter(
+                (edge) =>
+                  edge.sourceId === detail.id || edge.targetId === detail.id,
+              )"
+              :key="index"
+            >
+              {{
+                edge.type === "blocks"
+                  ? edge.sourceId === detail.id
+                    ? "Blocks"
+                    : "Blocked by"
+                  : edge.type === "contains"
+                    ? edge.targetId === detail.id
+                      ? "Parent"
+                      : "Child"
+                    : edge.type
+              }}
+              <IssueLink
+                :id="
+                  edge.sourceId === detail.id ? edge.targetId : edge.sourceId
+                "
+                :display-id="
+                  edge.sourceId === detail.id
+                    ? edge.targetLabel
+                    : edge.sourceLabel
+                "
+              />
+              →
+            </li>
+          </ul>
+        </SectionPanel>
         <SectionPanel v-if="detail.openReview" title="Open review">
           <dl class="detail-meta">
             <dt>ID</dt>
-            <dd><code>{{ detail.openReview.id }}</code></dd>
+            <dd>
+              <code>{{ detail.openReview.id }}</code>
+            </dd>
             <dt>Status</dt>
             <dd>{{ detail.openReview.status }}</dd>
             <dt>Target version</dt>
@@ -200,16 +337,15 @@ function setExpanded(key: string, event: Event) {
         </SectionPanel>
 
         <SectionPanel v-if="detail.latestDecision" title="Latest decision">
-          <p class="decision-title"><strong>{{ detail.latestDecision.title }}</strong></p>
+          <p class="decision-title">
+            <strong>{{ detail.latestDecision.title }}</strong>
+          </p>
           <p v-if="detail.latestDecision.summary" class="pre-text">
             {{ detail.latestDecision.summary }}
           </p>
         </SectionPanel>
 
-        <SectionPanel
-          title="Reservations"
-          :count="detail.reservations.length"
-        >
+        <SectionPanel title="Reservations" :count="detail.reservations.length">
           <ReservationList
             :reservations="detail.reservations"
             :has-more="detail.hasMoreReservations"
@@ -226,7 +362,8 @@ function setExpanded(key: string, event: Event) {
             @toggle="setExpanded('graph-edges', $event)"
           >
             <summary>
-              {{ detail.graph.nodes.length }} node(s), {{ detail.graph.edges.length }} relation(s)
+              {{ detail.graph.nodes.length }} node(s),
+              {{ detail.graph.edges.length }} relation(s)
             </summary>
             <div class="issue-graph-wrap">
               <GraphCanvas
@@ -265,6 +402,47 @@ function setExpanded(key: string, event: Event) {
   gap: var(--s2);
   align-items: center;
 }
+.capitalize {
+  text-transform: capitalize;
+}
+.technical {
+  margin-top: var(--s3);
+  color: var(--muted);
+  font: var(--small);
+}
+.technical summary {
+  cursor: pointer;
+}
+.crumb {
+  font: var(--small);
+  color: var(--muted);
+}
+.issue-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+}
+.prose {
+  padding: var(--s6);
+}
+.prose h2 {
+  padding: 0 0 var(--s2);
+}
+.prose p + h2 {
+  margin-top: var(--s6);
+}
+.prose ul {
+  padding-left: var(--s5);
+}
+.dependency-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--s3);
+}
 .issue-header h1 {
   margin: 0;
   font: var(--title);
@@ -272,7 +450,6 @@ function setExpanded(key: string, event: Event) {
   overflow-wrap: anywhere;
 }
 .issue-status-row {
-  margin-top: var(--s2);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -285,6 +462,9 @@ function setExpanded(key: string, event: Event) {
   border: 1px solid var(--line);
   border-radius: var(--control);
   padding: 2px 8px;
+}
+.activity-panel :deep(.board-panel-body) {
+  padding: 0;
 }
 .issue-main-col,
 .issue-side-col {
@@ -315,6 +495,16 @@ function setExpanded(key: string, event: Event) {
   grid-template-columns: auto minmax(0, 1fr);
   gap: var(--s1) var(--s3);
   font: var(--small);
+}
+.properties-panel :deep(.detail-meta dt),
+.properties-panel :deep(.detail-meta dd) {
+  border-top: 1px solid var(--line);
+  padding-top: var(--s2);
+}
+.properties-panel :deep(.detail-meta dt:first-child),
+.properties-panel :deep(.detail-meta dd:nth-child(2)) {
+  border-top: 0;
+  padding-top: 0;
 }
 .detail-meta dt {
   color: var(--muted);

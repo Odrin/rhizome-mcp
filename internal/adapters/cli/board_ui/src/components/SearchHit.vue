@@ -74,7 +74,6 @@ export function formatEntityType(entityType: string): string {
 
 <script setup lang="ts">
 import { computed } from "vue";
-import IssueLink from "./IssueLink.vue";
 
 const props = defineProps<{
   hit: SearchHitItem;
@@ -87,9 +86,13 @@ const emit = defineEmits<{
 const segments = computed(() => parseSnippetSegments(props.hit.snippet));
 const entityLabel = computed(() => formatEntityType(props.hit.entity_type));
 const ownerTarget = computed(() => {
-  const display = typeof props.hit.issue_display_id === "string" ? props.hit.issue_display_id.trim() : "";
+  const display =
+    typeof props.hit.issue_display_id === "string"
+      ? props.hit.issue_display_id.trim()
+      : "";
   if (display) return display;
-  const id = typeof props.hit.issue_id === "string" ? props.hit.issue_id.trim() : "";
+  const id =
+    typeof props.hit.issue_id === "string" ? props.hit.issue_id.trim() : "";
   return id || "";
 });
 
@@ -106,27 +109,54 @@ function handleOwnerClick(event: MouseEvent) {
 
 <template>
   <li class="search-hit" data-board-search-result>
-    <div class="search-hit-header">
-      <strong class="search-hit-title">{{ hit.title || hit.entity_id }}</strong>
-      <span class="search-hit-meta">
-        <span class="search-hit-type">{{ entityLabel }}</span>
-        <span aria-hidden="true"> · </span>
-        <code class="search-hit-id">{{ hit.entity_id }}</code>
-      </span>
-    </div>
-    <div class="search-hit-owner" @click="handleOwnerClick">
-      <IssueLink
-        :display-id="hit.issue_display_id"
-        :id="hit.issue_id"
-        text="No owning issue"
-      />
-    </div>
-    <p v-if="segments.length" class="search-hit-snippet">
-      <template v-for="(seg, idx) in segments" :key="idx">
-        <mark v-if="seg.marked">{{ seg.text }}</mark>
-        <template v-else>{{ seg.text }}</template>
+    <svg class="icon hit-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <template v-if="hit.entity_type === 'issue'">
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 5v14" />
       </template>
-    </p>
+      <template v-else-if="hit.entity_type === 'decision'">
+        <path d="m12 2 10 10-10 10L2 12z" />
+        <path d="m8 12 3 3 5-6" />
+      </template>
+      <template v-else-if="hit.entity_type === 'review'">
+        <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z" />
+        <circle cx="12" cy="12" r="3" />
+      </template>
+      <template v-else-if="hit.entity_type === 'comment'">
+        <path d="M4 3h16v14H9l-5 4z" />
+      </template>
+      <template v-else>
+        <path d="M5 2h10l4 4v16H5z" />
+        <path d="M9 11h6m-6 4h6" />
+      </template>
+    </svg>
+    <div class="hit-content">
+      <div class="search-hit-meta">
+        <span class="search-hit-type">{{ entityLabel }}</span
+        ><template v-if="ownerTarget">
+          · {{ hit.issue_display_id || "Issue" }}</template
+        >
+      </div>
+      <strong class="search-hit-title">{{ hit.title || entityLabel }}</strong>
+      <p v-if="segments.length" class="search-hit-snippet">
+        <template v-for="(seg, idx) in segments" :key="idx"
+          ><mark v-if="seg.marked">{{ seg.text }}</mark
+          ><template v-else>{{ seg.text }}</template></template
+        >
+      </p>
+      <details>
+        <summary aria-label="Record details">⋯</summary>
+        <code>{{ hit.entity_id }}</code
+        ><span v-if="!ownerTarget"> · No owning issue</span>
+      </details>
+    </div>
+    <div v-if="ownerTarget" class="search-hit-owner" @click="handleOwnerClick">
+      <a
+        :href="`/issues/${encodeURIComponent(ownerTarget)}`"
+        :aria-label="`View ${ownerTarget}`"
+        >→</a
+      >
+    </div>
   </li>
 </template>
 
@@ -136,6 +166,10 @@ function handleOwnerClick(event: MouseEvent) {
   border-top: 1px solid var(--line);
   list-style: none;
   overflow-wrap: anywhere;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: var(--s3);
+  align-items: start;
 }
 .search-hit:first-child {
   border-top: 0;
@@ -145,6 +179,23 @@ function handleOwnerClick(event: MouseEvent) {
   flex-wrap: wrap;
   align-items: baseline;
   gap: var(--s1) var(--s3);
+}
+.hit-icon {
+  color: var(--accent);
+}
+.hit-content summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.search-hit-title {
+  display: block;
+  font-size: 15px;
+  margin-top: var(--s1);
+}
+.hit-content details {
+  display: inline-block;
+  font: var(--small);
+  color: var(--muted);
 }
 .search-hit-title {
   font-weight: 600;
@@ -174,8 +225,8 @@ function handleOwnerClick(event: MouseEvent) {
   overflow-wrap: anywhere;
 }
 .search-hit-snippet mark {
-  background: color-mix(in srgb, var(--focus) 22%, transparent);
-  color: var(--ink);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
   padding: 0 2px;
   border-radius: 3px;
 }

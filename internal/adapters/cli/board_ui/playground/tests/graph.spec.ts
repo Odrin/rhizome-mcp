@@ -20,9 +20,7 @@ test("graph variants render arrows, keyboard labels, edge list, zoom/fit, and ho
 
   await page.goto("/playground/?example=graph&variant=preview");
   await expect(page.locator(".graph-node-row")).toHaveCount(4);
-  await expect(page.locator(".graph-preview-meta")).toContainText(
-    "Showing 4 of 6 retained",
-  );
+  await expect(page.locator(".preview-legend")).toContainText("Parent → child");
   await expect(page.locator(".truncation")).toHaveCount(0);
 
   await page.goto("/playground/?example=graph&variant=dependency");
@@ -49,13 +47,14 @@ test("graph variants render arrows, keyboard labels, edge list, zoom/fit, and ho
   await expect(page.locator(".focused-readout")).toContainText("Epic root");
 
   // HTML edge list exposes direction.
+  await page.locator(".graph-edge-details summary").click();
   await expect(page.locator(".graph-edge-list")).toContainText("→ blocks");
   await expect(page.locator(".graph-edge-list")).toContainText("↔ related_to");
 
   // Zoom controls step by 25%.
   await page.getByRole("button", { name: "Zoom in" }).click();
   await expect(page.locator(".zoom-readout")).toHaveText("125%");
-  await page.getByRole("button", { name: "100%" }).click();
+  await page.getByRole("button", { name: "Zoom out" }).click();
   await expect(page.locator(".zoom-readout")).toHaveText("100%");
   await page.getByRole("button", { name: "Fit" }).click();
   const fitText = await page.locator(".zoom-readout").innerText();

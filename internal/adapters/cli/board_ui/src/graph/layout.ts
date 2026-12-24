@@ -481,8 +481,11 @@ export function layoutPreviewGraph(
   });
 
   const rows: GraphNodeInput[][] = [];
-  for (let i = 0; i < ordered.length; i += 2) {
-    rows.push(ordered.slice(i, i + 2));
+  for (const node of ordered) {
+    const layer = layers[node.id] ?? 0;
+    const previous = rows[rows.length - 1];
+    if (!previous || (layers[previous[0]!.id] ?? 0) !== layer || previous.length === 2) rows.push([node]);
+    else previous.push(node);
   }
 
   const maxCols = Math.max(...rows.map((r) => r.length), 1);
@@ -504,7 +507,12 @@ export function layoutPreviewGraph(
     const startX = (width - rowWidth) / 2;
     const y = PREVIEW_PADDING + rowIdx * (PREVIEW_BOX_HEIGHT + PREVIEW_V_GAP);
     row.forEach((node, colIdx) => {
-      const x = startX + colIdx * (PREVIEW_BOX_WIDTH + PREVIEW_H_GAP);
+      let x = startX + colIdx * (PREVIEW_BOX_WIDTH + PREVIEW_H_GAP);
+      if (row.length === 1) {
+        const incoming = edges.find(edge => edge.type === "blocks" && edge.target_issue_id === node.id);
+        const source = incoming && byId.get(incoming.source_issue_id);
+        if (source) x = source.x;
+      }
       const positioned: PositionedNode = {
         ...node,
         x,

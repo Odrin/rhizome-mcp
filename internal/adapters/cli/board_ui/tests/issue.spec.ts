@@ -15,8 +15,15 @@ test("seeded ISSUE-2 opens without false stale, updates only its JSON resource, 
   });
   try {
     await page.goto(`${fixture.url}/issues/ISSUE-2`);
-    await expect(app.getByRole("heading", { name: /ISSUE-2/ })).toBeVisible();
+    await expect(app.getByRole("heading", { name: "Add payment provider abstraction" })).toBeVisible();
     await expect(app.locator(".connection")).toHaveText("Live");
+    const activityPanel = app.locator(".activity-panel");
+    const activityRows = activityPanel.locator(".activity-row");
+    await expect(activityRows).not.toHaveCount(0);
+    const panelBody = await activityPanel.locator(".board-panel-body").boundingBox();
+    const row = await activityRows.first().boundingBox();
+    expect(row!.x).toBeCloseTo(panelBody!.x, 1);
+    expect(row!.width).toBeCloseTo(panelBody!.width, 1);
     await expect(app.locator(".reservation-path")).toContainText(
       "internal/payments",
     );
@@ -70,7 +77,7 @@ test("issue detail renders gates, archived marker, optional suppression, stale r
       expected_version: 1,
     });
     await page.goto(`${fixture.url}/issues/ISSUE-5`);
-    await expect(app.getByText(/Archived ·/)).toBeVisible();
+    await expect(app.locator(".archived-badge")).toBeVisible();
     await expect(
       app.getByText("No workflow gate requirements apply."),
     ).toBeVisible();
@@ -96,7 +103,7 @@ test("issue detail renders gates, archived marker, optional suppression, stale r
       await route.continue();
     });
     await page.goto(`${fixture.url}/issues/ISSUE-2`);
-    const returnLink = app.getByRole("link", { name: "Return to board" });
+    const returnLink = app.getByRole("link", { name: "← Overview" });
     await returnLink.focus();
     await expect(app.locator(".connection")).toContainText("Stale", {
       timeout: 10_000,
@@ -118,7 +125,7 @@ test("issue detail renders gates, archived marker, optional suppression, stale r
     });
     await expect(app.getByRole("alert")).toContainText("Issue unavailable.");
     await expect(
-      app.getByRole("alert").getByRole("link", { name: "Return to board" }),
+      app.getByRole("link", { name: "← Overview" }),
     ).toHaveAttribute("href", "/");
   } finally {
     await fixture.close();
@@ -139,8 +146,8 @@ test("back-to-search marker appears only for matching same-tab search navigation
     // Search -> click ISSUE-2 -> Back to search appears and returns to search.
     await page.goto(`${fixture.url}/search?q=payment`);
     await expect(app.locator("[data-board-search-results] li")).toHaveCount(2);
-    await app.getByRole("link", { name: "ISSUE-2" }).click();
-    await expect(app.getByRole("heading", { name: /ISSUE-2/ })).toBeVisible();
+    await app.getByRole("link", { name: "View ISSUE-2" }).click();
+    await expect(app.getByRole("heading", { name: "Add payment provider abstraction" })).toBeVisible();
     const back = app.getByRole("link", { name: /Back to search/ });
     await expect(back).toBeVisible();
     await back.click();

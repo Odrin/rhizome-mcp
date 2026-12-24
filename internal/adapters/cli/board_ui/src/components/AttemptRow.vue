@@ -12,6 +12,8 @@ const props = defineProps<{
   gate?: GateItem | null;
   reservations: readonly ReservationItem[];
   expanded: boolean;
+  snapshotAt?: string;
+  leaseWarning?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -35,7 +37,7 @@ const sessionText = computed(() => {
 const gateSummary = computed(() => {
   if (!props.gate) return "Unavailable";
   if (props.gate.requirement_count === 0) return "None apply";
-  return `${props.gate.satisfied_count}/${props.gate.requirement_count} satisfied`;
+  return `${props.gate.satisfied_count}/${props.gate.requirement_count}`;
 });
 
 const unmetKeys = computed(() => {
@@ -48,22 +50,43 @@ const unmetKeys = computed(() => {
 
 const startedUTC = computed(() => formatUTC(props.attempt.started_at));
 const expiresUTC = computed(() => formatUTC(props.attempt.lease_expires_at));
+const leaseLeft = computed(() => {
+  const seconds = Math.max(
+    0,
+    Math.floor(
+      (Date.parse(props.attempt.lease_expires_at) -
+        Date.parse(props.snapshotAt ?? props.attempt.started_at)) /
+        1000,
+    ),
+  );
+  if (!Number.isFinite(seconds)) return "Unavailable";
+  const minutes = Math.floor(seconds / 60);
+  return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
+});
 </script>
 
 <template>
-  <li
-    class="attempt-row"
-    :data-attempt-id="attempt.attempt_id"
-  >
+  <li class="attempt-row" :data-attempt-id="attempt.attempt_id">
     <div class="attempt-main">
       <div class="attempt-cell attempt-issue">
         <span class="cell-label">Issue</span>
         <div class="issue-stack">
-          <IssueLink
-            :display-id="attempt.issue_display_id"
-            :id="attempt.issue_id"
-          />
-          <span class="issue-title">{{ attempt.issue_title }}</span>
+          <div class="issue-name">
+            <IssueLink
+              :display-id="attempt.issue_display_id"
+              :id="attempt.issue_id"
+            />
+            <span class="issue-title">{{ attempt.issue_title }}</span>
+          </div>
+          <span v-if="reservations.length" class="resource"
+            ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 6h7l2 2h9v10H3z" />
+            </svg>
+            {{ reservations[0]?.display_value
+            }}<template v-if="reservations.length > 1">
+              +{{ reservations.length - 1 }}</template
+            ></span
+          >
         </div>
       </div>
 
@@ -75,16 +98,15 @@ const expiresUTC = computed(() => formatUTC(props.attempt.lease_expires_at));
       <div class="attempt-cell attempt-gates">
         <span class="cell-label">Gates</span>
         <div class="gate-stack">
-          <span class="cell-value">{{ gateSummary }}</span>
-          <span v-if="unmetKeys.length" class="unmet-keys">
-            {{ unmetKeys.map((u) => u.key).join(", ") }}
-          </span>
+          <span class="cell-value">◉ {{ gateSummary }}</span>
         </div>
       </div>
 
       <div class="attempt-cell attempt-lease">
-        <span class="cell-label">Lease expires</span>
-        <span class="cell-value mono">{{ expiresUTC }}</span>
+        <span class="cell-label">Lease left</span>
+        <span class="cell-value mono" :class="{ warning: leaseWarning }">{{
+          leaseLeft
+        }}</span>
       </div>
 
       <div class="attempt-toggle-cell">
@@ -92,22 +114,32 @@ const expiresUTC = computed(() => formatUTC(props.attempt.lease_expires_at));
           type="button"
           class="row-toggle"
           :aria-expanded="expanded"
-          :aria-label="expanded ? `Collapse ${attempt.issue_display_id}` : `Expand ${attempt.issue_display_id}`"
+          :aria-label="
+            expanded
+              ? `Collapse ${attempt.issue_display_id}`
+              : `Expand ${attempt.issue_display_id}`
+          "
           @click="emit('toggle')"
         >
-          {{ expanded ? "Hide details" : "Details" }}
+          {{ expanded ? "▴" : "▾" }}
         </button>
       </div>
     </div>
 
+    <slot name="actions" />
     <div v-if="expanded" class="attempt-details">
       <dl class="detail-grid">
         <dt>Attempt ID</dt>
         <dd class="mono break-all">{{ attempt.attempt_id }}</dd>
         <dt>Kind</dt>
         <dd>{{ attempt.kind }}</dd>
-        <dt v-if="typeof attempt.session_id === 'string' && attempt.session_id">Session ID</dt>
-        <dd v-if="typeof attempt.session_id === 'string' && attempt.session_id" class="mono break-all">
+        <dt v-if="typeof attempt.session_id === 'string' && attempt.session_id">
+          Session ID
+        </dt>
+        <dd
+          v-if="typeof attempt.session_id === 'string' && attempt.session_id"
+          class="mono break-all"
+        >
           {{ attempt.session_id }}
         </dd>
         <dt>Started</dt>
@@ -130,7 +162,8 @@ const expiresUTC = computed(() => formatUTC(props.attempt.lease_expires_at));
         <h4>Unmet gates</h4>
         <ul class="unmet-list">
           <li v-for="(item, idx) in unmetKeys" :key="`${item.key}::${idx}`">
-            <code>{{ item.key }}</code>: {{ item.reason }}
+            <code>{{ item.key }}</code
+            >: {{ item.reason }}
           </li>
         </ul>
       </div>
@@ -150,7 +183,7 @@ const expiresUTC = computed(() => formatUTC(props.attempt.lease_expires_at));
 }
 .attempt-main {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.3fr) auto;
+  grid-template-columns: minmax(0, 1fr) 95px 64px 75px 30px;
   gap: var(--s2) var(--s3);
   align-items: start;
 }
@@ -170,13 +203,37 @@ const expiresUTC = computed(() => formatUTC(props.attempt.lease_expires_at));
   gap: 2px;
   min-width: 0;
 }
+.issue-name :deep(a) {
+  color: var(--muted);
+  font: var(--code);
+}
+.issue-name {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--s2);
+}
+.issue-title {
+  font-weight: 600;
+}
+.resource {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font: var(--small);
+  overflow-wrap: anywhere;
+}
+.warning {
+  color: var(--blocked);
+}
 .issue-title {
   color: var(--ink);
   overflow-wrap: anywhere;
 }
 .cell-value {
   color: var(--ink);
-  overflow-wrap: anywhere;
+  overflow-wrap: normal;
 }
 .unmet-keys {
   font: var(--code);
@@ -259,21 +316,33 @@ const expiresUTC = computed(() => formatUTC(props.attempt.lease_expires_at));
   font: var(--code);
   word-break: break-all;
 }
-@media (max-width: 900px) {
+@media (max-width: 720px) {
+  .attempt-row {
+    position: relative;
+  }
   .attempt-main {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
   }
-  .cell-label {
-    display: block;
-  }
-  .attempt-issue,
-  .attempt-toggle-cell {
+  .attempt-issue {
     grid-column: 1 / -1;
+    padding-right: 30px;
   }
-}
-@media (max-width: 520px) {
-  .attempt-main {
-    grid-template-columns: minmax(0, 1fr);
+  .attempt-gates .cell-label {
+    display: inline;
+  }
+  .attempt-gates {
+    display: flex;
+    gap: var(--s1);
+    white-space: nowrap;
+  }
+  .attempt-lease .cell-value::after {
+    content: " left";
+  }
+  .attempt-toggle-cell {
+    position: absolute;
+    top: var(--s3);
+    right: var(--s4);
   }
 }
 </style>

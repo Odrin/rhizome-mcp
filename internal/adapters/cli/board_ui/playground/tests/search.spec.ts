@@ -17,7 +17,7 @@ test("search-hit variants render safe owners, highlights, and literal fallbacks"
 }) => {
   // display: prefers issue_display_id
   await page.goto("/playground/?example=search-hit&variant=display");
-  await expect(page.getByRole("link", { name: "ISSUE-42" })).toHaveAttribute(
+  await expect(page.getByRole("link", { name: "View ISSUE-42" })).toHaveAttribute(
     "href",
     "/issues/ISSUE-42",
   );
@@ -28,18 +28,19 @@ test("search-hit variants render safe owners, highlights, and literal fallbacks"
   // orphan: plain text, no link
   await page.goto("/playground/?example=search-hit&variant=orphan");
   await expect(page.locator("[data-board-search-result] a")).toHaveCount(0);
+  await page.locator('summary[aria-label="Record details"]').click();
   await expect(page.getByText("No owning issue")).toBeVisible();
 
   // decision: falls back to ULID issue_id when issue_display_id is absent
   await page.goto("/playground/?example=search-hit&variant=decision");
   await expect(
-    page.getByRole("link", { name: "01ISSUE000000000000000417" }),
+    page.getByRole("link", { name: "View 01ISSUE000000000000000417" }),
   ).toHaveAttribute("href", "/issues/01ISSUE000000000000000417");
 
   // reservation: renders reservation entity type and owner link
   await page.goto("/playground/?example=search-hit&variant=reservation");
   await expect(page.locator(".search-hit-type")).toHaveText("reservation");
-  await expect(page.getByRole("link", { name: "ISSUE-2" })).toHaveAttribute(
+  await expect(page.getByRole("link", { name: "View ISSUE-2" })).toHaveAttribute(
     "href",
     "/issues/ISSUE-2",
   );

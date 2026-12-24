@@ -8,6 +8,7 @@ type ReviewItem = BoardDTO["review_requests"][number];
 const props = defineProps<{
   review: ReviewItem;
   expanded: boolean;
+  snapshotAt?: string;
 }>();
 
 const emit = defineEmits<{
@@ -28,12 +29,28 @@ const displayId = computed(() =>
 );
 
 const issueTitle = computed(() =>
-  typeof props.review.issue_title === "string" && props.review.issue_title.trim()
+  typeof props.review.issue_title === "string" &&
+  props.review.issue_title.trim()
     ? props.review.issue_title.trim()
-    : displayId.value ?? props.review.issue_id,
+    : (displayId.value ?? props.review.issue_id),
 );
 
 const createdUTC = computed(() => formatUTC(props.review.created_at));
+const age = computed(() => {
+  const seconds = Math.max(
+    0,
+    Math.floor(
+      (Date.parse(props.snapshotAt ?? props.review.created_at) -
+        Date.parse(props.review.created_at)) /
+        1000,
+    ),
+  );
+  if (!Number.isFinite(seconds)) return createdUTC.value;
+  if (seconds < 60) return `${seconds} sec ago`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)} hr ago`;
+  return `${Math.floor(seconds / 86400)} days ago`;
+});
 </script>
 
 <template>
@@ -46,20 +63,23 @@ const createdUTC = computed(() => formatUTC(props.review.created_at));
       <div class="review-meta">
         <span>v{{ review.target_issue_version }}</span>
         <span aria-hidden="true">·</span>
-        <span>{{ review.status }}</span>
-        <span aria-hidden="true">·</span>
-        <span class="mono">{{ createdUTC }}</span>
+        <span>{{ age }}</span>
       </div>
       <button
         type="button"
         class="row-toggle"
         :aria-expanded="expanded"
-        :aria-label="expanded ? `Collapse review ${review.id}` : `Expand review ${review.id}`"
+        :aria-label="
+          expanded
+            ? `Collapse review ${review.id}`
+            : `Expand review ${review.id}`
+        "
         @click="emit('toggle')"
       >
-        {{ expanded ? "Hide details" : "Details" }}
+        {{ expanded ? "▴" : "▾" }}
       </button>
     </div>
+    <slot name="actions" />
     <div v-if="expanded" class="review-details">
       <dl class="detail-grid">
         <dt>Request ID</dt>

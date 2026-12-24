@@ -72,18 +72,18 @@ test("empty board and seeded board expose their state", async ({
       ).toBeVisible();
       await expect(app.locator(".attempt-row")).toHaveCount(2);
       await app.getByRole("button", { name: "Expand ISSUE-2" }).click();
-      await expect(app.getByText("internal/payments")).toBeVisible();
-      await app.getByRole("link", { name: "Graph" }).click();
-      await expect(app.locator(".graph-summary")).toContainText(
-        "6 nodes, 5 edges",
+      await expect(app.getByText("internal/payments").first()).toBeVisible();
+      await app.getByRole("link", { name: "Graph", exact: true }).click();
+      await expect(app.locator(".graph-timestamps")).toContainText(
+        "6 nodes · 5 edges",
       );
       await expect(app.locator(".graph-node-row")).toHaveCount(6);
-      await app.getByRole("link", { name: "ISSUE-2", exact: true }).first().click();
-      await expect(app.getByRole("heading", { name: /ISSUE-2/ })).toBeVisible();
+      await app.getByRole("link", { name: /^ISSUE-2:/ }).first().click();
+      await expect(app.getByRole("heading", { name: "Add payment provider abstraction" })).toBeVisible();
       await expect(app.getByText("internal/payments").first()).toBeVisible();
-      await app.getByRole("link", { name: "Return to board" }).click();
+      await app.getByRole("link", { name: "← Overview" }).click();
       await expect(
-        app.getByRole("heading", { name: "Rhizome status board" }),
+        app.getByRole("heading", { name: "Status board" }),
       ).toBeVisible();
     } else {
       await expect(
@@ -128,7 +128,7 @@ for (const count of [100, 101] as const)
       await page.goto(board.url);
       if (isPreview) {
         const app = page.locator("#board-app");
-        await app.getByRole("link", { name: "Graph" }).click();
+        await app.getByRole("link", { name: "Graph", exact: true }).click();
         await expect(app.locator(".graph-node-row")).toHaveCount(100);
         if (count === 101) await expect(app.locator(".truncation")).toBeVisible();
         else await expect(app.locator(".truncation")).toHaveCount(0);
@@ -198,7 +198,7 @@ test("ISSUE-419 issue detail stays fresh after first SSE catch-up", async ({
       );
       await page.goto(`${board.url}/issues/ISSUE-2`);
       const app = page.locator("#board-app");
-      await expect(app.getByRole("heading", { name: /ISSUE-2/ })).toBeVisible();
+      await expect(app.getByRole("heading", { name: "Add payment provider abstraction" })).toBeVisible();
       const response = await catchup;
       expect([200, 304]).toContain(response.status());
       await expect(app.locator(".connection")).toHaveText("Live");

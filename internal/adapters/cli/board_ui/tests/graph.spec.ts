@@ -49,13 +49,11 @@ test("real board serves preview on overview, full graph on /#graph with single S
     // Overview shows up to 4-node preview while retained graph has 6.
     await page.goto(fixture.url);
     await expect(app.locator(".connection")).toHaveText("Live");
-    await expect(app.locator(".graph-preview-meta")).toContainText(
-      "Showing 4 of 6 retained",
-    );
+    await expect(app.locator(".preview-numbers")).toContainText("4 of 6");
     await expect(app.locator('.graph-canvas[data-graph-mode="preview"] .graph-node-row')).toHaveCount(4);
 
     // Pure hash transition to /#graph keeps ONE SSE subscription.
-    await app.getByRole("link", { name: "View all →" }).click();
+    await app.getByRole("link", { name: "Open graph →" }).click();
     await expect(
       app.getByRole("heading", { name: "Planning graph", exact: true }),
     ).toBeVisible();
@@ -86,19 +84,21 @@ test("real board serves preview on overview, full graph on /#graph with single S
       .toBe("125%");
 
     // Verify hostile title escaped cleanly in SVG and Mermaid.
-    await app.locator(".graph-mermaid summary").click();
-    await expect(app.locator(".mermaid-pre")).toContainText("graph TD");
+    await app.locator(".mermaid-card summary").click();
+    await expect(app.locator(".mermaid-card pre")).toContainText("graph TD");
     expect(await page.evaluate(() => (window as any).__xss ?? null)).toBeNull();
     expect(sseRequests).toHaveLength(1);
 
     // Back hash navigation keeps single SSE subscription.
     await page.goBack();
-    await expect(app.getByRole("heading", { name: "Rhizome status board" })).toBeVisible();
+    await expect(app.getByRole("heading", { name: "Status board" })).toBeVisible();
     expect(sseRequests).toHaveLength(1);
 
     // Issue detail page renders typed Vue SVG graph.
     await page.goto(`${fixture.url}/issues/ISSUE-2`);
+    await app.locator(".issue-side-col .board-panel-body > details > summary").last().click();
     await expect(app.locator('.graph-canvas[data-graph-mode="full"]')).toBeVisible();
+    await app.locator(".graph-edge-details summary").click();
     await expect(app.locator(".graph-edge-list")).toContainText("blocks");
   } finally {
     await fixture.close();

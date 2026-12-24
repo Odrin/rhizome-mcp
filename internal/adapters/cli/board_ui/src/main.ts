@@ -42,6 +42,7 @@ export function bootstrap(document: Document): boolean {
       }
     }
     document.querySelector("body > .theme-controls")?.remove();
+    document.querySelector("body > footer")?.remove();
     fallback.hidden = true;
     target.hidden = false;
     return true;

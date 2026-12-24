@@ -4,6 +4,7 @@ import type { BoardDTO } from "../api/decoders";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
 import { normalizeBoardGraph } from "../graph/layout";
 import GraphCanvas from "../components/GraphCanvas.vue";
+import { renderMermaid } from "../graph/mermaid";
 
 const props = defineProps<{
   data: BoardDTO;
@@ -32,42 +33,47 @@ const lastSyncUTC = computed(() =>
     <header class="graph-header">
       <h1>Planning graph</h1>
       <p class="graph-timestamps">
-        Snapshot generated: <span class="mono">{{ generatedUTC }}</span>
-        <template v-if="lastSyncUTC">
-          · Last sync: <span class="mono">{{ lastSyncUTC }}</span>
-        </template>
+        {{ normalized.summary.nodeCount }} nodes ·
+        {{ normalized.summary.edgeCount }} edges ·
+        {{ normalized.summary.entryPointCount }} entry points
       </p>
       <p v-if="status === 'stale'" class="stale-banner" role="status">
-        Data may be stale. Showing last good snapshot<template v-if="lastSyncUTC">
-          from {{ lastSyncUTC }}
-        </template>.
+        Data may be stale. Showing last good snapshot<template
+          v-if="lastSyncUTC"
+        >
+          from {{ lastSyncUTC }} </template
+        >.
       </p>
     </header>
 
     <section class="board-panel">
-      <h2 tabindex="-1">
-        Planning graph
-        <small>{{ normalized.summary.nodeCount }}</small>
-      </h2>
-      <div class="board-panel-body">
-        <p class="graph-summary">
-          {{ normalized.summary.nodeCount }} nodes,
-          {{ normalized.summary.edgeCount }} edges,
-          {{ normalized.summary.entryPointCount }} entry points,
-          {{ normalized.summary.blockingNodeCount }} blocking nodes.
-        </p>
-        <GraphCanvas
-          mode="full"
-          :graph="normalized"
-          show-mermaid
-          show-legend
-        />
+      <div class="graph-body">
+        <GraphCanvas mode="full" :graph="normalized" show-legend />
       </div>
     </section>
+    <details class="board-panel mermaid-card">
+      <summary>
+        Mermaid source <span aria-hidden="true">&lt;/&gt;</span>
+      </summary>
+      <pre><code>{{ renderMermaid(normalized.nodes, normalized.edges) }}</code></pre>
+    </details>
   </div>
 </template>
 
 <style scoped>
+.mermaid-card summary {
+  display: flex;
+  justify-content: space-between;
+  padding: var(--s4) var(--s5);
+  cursor: pointer;
+  font-weight: 600;
+}
+.mermaid-card pre {
+  margin: 0;
+  padding: var(--s4) var(--s5);
+  overflow: auto;
+  border-top: 1px solid var(--line);
+}
 .graph-page {
   display: grid;
   gap: var(--s5);
@@ -75,7 +81,10 @@ const lastSyncUTC = computed(() =>
   min-width: 0;
 }
 .graph-header {
-  display: grid;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
   gap: var(--s2);
 }
 .graph-header h1 {

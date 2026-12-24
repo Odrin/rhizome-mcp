@@ -80,7 +80,7 @@ const active = computed(() =>
         </nav>
         <div class="board-actions">
           <slot name="actions" /><ConnectionStatus
-            v-if="connection && page !== 'search'"
+            v-if="connection"
             :state="connection"
             :last-success="lastSuccess"
           /><ThemeSelector />
@@ -88,5 +88,8 @@ const active = computed(() =>
       </div>
     </header>
     <div class="board-wrap board-content"><slot :active="active" /></div>
+    <footer class="board-wrap board-footer">
+      Generated locally by <code>rhizome-mcp board --serve</code>.
+    </footer>
   </div>
 </template>
