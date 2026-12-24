@@ -534,7 +534,7 @@ func TestIntegrationBoardServeSSE(t *testing.T) {
 		}
 	}()
 
-	waitChunk := func(substr string) {
+	waitChunk := func(substr string) string {
 		t.Helper()
 		timer := time.NewTimer(integrationTimeout)
 		defer timer.Stop()
@@ -545,21 +545,82 @@ func TestIntegrationBoardServeSSE(t *testing.T) {
 					t.Fatalf("SSE stream closed before %q", substr)
 				}
 				if strings.Contains(chunk, substr) {
-					return
+					return chunk
 				}
 			case <-timer.C:
 				t.Fatalf("timed out waiting for SSE chunk %q", substr)
 			}
 		}
 	}
+	extractWatermark := func(chunk string) string {
+		t.Helper()
+		for _, line := range strings.Split(chunk, "\n") {
+			if strings.HasPrefix(line, "data: ") {
+				var payload struct {
+					Watermark string `json:"watermark"`
+				}
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &payload); err != nil {
+					t.Fatalf("decode SSE data payload %q: %v", line, err)
+				}
+				return payload.Watermark
+			}
+		}
+		t.Fatalf("SSE chunk missing data line: %q", chunk)
+		return ""
+	}
+
+	client := &http.Client{Timeout: integrationTimeout}
+	initialBoardResp, err := client.Get(endpoint + "/api/board")
+	if err != nil {
+		t.Fatalf("get initial /api/board: %v", err)
+	}
+	_, _ = io.ReadAll(initialBoardResp.Body)
+	initialBoardResp.Body.Close()
+	if initialBoardResp.StatusCode != http.StatusOK {
+		t.Fatalf("initial /api/board status = %d, want %d", initialBoardResp.StatusCode, http.StatusOK)
+	}
+	initialBoardETag := initialBoardResp.Header.Get("ETag")
+	if !strings.HasPrefix(initialBoardETag, `"`) || !strings.HasSuffix(initialBoardETag, `"`) {
+		t.Fatalf("initial /api/board ETag = %q, want quoted strong ETag", initialBoardETag)
+	}
 
 	waitChunk("retry: 2000\n")
-	waitChunk("event: ready\n")
+	readyChunk := waitChunk("event: ready\n")
+	readyWatermark := extractWatermark(readyChunk)
+	if readyWatermark == "" {
+		t.Fatalf("ready SSE watermark is empty in chunk %q", readyChunk)
+	}
 
 	_ = mustCreateBoardIssue(t, session, map[string]any{
 		"type": "task", "title": "Cross-process SSE trigger", "status": "open",
 	})
-	waitChunk("event: board_changed\n")
+	changedChunk := waitChunk("event: board_changed\n")
+	changedWatermark := extractWatermark(changedChunk)
+	if changedWatermark == "" {
+		t.Fatalf("board_changed SSE watermark is empty in chunk %q", changedChunk)
+	}
+	if changedWatermark == readyWatermark {
+		t.Fatalf("board_changed watermark %q equals ready watermark %q", changedWatermark, readyWatermark)
+	}
+
+	afterChangeReq, err := http.NewRequest(http.MethodGet, endpoint+"/api/board", nil)
+	if err != nil {
+		t.Fatalf("construct conditional /api/board after change: %v", err)
+	}
+	afterChangeReq.Header.Set("If-None-Match", initialBoardETag)
+	afterChangeResp, err := client.Do(afterChangeReq)
+	if err != nil {
+		t.Fatalf("GET conditional /api/board after change: %v", err)
+	}
+	_, _ = io.ReadAll(afterChangeResp.Body)
+	afterChangeResp.Body.Close()
+	if afterChangeResp.StatusCode != http.StatusOK {
+		t.Fatalf("post-change /api/board status = %d, want %d", afterChangeResp.StatusCode, http.StatusOK)
+	}
+	afterChangeETag := afterChangeResp.Header.Get("ETag")
+	if afterChangeETag == "" || afterChangeETag == initialBoardETag || !strings.HasPrefix(afterChangeETag, `"`) || !strings.HasSuffix(afterChangeETag, `"`) {
+		t.Fatalf("post-change /api/board ETag = %q, want new quoted strong ETag different from %q", afterChangeETag, initialBoardETag)
+	}
 
 	cancelSSE()
 	_ = sseResp.Body.Close()
@@ -846,12 +907,17 @@ func TestIntegrationBoardRefresh(t *testing.T) {
 	issue := mustCreateBoardIssue(t, session, map[string]any{
 		"type": "task", "title": "Board refresh issue", "status": "open",
 	})
+	unrelatedIssue := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Board refresh unrelated issue", "status": "open",
+	})
 
 	server := launchIntegrationBoardServer(t, env, "127.0.0.1:0")
 	t.Cleanup(func() { stopIntegrationBoardServer(t, server) })
 	endpoint := server.waitForEndpoint(t)
 	client := &http.Client{Timeout: integrationTimeout}
-	boardURL := strings.TrimSuffix(endpoint, "/") + "/api/board"
+	baseURL := strings.TrimSuffix(endpoint, "/")
+	boardURL := baseURL + "/api/board"
+	issueURL := baseURL + "/api/issues/" + issue.DisplayID
 
 	initialResponse, err := client.Get(boardURL)
 	if err != nil {
@@ -868,6 +934,69 @@ func TestIntegrationBoardRefresh(t *testing.T) {
 	initialETag := initialResponse.Header.Get("ETag")
 	if initialETag == "" {
 		t.Fatalf("initial board api missing ETag: %s", initialBody)
+	}
+
+	// Legacy HTML GET / and HEAD / still expose ETag and X-Board-ETag equal to /api/board.
+	htmlResp, err := client.Get(baseURL + "/")
+	if err != nil {
+		t.Fatalf("get legacy HTML board page: %v", err)
+	}
+	_, _ = io.ReadAll(htmlResp.Body)
+	htmlResp.Body.Close()
+	if htmlResp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy HTML board status = %d, want %d", htmlResp.StatusCode, http.StatusOK)
+	}
+	if got := htmlResp.Header.Get("ETag"); got != initialETag {
+		t.Fatalf("legacy HTML GET ETag = %q, want %q", got, initialETag)
+	}
+	if got := htmlResp.Header.Get("X-Board-ETag"); got != initialETag {
+		t.Fatalf("legacy HTML GET X-Board-ETag = %q, want %q", got, initialETag)
+	}
+
+	headHTMLReq, err := http.NewRequest(http.MethodHead, baseURL+"/", nil)
+	if err != nil {
+		t.Fatalf("construct HEAD / request: %v", err)
+	}
+	headHTMLResp, err := client.Do(headHTMLReq)
+	if err != nil {
+		t.Fatalf("HEAD / request: %v", err)
+	}
+	headHTMLResp.Body.Close()
+	if headHTMLResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD / status = %d, want %d", headHTMLResp.StatusCode, http.StatusOK)
+	}
+	if got := headHTMLResp.Header.Get("ETag"); got != initialETag {
+		t.Fatalf("legacy HTML HEAD ETag = %q, want %q", got, initialETag)
+	}
+	if got := headHTMLResp.Header.Get("X-Board-ETag"); got != initialETag {
+		t.Fatalf("legacy HTML HEAD X-Board-ETag = %q, want %q", got, initialETag)
+	}
+
+	condHTMLReq, err := http.NewRequest(http.MethodGet, baseURL+"/", nil)
+	if err != nil {
+		t.Fatalf("construct conditional HTML / request: %v", err)
+	}
+	condHTMLReq.Header.Set("If-None-Match", initialETag)
+	condHTMLResp, err := client.Do(condHTMLReq)
+	if err != nil {
+		t.Fatalf("GET conditional HTML /: %v", err)
+	}
+	condHTMLBody, err := io.ReadAll(condHTMLResp.Body)
+	condHTMLResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read conditional HTML body: %v", err)
+	}
+	if condHTMLResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional HTML / status = %d, want %d", condHTMLResp.StatusCode, http.StatusNotModified)
+	}
+	if len(condHTMLBody) != 0 {
+		t.Fatalf("conditional HTML / body length = %d, want 0", len(condHTMLBody))
+	}
+	if got := condHTMLResp.Header.Get("ETag"); got != initialETag {
+		t.Fatalf("conditional HTML / ETag = %q, want %q", got, initialETag)
+	}
+	if got := condHTMLResp.Header.Get("X-Board-ETag"); got != initialETag {
+		t.Fatalf("conditional HTML / X-Board-ETag = %q, want %q", got, initialETag)
 	}
 
 	conditionalRequest, err := http.NewRequest(http.MethodGet, boardURL, nil)
@@ -891,6 +1020,113 @@ func TestIntegrationBoardRefresh(t *testing.T) {
 		t.Fatalf("initial conditional board api body length = %d, want 0", len(conditionalBody))
 	}
 
+	// Independent /api/issues/{id} validator namespace.
+	initialIssueResp, err := client.Get(issueURL)
+	if err != nil {
+		t.Fatalf("get initial issue api: %v", err)
+	}
+	_, _ = io.ReadAll(initialIssueResp.Body)
+	initialIssueResp.Body.Close()
+	if initialIssueResp.StatusCode != http.StatusOK {
+		t.Fatalf("initial issue api status = %d, want %d", initialIssueResp.StatusCode, http.StatusOK)
+	}
+	initialIssueETag := initialIssueResp.Header.Get("ETag")
+	if !strings.HasPrefix(initialIssueETag, `"`) || !strings.HasSuffix(initialIssueETag, `"`) {
+		t.Fatalf("initial issue api ETag = %q, want quoted strong ETag", initialIssueETag)
+	}
+	if initialIssueETag == initialETag {
+		t.Fatalf("issue api ETag %q should differ from board api ETag %q", initialIssueETag, initialETag)
+	}
+
+	crossValidatorReq, err := http.NewRequest(http.MethodGet, issueURL, nil)
+	if err != nil {
+		t.Fatalf("construct cross-validator issue request: %v", err)
+	}
+	crossValidatorReq.Header.Set("If-None-Match", initialETag)
+	crossValidatorResp, err := client.Do(crossValidatorReq)
+	if err != nil {
+		t.Fatalf("get cross-validator issue api: %v", err)
+	}
+	_, _ = io.ReadAll(crossValidatorResp.Body)
+	crossValidatorResp.Body.Close()
+	if crossValidatorResp.StatusCode != http.StatusOK {
+		t.Fatalf("issue api with board ETag status = %d, want %d", crossValidatorResp.StatusCode, http.StatusOK)
+	}
+
+	condIssueReq, err := http.NewRequest(http.MethodGet, issueURL, nil)
+	if err != nil {
+		t.Fatalf("construct initial conditional issue request: %v", err)
+	}
+	condIssueReq.Header.Set("If-None-Match", initialIssueETag)
+	condIssueResp, err := client.Do(condIssueReq)
+	if err != nil {
+		t.Fatalf("get initial conditional issue api: %v", err)
+	}
+	condIssueBody, err := io.ReadAll(condIssueResp.Body)
+	condIssueResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read initial conditional issue body: %v", err)
+	}
+	if condIssueResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("initial conditional issue api status = %d, want %d", condIssueResp.StatusCode, http.StatusNotModified)
+	}
+	if len(condIssueBody) != 0 {
+		t.Fatalf("initial conditional issue body length = %d, want 0", len(condIssueBody))
+	}
+	if got := condIssueResp.Header.Get("ETag"); got != initialIssueETag {
+		t.Fatalf("initial conditional issue ETag = %q, want %q", got, initialIssueETag)
+	}
+
+	// Updating an unrelated issue changes /api/board while /api/issues/{issue} stays 304.
+	unrelatedUpdate := callIntegrationTool(t, session, "update_issue", map[string]any{
+		"issue_id":         unrelatedIssue.DisplayID,
+		"expected_version": 1,
+		"changes":          map[string]any{"title": "Board refresh unrelated issue revised"},
+	})
+	if unrelatedUpdate.IsError {
+		t.Fatalf("update_issue unrelated result = %#v", unrelatedUpdate)
+	}
+
+	boardAfterUnrelatedReq, err := http.NewRequest(http.MethodGet, boardURL, nil)
+	if err != nil {
+		t.Fatalf("construct board after unrelated update request: %v", err)
+	}
+	boardAfterUnrelatedReq.Header.Set("If-None-Match", initialETag)
+	boardAfterUnrelatedResp, err := client.Do(boardAfterUnrelatedReq)
+	if err != nil {
+		t.Fatalf("get board after unrelated update: %v", err)
+	}
+	_, _ = io.ReadAll(boardAfterUnrelatedResp.Body)
+	boardAfterUnrelatedResp.Body.Close()
+	if boardAfterUnrelatedResp.StatusCode != http.StatusOK {
+		t.Fatalf("board after unrelated update status = %d, want %d", boardAfterUnrelatedResp.StatusCode, http.StatusOK)
+	}
+	boardAfterUnrelatedETag := boardAfterUnrelatedResp.Header.Get("ETag")
+	if boardAfterUnrelatedETag == "" || boardAfterUnrelatedETag == initialETag {
+		t.Fatalf("board ETag after unrelated update = %q, want changed from %q", boardAfterUnrelatedETag, initialETag)
+	}
+
+	issueAfterUnrelatedReq, err := http.NewRequest(http.MethodGet, issueURL, nil)
+	if err != nil {
+		t.Fatalf("construct issue after unrelated update request: %v", err)
+	}
+	issueAfterUnrelatedReq.Header.Set("If-None-Match", initialIssueETag)
+	issueAfterUnrelatedResp, err := client.Do(issueAfterUnrelatedReq)
+	if err != nil {
+		t.Fatalf("get issue after unrelated update: %v", err)
+	}
+	issueAfterUnrelatedBody, err := io.ReadAll(issueAfterUnrelatedResp.Body)
+	issueAfterUnrelatedResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read issue after unrelated update body: %v", err)
+	}
+	if issueAfterUnrelatedResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("issue after unrelated update status = %d, want %d", issueAfterUnrelatedResp.StatusCode, http.StatusNotModified)
+	}
+	if len(issueAfterUnrelatedBody) != 0 {
+		t.Fatalf("issue after unrelated update body length = %d, want 0", len(issueAfterUnrelatedBody))
+	}
+
 	updateResult := callIntegrationTool(t, session, "update_issue", map[string]any{
 		"issue_id":         issue.DisplayID,
 		"expected_version": 1,
@@ -904,7 +1140,7 @@ func TestIntegrationBoardRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("construct changed board request: %v", err)
 	}
-	changedRequest.Header.Set("If-None-Match", initialETag)
+	changedRequest.Header.Set("If-None-Match", boardAfterUnrelatedETag)
 	changedResponse, err := client.Do(changedRequest)
 	if err != nil {
 		t.Fatalf("get changed board api: %v", err)
@@ -918,8 +1154,8 @@ func TestIntegrationBoardRefresh(t *testing.T) {
 		t.Fatalf("changed board api status = %d, want %d", changedResponse.StatusCode, http.StatusOK)
 	}
 	changedETag := changedResponse.Header.Get("ETag")
-	if changedETag == "" || changedETag == initialETag {
-		t.Fatalf("changed board api ETag = %q, want changed from %q", changedETag, initialETag)
+	if changedETag == "" || changedETag == boardAfterUnrelatedETag {
+		t.Fatalf("changed board api ETag = %q, want changed from %q", changedETag, boardAfterUnrelatedETag)
 	}
 	if len(changedBody) == 0 {
 		t.Fatalf("changed board api body empty")
@@ -944,6 +1180,72 @@ func TestIntegrationBoardRefresh(t *testing.T) {
 	}
 	if len(conditionalChangedBody) != 0 {
 		t.Fatalf("conditional changed board api body length = %d, want 0", len(conditionalChangedBody))
+	}
+
+	// Updating the target issue invalidates its own validator and returns the updated title.
+	changedIssueReq, err := http.NewRequest(http.MethodGet, issueURL, nil)
+	if err != nil {
+		t.Fatalf("construct changed issue request: %v", err)
+	}
+	changedIssueReq.Header.Set("If-None-Match", initialIssueETag)
+	changedIssueResp, err := client.Do(changedIssueReq)
+	if err != nil {
+		t.Fatalf("get changed issue api: %v", err)
+	}
+	changedIssueBody, err := io.ReadAll(changedIssueResp.Body)
+	changedIssueResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read changed issue api body: %v", err)
+	}
+	if changedIssueResp.StatusCode != http.StatusOK {
+		t.Fatalf("changed issue api status = %d, want %d", changedIssueResp.StatusCode, http.StatusOK)
+	}
+	changedIssueETag := changedIssueResp.Header.Get("ETag")
+	if changedIssueETag == "" || changedIssueETag == initialIssueETag {
+		t.Fatalf("changed issue api ETag = %q, want changed from %q", changedIssueETag, initialIssueETag)
+	}
+	var updatedIssuePayload struct {
+		Issue struct {
+			Title string `json:"Title"`
+		} `json:"Issue"`
+	}
+	if err := json.Unmarshal(changedIssueBody, &updatedIssuePayload); err != nil {
+		t.Fatalf("decode changed issue payload: %v", err)
+	}
+	if updatedIssuePayload.Issue.Title != "Board refresh issue revised" {
+		t.Fatalf("changed issue title = %q, want %q", updatedIssuePayload.Issue.Title, "Board refresh issue revised")
+	}
+
+	condChangedIssueReq, err := http.NewRequest(http.MethodGet, issueURL, nil)
+	if err != nil {
+		t.Fatalf("construct conditional changed issue request: %v", err)
+	}
+	condChangedIssueReq.Header.Set("If-None-Match", changedIssueETag)
+	condChangedIssueResp, err := client.Do(condChangedIssueReq)
+	if err != nil {
+		t.Fatalf("get conditional changed issue api: %v", err)
+	}
+	condChangedIssueBody, err := io.ReadAll(condChangedIssueResp.Body)
+	condChangedIssueResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read conditional changed issue body: %v", err)
+	}
+	if condChangedIssueResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional changed issue api status = %d, want %d", condChangedIssueResp.StatusCode, http.StatusNotModified)
+	}
+	if len(condChangedIssueBody) != 0 {
+		t.Fatalf("conditional changed issue body length = %d, want 0", len(condChangedIssueBody))
+	}
+
+	// Vanished / missing issue returns 404.
+	missingIssueResp, err := client.Get(baseURL + "/api/issues/ISSUE-999999")
+	if err != nil {
+		t.Fatalf("get missing issue api: %v", err)
+	}
+	_, _ = io.ReadAll(missingIssueResp.Body)
+	missingIssueResp.Body.Close()
+	if missingIssueResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing issue api status = %d, want %d", missingIssueResp.StatusCode, http.StatusNotFound)
 	}
 }
 
