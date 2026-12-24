@@ -107,15 +107,19 @@ test("ISSUE-418 direct search does not replay API request", async ({
   binary,
   page,
 }) => {
+  const isPreview = process.env.BOARD_TEST_RENDERER === "preview";
+  const scope = isPreview ? page.locator("#board-app") : page;
   let requests = 0;
   await withBoard(binary, "seeded", async (board) => {
     page.on("request", (request) => {
       if (new URL(request.url()).pathname === "/api/search") requests++;
     });
     await page.goto(`${board.url}/search?q=payment`);
-    await expect(page.locator("[data-board-search-results] li")).toHaveCount(2);
+    await expect(scope.locator("[data-board-search-results] li")).toHaveCount(2);
   });
-  test.fail(true, "ISSUE-418: direct search replays the server-rendered query");
+  if (!isPreview) {
+    test.fail(true, "ISSUE-418: direct search replays the server-rendered query");
+  }
   expect(requests).toBe(0);
 });
 
@@ -123,14 +127,21 @@ test("ISSUE-418 direct search leaves Searching status", async ({
   binary,
   page,
 }) => {
+  const isPreview = process.env.BOARD_TEST_RENDERER === "preview";
+  const scope = isPreview ? page.locator("#board-app") : page;
   let status = "";
   await withBoard(binary, "seeded", async (board) => {
     await page.goto(`${board.url}/search?q=payment`);
-    await expect(page.locator("[data-board-search-results] li")).toHaveCount(2);
-    status = await page.locator("[data-board-search-status]").innerText();
+    await expect(scope.locator("[data-board-search-results] li")).toHaveCount(2);
+    status = await scope.locator("[data-board-search-status]").innerText();
   });
-  test.fail(true, "ISSUE-418: direct search remains in Searching status");
+  if (!isPreview) {
+    test.fail(true, "ISSUE-418: direct search remains in Searching status");
+  }
   expect(status).not.toContain("Searching");
+  if (isPreview) {
+    expect(status).toContain("2");
+  }
 });
 
 test("ISSUE-419 issue detail stays fresh after first SSE catch-up", async ({

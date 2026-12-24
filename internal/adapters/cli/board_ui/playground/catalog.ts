@@ -6,6 +6,7 @@ import ConnectionStatus from "./examples/ConnectionStatusExample.vue";
 import StatusLabel from "./examples/StatusLabelExample.vue";
 import IssueLink from "./examples/IssueLinkExample.vue";
 import Panel from "./examples/PanelExample.vue";
+import SearchHit from "./examples/SearchHitExample.vue";
 export interface CatalogItem {
   readonly id: string;
   readonly title: string;
@@ -55,6 +56,21 @@ export const catalog: readonly CatalogItem[] = [
       "error",
       "truncated",
       "complete",
+    ],
+  },
+  {
+    id: "search-hit",
+    title: "Search hit",
+    example: SearchHit,
+    variants: [
+      "display",
+      "orphan",
+      "decision",
+      "reservation",
+      "highlights",
+      "malformed",
+      "hostile",
+      "long",
     ],
   },
 ];

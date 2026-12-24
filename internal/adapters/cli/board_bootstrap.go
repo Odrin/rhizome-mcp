@@ -7,8 +7,8 @@ import (
 	"rhizome-mcp/internal/domain"
 )
 
-// enabledRoutes is deliberately empty until each client view is ready.
-var enabledRoutes = map[string]bool{}
+// enabledRoutes enables client preview views incrementally.
+var enabledRoutes = map[string]bool{"search": true}
 
 func useBoardPreview(page string, routes map[string]bool) bool {
 	return previewEnabled && routes[page]
