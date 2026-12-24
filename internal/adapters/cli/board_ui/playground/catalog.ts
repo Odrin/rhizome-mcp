@@ -8,6 +8,7 @@ import IssueLink from "./examples/IssueLinkExample.vue";
 import Panel from "./examples/PanelExample.vue";
 import SearchHit from "./examples/SearchHitExample.vue";
 import IssueDetailExample from "./examples/IssueDetailExample.vue";
+import OverviewExample from "./examples/OverviewExample.vue";
 
 function forSection(component: Component, section: string): Component {
   return defineComponent({
@@ -101,6 +102,42 @@ export const catalog: readonly CatalogItem[] = [
     title: "Reservation list",
     example: forSection(IssueDetailExample, "reservation-list"),
     variants: ["active", "released", "long", "more"],
+  },
+  {
+    id: "status-counts",
+    title: "Status counts",
+    example: forSection(OverviewExample, "status-counts"),
+    variants: ["all", "zero", "unknown"],
+  },
+  {
+    id: "attempt-row",
+    title: "Attempt row",
+    example: forSection(OverviewExample, "attempt-row"),
+    variants: [
+      "active",
+      "unnamed",
+      "missing-gates",
+      "long-path",
+      "many-reservations",
+    ],
+  },
+  {
+    id: "blocker-row",
+    title: "Blocker row",
+    example: forSection(OverviewExample, "blocker-row"),
+    variants: ["manual", "dependency", "combined"],
+  },
+  {
+    id: "review-row",
+    title: "Review row",
+    example: forSection(OverviewExample, "review-row"),
+    variants: ["normal", "missing-owner"],
+  },
+  {
+    id: "overview",
+    title: "Overview",
+    example: forSection(OverviewExample, "overview"),
+    variants: ["list-100", "list-101"],
   },
 ];
 const ids = new Set<string>();

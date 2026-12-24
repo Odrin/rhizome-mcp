@@ -3,15 +3,27 @@ import { computed } from "vue";
 import BoardShell from "./components/BoardShell.vue";
 import Search from "./pages/Search.vue";
 import Issue from "./pages/Issue.vue";
+import Overview from "./pages/Overview.vue";
 import type { Bootstrap } from "./api/bootstrap";
-import type { IssueDTO } from "./api/decoders";
+import { decodeBoard, type BoardDTO, type IssueDTO } from "./api/decoders";
 import {
+  BOARD_RESOURCE_PATH,
   decodeExpectedIssue,
   issueResourcePath,
   useLiveResource,
 } from "./composables/useLiveResource";
 
 const props = defineProps<{ seed: Bootstrap }>();
+
+const boardLive =
+  props.seed.page === "board"
+    ? useLiveResource<BoardDTO>({
+        path: BOARD_RESOURCE_PATH,
+        initial: props.seed.data,
+        etag: props.seed.etag,
+        decode: decodeBoard,
+      })
+    : null;
 
 const issueLive =
   props.seed.page === "issue"
@@ -28,15 +40,17 @@ const issueLive =
       })
     : null;
 
+const activeLive = boardLive ?? issueLive;
+
 const shellConnection = computed(() => {
-  if (!issueLive) return undefined;
-  return issueLive.status.value === "unavailable"
+  if (!activeLive) return undefined;
+  return activeLive.status.value === "unavailable"
     ? "stale"
-    : issueLive.status.value;
+    : activeLive.status.value;
 });
 
 const formattedLastSuccess = computed(() => {
-  const value = issueLive?.lastSuccess.value;
+  const value = activeLive?.lastSuccess.value;
   if (!value) return undefined;
   return `${value.toISOString().replace("T", " ").slice(0, 19)} UTC`;
 });
@@ -48,12 +62,21 @@ const formattedLastSuccess = computed(() => {
     :connection="shellConnection"
     :last-success="formattedLastSuccess"
   >
-    <Search v-if="seed.page === 'search'" :seed="seed.data" />
-    <Issue
-      v-else-if="seed.page === 'issue' && issueLive"
-      :data="issueLive.data.value"
-      :status="issueLive.status.value"
-      :last-success="issueLive.lastSuccess.value"
-    />
+    <template #default="{ active }">
+      <Overview
+        v-if="seed.page === 'board' && boardLive"
+        :active="active"
+        :data="boardLive.data.value"
+        :status="boardLive.status.value"
+        :last-success="boardLive.lastSuccess.value"
+      />
+      <Search v-else-if="seed.page === 'search'" :seed="seed.data" />
+      <Issue
+        v-else-if="seed.page === 'issue' && issueLive"
+        :data="issueLive.data.value"
+        :status="issueLive.status.value"
+        :last-success="issueLive.lastSuccess.value"
+      />
+    </template>
   </BoardShell>
 </template>

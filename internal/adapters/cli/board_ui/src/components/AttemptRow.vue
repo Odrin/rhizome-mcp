@@ -1,0 +1,279 @@
+<script setup lang="ts">
+import { computed } from "vue";
+import type { BoardDTO } from "../api/decoders";
+import IssueLink from "./IssueLink.vue";
+
+type AttemptItem = BoardDTO["active_attempts"][number];
+type GateItem = BoardDTO["attempt_gates"][number];
+type ReservationItem = BoardDTO["active_reservations"][number];
+
+const props = defineProps<{
+  attempt: AttemptItem;
+  gate?: GateItem | null;
+  reservations: readonly ReservationItem[];
+  expanded: boolean;
+}>();
+
+const emit = defineEmits<{
+  (event: "toggle"): void;
+}>();
+
+function formatUTC(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return `${date.toISOString().replace("T", " ").slice(0, 19)} UTC`;
+}
+
+const sessionText = computed(() => {
+  const label =
+    typeof props.attempt.session_label === "string"
+      ? props.attempt.session_label.trim()
+      : "";
+  return label || "Unnamed session";
+});
+
+const gateSummary = computed(() => {
+  if (!props.gate) return "Unavailable";
+  if (props.gate.requirement_count === 0) return "None apply";
+  return `${props.gate.satisfied_count}/${props.gate.requirement_count} satisfied`;
+});
+
+const unmetKeys = computed(() => {
+  if (!props.gate?.unmet?.length) return [];
+  return props.gate.unmet.map((row) => ({
+    key: String(row.requirement_key ?? ""),
+    reason: String(row.reason ?? ""),
+  }));
+});
+
+const startedUTC = computed(() => formatUTC(props.attempt.started_at));
+const expiresUTC = computed(() => formatUTC(props.attempt.lease_expires_at));
+</script>
+
+<template>
+  <li
+    class="attempt-row"
+    :data-attempt-id="attempt.attempt_id"
+  >
+    <div class="attempt-main">
+      <div class="attempt-cell attempt-issue">
+        <span class="cell-label">Issue</span>
+        <div class="issue-stack">
+          <IssueLink
+            :display-id="attempt.issue_display_id"
+            :id="attempt.issue_id"
+          />
+          <span class="issue-title">{{ attempt.issue_title }}</span>
+        </div>
+      </div>
+
+      <div class="attempt-cell attempt-session">
+        <span class="cell-label">Session</span>
+        <span class="cell-value">{{ sessionText }}</span>
+      </div>
+
+      <div class="attempt-cell attempt-gates">
+        <span class="cell-label">Gates</span>
+        <div class="gate-stack">
+          <span class="cell-value">{{ gateSummary }}</span>
+          <span v-if="unmetKeys.length" class="unmet-keys">
+            {{ unmetKeys.map((u) => u.key).join(", ") }}
+          </span>
+        </div>
+      </div>
+
+      <div class="attempt-cell attempt-lease">
+        <span class="cell-label">Lease expires</span>
+        <span class="cell-value mono">{{ expiresUTC }}</span>
+      </div>
+
+      <div class="attempt-toggle-cell">
+        <button
+          type="button"
+          class="row-toggle"
+          :aria-expanded="expanded"
+          :aria-label="expanded ? `Collapse ${attempt.issue_display_id}` : `Expand ${attempt.issue_display_id}`"
+          @click="emit('toggle')"
+        >
+          {{ expanded ? "Hide details" : "Details" }}
+        </button>
+      </div>
+    </div>
+
+    <div v-if="expanded" class="attempt-details">
+      <dl class="detail-grid">
+        <dt>Attempt ID</dt>
+        <dd class="mono break-all">{{ attempt.attempt_id }}</dd>
+        <dt>Kind</dt>
+        <dd>{{ attempt.kind }}</dd>
+        <dt v-if="typeof attempt.session_id === 'string' && attempt.session_id">Session ID</dt>
+        <dd v-if="typeof attempt.session_id === 'string' && attempt.session_id" class="mono break-all">
+          {{ attempt.session_id }}
+        </dd>
+        <dt>Started</dt>
+        <dd class="mono">{{ startedUTC }}</dd>
+        <dt>Lease expires</dt>
+        <dd class="mono">{{ expiresUTC }}</dd>
+      </dl>
+
+      <div v-if="reservations.length" class="detail-group">
+        <h4>Reservations ({{ reservations.length }})</h4>
+        <ul class="res-list">
+          <li v-for="res in reservations" :key="res.id" class="res-item">
+            <span class="res-kind">{{ res.kind }}</span>
+            <code class="res-path">{{ res.display_value }}</code>
+          </li>
+        </ul>
+      </div>
+
+      <div v-if="unmetKeys.length" class="detail-group">
+        <h4>Unmet gates</h4>
+        <ul class="unmet-list">
+          <li v-for="(item, idx) in unmetKeys" :key="`${item.key}::${idx}`">
+            <code>{{ item.key }}</code>: {{ item.reason }}
+          </li>
+        </ul>
+      </div>
+    </div>
+  </li>
+</template>
+
+<style scoped>
+.attempt-row {
+  border-top: 1px solid var(--line);
+  padding: var(--s3) var(--s4);
+  list-style: none;
+  min-width: 0;
+}
+.attempt-row:first-child {
+  border-top: 0;
+}
+.attempt-main {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.3fr) auto;
+  gap: var(--s2) var(--s3);
+  align-items: start;
+}
+.attempt-cell {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.cell-label {
+  display: none;
+  font: var(--small);
+  color: var(--muted);
+}
+.issue-stack,
+.gate-stack {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.issue-title {
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.cell-value {
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.unmet-keys {
+  font: var(--code);
+  color: var(--running);
+  word-break: break-word;
+}
+.mono {
+  font: var(--code);
+}
+.break-all {
+  word-break: break-all;
+}
+.row-toggle {
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--subtle);
+  color: var(--ink);
+  font: var(--small);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.attempt-details {
+  margin-top: var(--s3);
+  padding: var(--s3);
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--subtle);
+  display: grid;
+  gap: var(--s3);
+}
+.detail-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--s1) var(--s3);
+  font: var(--small);
+}
+.detail-grid dt {
+  color: var(--muted);
+}
+.detail-grid dd {
+  margin: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.detail-group h4 {
+  margin: 0 0 var(--s1);
+  font: var(--small);
+  font-weight: 600;
+  color: var(--ink);
+}
+.res-list,
+.unmet-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: var(--s1);
+  font: var(--small);
+}
+.res-item {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  min-width: 0;
+}
+.res-kind {
+  color: var(--muted);
+  font-weight: 500;
+}
+.res-path {
+  font: var(--code);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.unmet-list code {
+  font: var(--code);
+  word-break: break-all;
+}
+@media (max-width: 900px) {
+  .attempt-main {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .cell-label {
+    display: block;
+  }
+  .attempt-issue,
+  .attempt-toggle-cell {
+    grid-column: 1 / -1;
+  }
+}
+@media (max-width: 520px) {
+  .attempt-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+</style>

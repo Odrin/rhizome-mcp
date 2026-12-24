@@ -8,7 +8,7 @@ import (
 )
 
 // enabledRoutes enables client preview views incrementally.
-var enabledRoutes = map[string]bool{"search": true, "issue": true}
+var enabledRoutes = map[string]bool{"board": true, "issue": true, "search": true}
 
 func useBoardPreview(page string, routes map[string]bool) bool {
 	return previewEnabled && routes[page]
