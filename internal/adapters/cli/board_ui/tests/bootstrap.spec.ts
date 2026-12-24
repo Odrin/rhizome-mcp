@@ -89,5 +89,22 @@ test('disabled JavaScript keeps Go fallback readable', async ({ browser, html })
   const context = await browser.newContext({ javaScriptEnabled: false }); const page = await context.newPage(); for (const value of Object.values(html)) { await page.setContent(value); await expect(page.locator('main[data-board-main]')).toBeVisible(); await expect(page.locator('#board-app')).toBeHidden(); } await context.close();
 });
 test('shipped binary keeps all routes legacy', async ({ binary, page }) => {
-  const fixture = await BoardFixture.create(binary, 'seeded'); try { for (const route of ['/', '/issues/ISSUE-2', '/search?q=payment']) { await page.goto(fixture.url + route); await expect(page.locator('#board-bootstrap')).toHaveCount(0); await expect(page.locator('main[data-board-main]')).toBeVisible(); } } finally { await fixture.close(); }
+  const isPreview = process.env.BOARD_TEST_RENDERER === 'preview';
+  const fixture = await BoardFixture.create(binary, 'seeded');
+  try {
+    for (const route of ['/', '/issues/ISSUE-2', '/search?q=payment']) {
+      await page.goto(fixture.url + route);
+      if (isPreview) {
+        await expect(page.locator('#board-bootstrap')).toHaveCount(1);
+        await expect(page.locator('main[data-board-main]')).toHaveAttribute('id', 'board-app');
+        await expect(page.locator('main[data-board-main]')).toBeVisible();
+        await expect(page.locator('main:not([hidden])')).toHaveCount(1);
+      } else {
+        await expect(page.locator('#board-bootstrap')).toHaveCount(0);
+        await expect(page.locator('main[data-board-main]')).toBeVisible();
+      }
+    }
+  } finally {
+    await fixture.close();
+  }
 });

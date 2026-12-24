@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,12 @@ import (
 	"rhizome-mcp/internal/migrations"
 	projectruntime "rhizome-mcp/internal/runtime"
 )
+
+var boardHTMLScriptTagRegexp = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script>`)
+
+func stripBoardHTMLScripts(body string) string {
+	return boardHTMLScriptTagRegexp.ReplaceAllString(body, "")
+}
 
 func TestBoardHTTPHandlerRejectsUnsupportedMethodsAndUnknownRoutes(t *testing.T) {
 	handler := NewBoardHTTPHandler(&stubBoardService{board: boardResultFixture()})
@@ -982,7 +989,7 @@ func TestBoardHTTPHandlerServesArchivedIssueDetailHTMLAndJSON(t *testing.T) {
 	if !strings.Contains(htmlBody, "ISSUE-42") || !strings.Contains(htmlBody, archivedAt.Format(time.RFC3339)) {
 		t.Fatalf("HTML detail missing archived metadata: %s", htmlBody)
 	}
-	if strings.Contains(htmlBody, "Related graph") {
+	if strings.Contains(stripBoardHTMLScripts(htmlBody), "Related graph") {
 		t.Fatalf("HTML detail unexpectedly included Related graph section for empty graph: %s", htmlBody)
 	}
 
@@ -1172,7 +1179,7 @@ func TestBoardHTTPHandlerServesArchivedIssueDetailWithSQLiteIssueDetailService(t
 				t.Fatalf("GET %s HTML missing %q:\n%s", path, want, body)
 			}
 		}
-		if strings.Contains(body, "Related graph") {
+		if strings.Contains(stripBoardHTMLScripts(body), "Related graph") {
 			t.Fatalf("GET %s HTML unexpectedly rendered Related graph for archived issue", path)
 		}
 	}
@@ -2757,10 +2764,24 @@ func TestBoardBootstrapInjectedRoutes(t *testing.T) {
 			}
 		})
 	}
-	legacy := httptest.NewRecorder()
-	NewBoardHTTPHandler(service).ServeHTTP(legacy, httptest.NewRequest(http.MethodGet, "/", nil))
-	if strings.Contains(legacy.Body.String(), `id="board-bootstrap"`) {
-		t.Fatal("shipped route enabled")
+	emptyOpts := defaultBoardHTTPOptions()
+	emptyOpts.previewRoutes = map[string]bool{}
+	emptyHandler := newBoardHTTPHandlerWithOptions(service, emptyOpts)
+	for _, route := range []string{"/", "/issues/ISSUE-1", "/search?q=sentinel"} {
+		rec := httptest.NewRecorder()
+		emptyHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+		if strings.Contains(rec.Body.String(), `id="board-bootstrap"`) {
+			t.Fatalf("route %s served bootstrap with empty preview gate", route)
+		}
+	}
+	defaultHandler := NewBoardHTTPHandler(service)
+	for page, route := range map[string]string{"board": "/", "issue": "/issues/ISSUE-1", "search": "/search?q=sentinel"} {
+		rec := httptest.NewRecorder()
+		defaultHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+		hasBootstrap := strings.Contains(rec.Body.String(), `id="board-bootstrap"`)
+		if hasBootstrap != enabledRoutes[page] {
+			t.Fatalf("default handler %s hasBootstrap = %v, want %v", route, hasBootstrap, enabledRoutes[page])
+		}
 	}
 }
 

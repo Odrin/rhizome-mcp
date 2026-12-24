@@ -127,21 +127,25 @@ function currentRelativeURL(): string {
 }
 
 function readHistoryMeta(): SearchHistoryMeta | null {
-  const state = window.history.state as SearchHistoryState | null;
-  if (!state || typeof state !== "object" || !state.rhizomeSearch) {
+  try {
+    const state = window.history.state as SearchHistoryState | null;
+    if (!state || typeof state !== "object" || !state.rhizomeSearch) {
+      return null;
+    }
+    const meta = state.rhizomeSearch;
+    return {
+      pagesLoaded:
+        typeof meta.pagesLoaded === "number" && meta.pagesLoaded >= 1
+          ? Math.floor(meta.pagesLoaded)
+          : 1,
+      scrollY:
+        typeof meta.scrollY === "number" && Number.isFinite(meta.scrollY)
+          ? Math.max(0, meta.scrollY)
+          : 0,
+    };
+  } catch {
     return null;
   }
-  const meta = state.rhizomeSearch;
-  return {
-    pagesLoaded:
-      typeof meta.pagesLoaded === "number" && meta.pagesLoaded >= 1
-        ? Math.floor(meta.pagesLoaded)
-        : 1,
-    scrollY:
-      typeof meta.scrollY === "number" && Number.isFinite(meta.scrollY)
-        ? Math.max(0, meta.scrollY)
-        : 0,
-  };
 }
 
 function writeHistoryState(
@@ -149,11 +153,15 @@ function writeHistoryState(
   url: string,
   meta: SearchHistoryMeta,
 ) {
-  const existing =
-    window.history.state && typeof window.history.state === "object"
-      ? (window.history.state as SearchHistoryState)
-      : {};
-  window.history[method]({ ...existing, rhizomeSearch: meta }, "", url);
+  try {
+    const existing =
+      window.history.state && typeof window.history.state === "object"
+        ? (window.history.state as SearchHistoryState)
+        : {};
+    window.history[method]({ ...existing, rhizomeSearch: meta }, "", url);
+  } catch {
+    // History mutation may be blocked on opaque origins (e.g. about:blank).
+  }
 }
 
 export function useSearch(seed: SearchDTO) {

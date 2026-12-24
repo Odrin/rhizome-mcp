@@ -40,10 +40,19 @@ test("empty board and seeded board expose their state", async ({
   binary,
   page,
 }) => {
+  const isPreview = process.env.BOARD_TEST_RENDERER === "preview";
   await withBoard(binary, "empty", async (board) => {
     await page.goto(board.url);
-    await expect(page.getByText("No issues yet.")).toBeVisible();
-    await expect(page.getByText("No active attempts.")).toBeVisible();
+    if (isPreview) {
+      const app = page.locator("#board-app");
+      await expect(app.getByText("No active attempts.")).toBeVisible();
+      await expect(
+        app.locator('[data-status="ready"] .status-count-value'),
+      ).toHaveText("0");
+    } else {
+      await expect(page.getByText("No issues yet.")).toBeVisible();
+      await expect(page.getByText("No active attempts.")).toBeVisible();
+    }
   });
   await withBoard(binary, "seeded", async (board) => {
     const issues = await board.call("list_issues", {});
@@ -56,54 +65,81 @@ test("empty board and seeded board expose their state", async ({
       unresolved_blocker_count: 1,
     });
     await page.goto(board.url);
-    await expect(
-      page.getByText("Add payment provider abstraction").first(),
-    ).toBeVisible();
-    await expect(page.getByText("internal/payments")).toBeVisible();
-    const graph = page
-      .locator("section")
-      .filter({ has: page.getByRole("heading", { name: "Planning graph" }) });
-    await expect(graph).toContainText("6 nodes, 5 edges");
-    await expect(graph.locator("svg a")).toHaveCount(6);
-    await expect(graph.locator("svg line")).toHaveCount(5);
-    await expect(
-      page.getByText("waiting for the agreed maintenance window"),
-    ).toBeVisible();
-    await expect(
-      page
+    if (isPreview) {
+      const app = page.locator("#board-app");
+      await expect(
+        app.getByText("Add payment provider abstraction").first(),
+      ).toBeVisible();
+      await expect(app.locator(".attempt-row")).toHaveCount(2);
+      await app.getByRole("button", { name: "Expand ISSUE-2" }).click();
+      await expect(app.getByText("internal/payments")).toBeVisible();
+      await app.getByRole("link", { name: "Graph" }).click();
+      await expect(app.locator(".graph-summary")).toContainText(
+        "6 nodes, 5 edges",
+      );
+      await expect(app.locator(".graph-node-row")).toHaveCount(6);
+      await app.getByRole("link", { name: "ISSUE-2", exact: true }).first().click();
+      await expect(app.getByRole("heading", { name: /ISSUE-2/ })).toBeVisible();
+      await expect(app.getByText("internal/payments").first()).toBeVisible();
+      await app.getByRole("link", { name: "Return to board" }).click();
+      await expect(
+        app.getByRole("heading", { name: "Rhizome status board" }),
+      ).toBeVisible();
+    } else {
+      await expect(
+        page.getByText("Add payment provider abstraction").first(),
+      ).toBeVisible();
+      await expect(page.getByText("internal/payments")).toBeVisible();
+      const graph = page
         .locator("section")
-        .filter({
-          has: page.getByRole("heading", { name: "Active (leased) attempts" }),
-        })
-        .locator("tbody tr"),
-    ).toHaveCount(2);
-    await page
-      .getByRole("link", { name: "ISSUE-2", exact: true })
-      .first()
-      .click();
-    await expect(page.getByRole("heading", { name: /ISSUE-2/ })).toBeVisible();
-    const issueScope =
-      process.env.BOARD_TEST_RENDERER === "preview"
-        ? page.locator("#board-app")
-        : page;
-    await expect(issueScope.getByText("internal/payments").first()).toBeVisible();
-    await page.getByRole("link", { name: "Return to board" }).click();
-    await expect(
-      page.getByRole("heading", { name: "Planning graph" }),
-    ).toBeVisible();
+        .filter({ has: page.getByRole("heading", { name: "Planning graph" }) });
+      await expect(graph).toContainText("6 nodes, 5 edges");
+      await expect(graph.locator("svg a")).toHaveCount(6);
+      await expect(graph.locator("svg line")).toHaveCount(5);
+      await expect(
+        page.getByText("waiting for the agreed maintenance window"),
+      ).toBeVisible();
+      await expect(
+        page
+          .locator("section")
+          .filter({
+            has: page.getByRole("heading", { name: "Active (leased) attempts" }),
+          })
+          .locator("tbody tr"),
+      ).toHaveCount(2);
+      await page
+        .getByRole("link", { name: "ISSUE-2", exact: true })
+        .first()
+        .click();
+      await expect(page.getByRole("heading", { name: /ISSUE-2/ })).toBeVisible();
+      await expect(page.getByText("internal/payments").first()).toBeVisible();
+      await page.getByRole("link", { name: "Return to board" }).click();
+      await expect(
+        page.getByRole("heading", { name: "Planning graph" }),
+      ).toBeVisible();
+    }
   });
 });
 
 for (const count of [100, 101] as const)
   test(`graph boundary ${count}`, async ({ binary, page }) => {
+    const isPreview = process.env.BOARD_TEST_RENDERER === "preview";
     await withBoard(binary, String(count) as "100" | "101", async (board) => {
       await page.goto(board.url);
-      const graph = page
-        .locator("section")
-        .filter({ has: page.getByRole("heading", { name: "Planning graph" }) });
-      await expect(graph.locator("svg a")).toHaveCount(100);
-      if (count === 101) await expect(graph).toContainText(/truncat/i);
-      else await expect(graph).not.toContainText(/truncat/i);
+      if (isPreview) {
+        const app = page.locator("#board-app");
+        await app.getByRole("link", { name: "Graph" }).click();
+        await expect(app.locator(".graph-node-row")).toHaveCount(100);
+        if (count === 101) await expect(app.locator(".truncation")).toBeVisible();
+        else await expect(app.locator(".truncation")).toHaveCount(0);
+      } else {
+        const graph = page
+          .locator("section")
+          .filter({ has: page.getByRole("heading", { name: "Planning graph" }) });
+        await expect(graph.locator("svg a")).toHaveCount(100);
+        if (count === 101) await expect(graph).toContainText(/truncat/i);
+        else await expect(graph).not.toContainText(/truncat/i);
+      }
     });
   });
 
@@ -219,6 +255,8 @@ test("performance baseline: five fresh contexts per fixture", async ({
     }).trim(),
     binaryBytes: (await stat(binary)).size,
   };
+  const isPreview = process.env.BOARD_TEST_RENDERER === "preview";
+  const refreshPath = isPreview ? "/api/board" : "/";
   expect(metadata.npm, "Run the baseline using npm run test:e2e").toBeTruthy();
   for (const kind of ["empty", "seeded", "100", "101"] as const)
     await withBoard(binary, kind, async (board) => {
@@ -237,7 +275,7 @@ test("performance baseline: five fresh contexts per fixture", async ({
           const isConditionalBoardRequest = (
             request: import("@playwright/test").Request,
           ) =>
-            new URL(request.url()).pathname === "/" &&
+            new URL(request.url()).pathname === refreshPath &&
             request.resourceType() === "fetch" &&
             Boolean(request.headers()["if-none-match"]);
           page.on("response", (response) => {
@@ -249,6 +287,12 @@ test("performance baseline: five fresh contexts per fixture", async ({
               failures.push(`${phase}: ${request.failure()?.errorText}`);
           });
           const settleRefresh = async () => {
+            if (isPreview) {
+              await expect(page.locator("#board-app .connection")).toHaveText(
+                "Live",
+              );
+              return;
+            }
             await page.evaluate(async () => {
               const client = (window as any).__rhizomeBoardLiveClient;
               while (client.refreshPromise) await client.refreshPromise;
@@ -256,16 +300,24 @@ test("performance baseline: five fresh contexts per fixture", async ({
           };
           const unchangedPromise = page.waitForResponse(
             (r) =>
-              new URL(r.url()).pathname === "/" &&
+              new URL(r.url()).pathname === refreshPath &&
               r.request().resourceType() === "fetch",
           );
           const start = performance.now();
           const response = await page.goto(board.url, { waitUntil: "commit" });
-          await (
-            kind === "empty"
-              ? page.getByText("No issues yet.")
-              : page.locator("tbody tr").first()
-          ).waitFor({ state: "visible" });
+          if (isPreview) {
+            await (
+              kind === "empty"
+                ? page.locator("#board-app").getByText("No active attempts.")
+                : page.locator("#board-app").locator(".attempt-row, .graph-node-row, .blocker-row, .status-count-card").first()
+            ).waitFor({ state: "visible" });
+          } else {
+            await (
+              kind === "empty"
+                ? page.getByText("No issues yet.")
+                : page.locator("tbody tr").first()
+            ).waitFor({ state: "visible" });
+          }
           const navigationMs = performance.now() - start;
           samples.push({
             navigationMs,
@@ -279,7 +331,7 @@ test("performance baseline: five fresh contexts per fixture", async ({
             phase = "update";
             const changedPromise = page.waitForResponse(
               (r) =>
-                new URL(r.url()).pathname === "/" &&
+                new URL(r.url()).pathname === refreshPath &&
                 r.request().resourceType() === "fetch",
             );
             if (kind === "empty")
@@ -290,14 +342,28 @@ test("performance baseline: five fresh contexts per fixture", async ({
               });
             else
               await board.call("update_issue", {
-                issue_id: "ISSUE-1",
+                issue_id: isPreview && kind === "seeded" ? "ISSUE-2" : "ISSUE-1",
                 expected_version: 1,
                 changes: { title: "Updated" },
               });
             const changed = await changedPromise;
             expect(changed.status()).toBe(200);
             expect(changed.request().headers()["if-none-match"]).toBeTruthy();
-            await expect(page.getByText("Updated").first()).toBeVisible();
+            if (isPreview) {
+              if (kind === "seeded") {
+                await expect(
+                  page.locator("#board-app").getByText("Updated").first(),
+                ).toBeVisible();
+              } else if (kind === "empty") {
+                await expect(
+                  page
+                    .locator("#board-app")
+                    .locator('[data-status="ready"] .status-count-value'),
+                ).toHaveText("1");
+              }
+            } else {
+              await expect(page.getByText("Updated").first()).toBeVisible();
+            }
             await settleRefresh();
           }
           // Cut off observation once the catch-up or visible update has been
