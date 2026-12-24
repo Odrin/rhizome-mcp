@@ -1,0 +1,421 @@
+import type { IssueDTO } from "./decoders";
+
+export interface NormalizedGateUnmet {
+  policyId: string;
+  requirementKey: string;
+  reason: string;
+  nextAction: string | null;
+}
+
+export interface NormalizedGates {
+  enforcementPoint: string;
+  snapshotFingerprint: string | null;
+  requirementCount: number;
+  satisfiedCount: number;
+  state: "none" | "complete" | "unmet";
+  unmet: NormalizedGateUnmet[];
+}
+
+export interface NormalizedReservation {
+  id: string;
+  issueId: string;
+  attemptId: string;
+  kind: string;
+  displayValue: string;
+  status: string;
+  createdAt: string;
+  releasedAt: string | null;
+  releaseReason: string | null;
+}
+
+export interface NormalizedActivityItem {
+  key: string;
+  entityType: string;
+  entityId: string;
+  summary: string;
+  occurredAt: string;
+}
+
+export interface NormalizedGraphNode {
+  id: string;
+  displayId: string;
+  title: string;
+  effectiveStatus: string;
+}
+
+export interface NormalizedGraphEdge {
+  sourceId: string;
+  sourceLabel: string;
+  targetId: string;
+  targetLabel: string;
+  type: string;
+}
+
+export interface NormalizedIssueDetail {
+  id: string;
+  displayId: string;
+  identifier: string;
+  title: string;
+  type: string;
+  priority: string;
+  version: number;
+  effectiveStatus: string;
+  storedStatus: string;
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+  archivedAt: string | null;
+  description: string | null;
+  acceptanceCriteria: string | null;
+  blockedReason: string | null;
+  labels: string[];
+  rootIssue: { id: string; displayId: string; title: string } | null;
+  latestAttempt: {
+    id: string;
+    kind: string;
+    status: string;
+    agentLabel: string | null;
+    startedAt: string;
+    leaseExpiresAt: string;
+    finishedAt: string | null;
+    resultSummary: string | null;
+  } | null;
+  openReview: {
+    id: string;
+    status: string;
+    targetIssueVersion: number;
+    createdAt: string;
+  } | null;
+  latestDecision: {
+    id: string;
+    title: string;
+    summary: string;
+    status: string;
+  } | null;
+  gates: NormalizedGates;
+  reservations: NormalizedReservation[];
+  hasMoreReservations: boolean;
+  activity: NormalizedActivityItem[];
+  hasMoreActivity: boolean;
+  graph: {
+    nodes: NormalizedGraphNode[];
+    edges: NormalizedGraphEdge[];
+    warnings: string[];
+    truncated: boolean;
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+export function formatUTC(value: unknown): string {
+  const str = nonEmptyString(value);
+  if (!str) return "";
+  const date = new Date(str);
+  if (Number.isNaN(date.getTime())) return str;
+  return `${date.toISOString().replace("T", " ").slice(0, 19)} UTC`;
+}
+
+function summarizeActivity(raw: Record<string, unknown>): string {
+  const entityType = nonEmptyString(raw.entity_type) ?? "event";
+  switch (entityType) {
+    case "comment": {
+      const comment = asRecord(raw.comment);
+      return nonEmptyString(comment?.content) ?? entityType;
+    }
+    case "decision": {
+      const decision = asRecord(raw.decision);
+      return (
+        nonEmptyString(decision?.title) ??
+        nonEmptyString(decision?.summary) ??
+        entityType
+      );
+    }
+    case "attempt": {
+      const attempt = asRecord(raw.attempt);
+      return (
+        nonEmptyString(attempt?.ResultSummary) ??
+        nonEmptyString(attempt?.FailureReasonCode) ??
+        entityType
+      );
+    }
+    case "review": {
+      const review = asRecord(raw.review);
+      return nonEmptyString(review?.Status) ?? entityType;
+    }
+    case "event": {
+      const event = asRecord(raw.event);
+      return nonEmptyString(event?.event_type) ?? entityType;
+    }
+    case "artifact": {
+      const artifact = asRecord(raw.artifact);
+      return (
+        nonEmptyString(artifact?.Title) ??
+        nonEmptyString(artifact?.URI) ??
+        entityType
+      );
+    }
+    case "attempt_note": {
+      const note = asRecord(raw.attempt_note);
+      return nonEmptyString(note?.Content) ?? entityType;
+    }
+    case "reservation": {
+      const res = asRecord(raw.reservation);
+      return nonEmptyString(res?.DisplayValue) ?? entityType;
+    }
+    case "gate_evidence": {
+      const evidence = asRecord(raw.gate_evidence);
+      return (
+        nonEmptyString(evidence?.Summary) ??
+        nonEmptyString(evidence?.Key) ??
+        entityType
+      );
+    }
+    default:
+      return entityType;
+  }
+}
+
+export function normalizeIssueDetail(dto: IssueDTO): NormalizedIssueDetail {
+  const issue = dto.Issue as Record<string, unknown>;
+  const id = String(issue.ID);
+  const displayId = nonEmptyString(issue.DisplayID) ?? id;
+  const identifier = displayId;
+
+  const rawRoot = asRecord(dto.RootIssueProjection);
+  let rootIssue: NormalizedIssueDetail["rootIssue"] = null;
+  if (rawRoot) {
+    const rootId = nonEmptyString(rawRoot.ID) ?? "";
+    const rootDisplayId = nonEmptyString(rawRoot.DisplayID) ?? rootId;
+    if (rootId && rootId !== id && rootDisplayId !== displayId) {
+      rootIssue = {
+        id: rootId,
+        displayId: rootDisplayId,
+        title: nonEmptyString(rawRoot.Title) ?? rootDisplayId,
+      };
+    }
+  }
+
+  const rawAttempt = asRecord(dto.LatestAttempt);
+  const latestAttempt = rawAttempt
+    ? {
+        id: String(rawAttempt.ID ?? ""),
+        kind: String(rawAttempt.Kind ?? ""),
+        status: String(rawAttempt.Status ?? ""),
+        agentLabel: nonEmptyString(rawAttempt.AgentLabel),
+        startedAt: formatUTC(rawAttempt.StartedAt),
+        leaseExpiresAt: formatUTC(rawAttempt.LeaseExpiresAt),
+        finishedAt: rawAttempt.FinishedAt ? formatUTC(rawAttempt.FinishedAt) : null,
+        resultSummary: nonEmptyString(rawAttempt.ResultSummary),
+      }
+    : null;
+
+  const rawReview = asRecord(dto.OpenReview);
+  const openReview = rawReview
+    ? {
+        id: String(rawReview.ID ?? ""),
+        status: String(rawReview.Status ?? ""),
+        targetIssueVersion: Number(rawReview.TargetIssueVersion ?? 0),
+        createdAt: formatUTC(rawReview.CreatedAt),
+      }
+    : null;
+
+  const rawDecision = asRecord(dto.LatestDecision);
+  const latestDecision = rawDecision
+    ? {
+        id: String(rawDecision.id ?? ""),
+        title: String(rawDecision.title ?? ""),
+        summary: String(rawDecision.summary ?? ""),
+        status: String(rawDecision.status ?? ""),
+      }
+    : null;
+
+  const rawGates = dto.Gates as Record<string, unknown>;
+  const reqCount = Number(rawGates.requirement_count ?? 0);
+  const satCount = Number(rawGates.satisfied_count ?? 0);
+  const rawUnmet = Array.isArray(rawGates.unmet) ? rawGates.unmet : [];
+  const rawActions = Array.isArray(rawGates.next_actions) ? rawGates.next_actions : [];
+  const unmet: NormalizedGateUnmet[] = rawUnmet.map((entry, idx) => {
+    const row = asRecord(entry) ?? {};
+    return {
+      policyId: String(row.policy_id ?? ""),
+      requirementKey: String(row.requirement_key ?? ""),
+      reason: String(row.reason ?? ""),
+      nextAction: nonEmptyString(rawActions[idx]),
+    };
+  });
+  const gates: NormalizedGates = {
+    enforcementPoint: String(rawGates.enforcement_point ?? ""),
+    snapshotFingerprint: nonEmptyString(rawGates.snapshot_fingerprint),
+    requirementCount: reqCount,
+    satisfiedCount: satCount,
+    state: reqCount === 0 ? "none" : unmet.length === 0 ? "complete" : "unmet",
+    unmet,
+  };
+
+  const reservations: NormalizedReservation[] = (dto.Reservations ?? []).map((item) => {
+    const row = item as Record<string, unknown>;
+    return {
+      id: String(row.ID),
+      issueId: String(row.IssueID),
+      attemptId: String(row.AttemptID),
+      kind: String(row.Kind ?? ""),
+      displayValue: String(row.DisplayValue ?? ""),
+      status: String(row.Status ?? ""),
+      createdAt: formatUTC(row.CreatedAt),
+      releasedAt: row.ReleasedAt ? formatUTC(row.ReleasedAt) : null,
+      releaseReason: nonEmptyString(row.ReleaseReason),
+    };
+  });
+
+  const activity: NormalizedActivityItem[] = (dto.Activity?.Items ?? []).map(
+    (entry, idx) => {
+      const row = entry as Record<string, unknown>;
+      const entityType = String(row.entity_type ?? "event");
+      const entityId = String(row.entity_id ?? idx);
+      return {
+        key: `${entityType}::${entityId}::${idx}`,
+        entityType,
+        entityId,
+        summary: summarizeActivity(row),
+        occurredAt: formatUTC(row.occurred_at),
+      };
+    },
+  );
+
+  const labelById = new Map<string, string>();
+  const nodes: NormalizedGraphNode[] = (dto.Graph?.nodes ?? []).map((rawNode) => {
+    const row = rawNode as Record<string, unknown>;
+    const nodeId = String(row.ID ?? "");
+    const nodeDisplay = nonEmptyString(row.DisplayID) ?? nodeId;
+    labelById.set(nodeId, nodeDisplay);
+    return {
+      id: nodeId,
+      displayId: nodeDisplay,
+      title: String(row.Title ?? nodeDisplay),
+      effectiveStatus: String(row.EffectiveStatus ?? row.Status ?? ""),
+    };
+  });
+  const edges: NormalizedGraphEdge[] = (dto.Graph?.edges ?? []).map((edge) => ({
+    sourceId: edge.source_issue_id,
+    sourceLabel: labelById.get(edge.source_issue_id) ?? edge.source_issue_id,
+    targetId: edge.target_issue_id,
+    targetLabel: labelById.get(edge.target_issue_id) ?? edge.target_issue_id,
+    type: edge.type,
+  }));
+
+  const rawLabels = Array.isArray(issue.Labels) ? issue.Labels : [];
+  const labels = rawLabels
+    .map((entry) => nonEmptyString(asRecord(entry)?.Name))
+    .filter((item): item is string => Boolean(item));
+
+  return {
+    id,
+    displayId,
+    identifier,
+    title: String(issue.Title ?? identifier),
+    type: String(issue.Type ?? ""),
+    priority: String(issue.Priority ?? ""),
+    version: Number(issue.Version ?? 0),
+    effectiveStatus: String(dto.effective_status),
+    storedStatus: String(issue.Status ?? ""),
+    createdAt: formatUTC(issue.CreatedAt),
+    updatedAt: formatUTC(issue.UpdatedAt),
+    closedAt: issue.ClosedAt ? formatUTC(issue.ClosedAt) : null,
+    archivedAt: issue.ArchivedAt ? formatUTC(issue.ArchivedAt) : null,
+    description: nonEmptyString(issue.Description),
+    acceptanceCriteria: nonEmptyString(issue.AcceptanceCriteria),
+    blockedReason: nonEmptyString(issue.BlockedReason),
+    labels,
+    rootIssue,
+    latestAttempt,
+    openReview,
+    latestDecision,
+    gates,
+    reservations,
+    hasMoreReservations: Boolean(dto.HasMoreReservations),
+    activity,
+    hasMoreActivity: Boolean(dto.Activity?.HasMore),
+    graph: {
+      nodes,
+      edges,
+      warnings: Array.isArray(dto.Graph?.warnings) ? [...dto.Graph.warnings] : [],
+      truncated: Boolean(dto.Graph?.truncated),
+    },
+  };
+}
+
+const SEARCH_RETURN_KEY = "rhizome.board.searchReturn";
+const SEARCH_RETURN_TTL_MS = 60_000;
+
+export function isSafeSearchReturnPath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    /^\/search(?:\?[^#]*)?$/.test(value)
+  );
+}
+
+export function saveSearchReturnMarker(
+  targetId: string,
+  returnPath: string,
+  nowMs = Date.now(),
+): void {
+  const target = targetId.trim();
+  if (!target || !isSafeSearchReturnPath(returnPath)) {
+    return;
+  }
+  try {
+    window.sessionStorage.setItem(
+      SEARCH_RETURN_KEY,
+      JSON.stringify({
+        target,
+        returnPath,
+        createdAt: nowMs,
+      }),
+    );
+  } catch {
+    // Storage may be disabled; native browser Back remains available.
+  }
+}
+
+export function consumeSearchReturnMarker(
+  issueIds: string[],
+  nowMs = Date.now(),
+): string | null {
+  try {
+    const raw = window.sessionStorage.getItem(SEARCH_RETURN_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      target?: unknown;
+      returnPath?: unknown;
+      createdAt?: unknown;
+    };
+    const createdAt = typeof parsed?.createdAt === "number" ? parsed.createdAt : 0;
+    if (!createdAt || nowMs - createdAt > SEARCH_RETURN_TTL_MS || nowMs < createdAt) {
+      window.sessionStorage.removeItem(SEARCH_RETURN_KEY);
+      return null;
+    }
+    if (!isSafeSearchReturnPath(parsed.returnPath)) {
+      window.sessionStorage.removeItem(SEARCH_RETURN_KEY);
+      return null;
+    }
+    const target = typeof parsed.target === "string" ? parsed.target.trim().toUpperCase() : "";
+    const matched = issueIds.some((candidate) => candidate.trim().toUpperCase() === target);
+    if (!matched) {
+      return null;
+    }
+    window.sessionStorage.removeItem(SEARCH_RETURN_KEY);
+    return parsed.returnPath;
+  } catch {
+    return null;
+  }
+}

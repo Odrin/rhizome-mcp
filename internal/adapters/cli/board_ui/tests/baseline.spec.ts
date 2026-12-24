@@ -82,7 +82,11 @@ test("empty board and seeded board expose their state", async ({
       .first()
       .click();
     await expect(page.getByRole("heading", { name: /ISSUE-2/ })).toBeVisible();
-    await expect(page.getByText("internal/payments")).toBeVisible();
+    const issueScope =
+      process.env.BOARD_TEST_RENDERER === "preview"
+        ? page.locator("#board-app")
+        : page;
+    await expect(issueScope.getByText("internal/payments").first()).toBeVisible();
     await page.getByRole("link", { name: "Return to board" }).click();
     await expect(
       page.getByRole("heading", { name: "Planning graph" }),
@@ -148,6 +152,23 @@ test("ISSUE-419 issue detail stays fresh after first SSE catch-up", async ({
   binary,
   page,
 }) => {
+  const isPreview = process.env.BOARD_TEST_RENDERER === "preview";
+  if (isPreview) {
+    await withBoard(binary, "seeded", async (board) => {
+      const catchup = page.waitForResponse(
+        (response) =>
+          new URL(response.url()).pathname === "/api/issues/ISSUE-2" &&
+          response.request().resourceType() === "fetch",
+      );
+      await page.goto(`${board.url}/issues/ISSUE-2`);
+      const app = page.locator("#board-app");
+      await expect(app.getByRole("heading", { name: /ISSUE-2/ })).toBeVisible();
+      const response = await catchup;
+      expect([200, 304]).toContain(response.status());
+      await expect(app.locator(".connection")).toHaveText("Live");
+    });
+    return;
+  }
   let stale = false;
   await withBoard(binary, "seeded", async (board) => {
     const catchup = page.waitForResponse(

@@ -1,4 +1,4 @@
-import type { Component } from "vue";
+import { defineComponent, h, type Component } from "vue";
 import Tokens from "./examples/TokensExample.vue";
 import Shell from "./examples/ShellExample.vue";
 import ThemeSelector from "./examples/ThemeSelectorExample.vue";
@@ -7,6 +7,17 @@ import StatusLabel from "./examples/StatusLabelExample.vue";
 import IssueLink from "./examples/IssueLinkExample.vue";
 import Panel from "./examples/PanelExample.vue";
 import SearchHit from "./examples/SearchHitExample.vue";
+import IssueDetailExample from "./examples/IssueDetailExample.vue";
+
+function forSection(component: Component, section: string): Component {
+  return defineComponent({
+    name: `Section_${section}`,
+    props: { variant: { type: String, required: true } },
+    setup(props) {
+      return () => h(component, { section, variant: props.variant });
+    },
+  });
+}
 export interface CatalogItem {
   readonly id: string;
   readonly title: string;
@@ -72,6 +83,24 @@ export const catalog: readonly CatalogItem[] = [
       "hostile",
       "long",
     ],
+  },
+  {
+    id: "gate-progress",
+    title: "Gate progress",
+    example: forSection(IssueDetailExample, "gate-progress"),
+    variants: ["none", "complete", "partial", "missing-action"],
+  },
+  {
+    id: "activity-list",
+    title: "Activity list",
+    example: forSection(IssueDetailExample, "activity-list"),
+    variants: ["empty", "mixed", "more"],
+  },
+  {
+    id: "reservation-list",
+    title: "Reservation list",
+    example: forSection(IssueDetailExample, "reservation-list"),
+    variants: ["active", "released", "long", "more"],
   },
 ];
 const ids = new Set<string>();

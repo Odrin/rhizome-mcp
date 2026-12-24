@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { SearchDTO } from "../api/decoders";
+import { saveSearchReturnMarker } from "../api/issue";
 import { useSearch } from "../composables/useSearch";
 import SearchHit from "../components/SearchHit.vue";
 import SectionPanel from "../components/SectionPanel.vue";
@@ -15,8 +16,9 @@ function onFilterChange(event: Event) {
   search.changeFilter((event.target as HTMLSelectElement).value);
 }
 
-function handleNavigateIssue() {
+function handleNavigateIssue(target: string) {
   search.saveScrollSnapshot();
+  saveSearchReturnMarker(target, `${window.location.pathname}${window.location.search}`);
 }
 </script>
 
