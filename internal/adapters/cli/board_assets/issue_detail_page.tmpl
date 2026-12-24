@@ -11,7 +11,14 @@
 {{template "themeControls" .}}
 {{template "themeInit" .}}
 <main data-board-main data-board-endpoint="{{.BoardEndpoint}}" data-board-route="{{.BoardRoute}}">
-<p><a href="{{.ReturnHref}}">Return to board</a></p>
+{{template "boardIssueContent" .}}
+</main>
+<script>{{.LiveRefreshScript}}</script>
+<footer>Generated locally by <code>rhizome-mcp board --serve</code>.</footer>
+</body>
+</html>
+{{end}}
+{{define "boardIssueContent"}}<p><a href="{{.ReturnHref}}">Return to board</a></p>
 <h1>{{.IssueHeading}}</h1>
 <p class="generated">{{.StatusLine}}</p>
 <section>
@@ -89,9 +96,4 @@
 {{end}}</ul>
 {{else}}<p class="empty">No activity recorded yet.</p>{{end}}
 </section>
-</main>
-<script>{{.LiveRefreshScript}}</script>
-<footer>Generated locally by <code>rhizome-mcp board --serve</code>.</footer>
-</body>
-</html>
 {{end}}

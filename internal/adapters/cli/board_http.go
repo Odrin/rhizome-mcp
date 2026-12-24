@@ -41,12 +41,14 @@ const (
 type boardHTTPOptions struct {
 	pollInterval      time.Duration
 	keepaliveInterval time.Duration
+	previewRoutes     map[string]bool
 }
 
 func defaultBoardHTTPOptions() boardHTTPOptions {
 	return boardHTTPOptions{
 		pollInterval:      defaultBoardSSEPollInterval,
 		keepaliveInterval: defaultBoardSSEKeepaliveInterval,
+		previewRoutes:     enabledRoutes,
 	}
 }
 
@@ -101,7 +103,7 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 		second, secondOK := decodeSegment(1)
 		switch {
 		case escapedPath == "/" || (path == "/" && firstOK && first == ""):
-			serveBoardPage(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header))
+			serveBoardPageWithPreview(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header), useBoardPreview("board", opts.previewRoutes))
 		case firstOK && first == "api" && secondOK && second == "board" && len(rawSegments) == 2:
 			serveBoardAPI(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header))
 		case firstOK && first == "api" && secondOK && second == "events" && len(rawSegments) == 2:
@@ -109,9 +111,9 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 		case firstOK && first == "api" && secondOK && second == "search" && len(rawSegments) == 2:
 			serveSearchAPI(w, request.Method, boardService, request.Context(), request.URL)
 		case firstOK && first == "search" && len(rawSegments) == 1:
-			serveSearchPage(w, request.Method, boardService, request.Context(), request.URL)
+			serveSearchPageWithPreview(w, request.Method, boardService, request.Context(), request.URL, useBoardPreview("search", opts.previewRoutes))
 		case firstOK && first == "issues":
-			serveIssueDetailPage(w, request.Method, boardService, request.Context(), request.URL.EscapedPath())
+			serveIssueDetailPageWithPreview(w, request.Method, boardService, request.Context(), request.URL.EscapedPath(), useBoardPreview("issue", opts.previewRoutes))
 		case firstOK && first == "api" && secondOK && second == "issues":
 			serveIssueDetailAPI(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header), request.URL.EscapedPath())
 		default:
@@ -129,6 +131,10 @@ func (w headResponseWriter) Write(p []byte) (int, error) {
 }
 
 func serveBoardPage(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, ifNoneMatch string) {
+	serveBoardPageWithPreview(w, method, boardService, ctx, ifNoneMatch, false)
+}
+
+func serveBoardPageWithPreview(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, ifNoneMatch string, preview bool) {
 	result, err := boardService.GetBoard(ctx)
 	if err != nil {
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
@@ -141,7 +147,12 @@ func serveBoardPage(w http.ResponseWriter, method string, boardService BoardHTTP
 		writeBoardHTTPResponse(w, http.StatusNotModified, "text/html; charset=utf-8", nil, false)
 		return
 	}
-	body, err := renderServedBoardHTMLWithETag(result, etag)
+	var body string
+	if preview {
+		body, err = renderBoardPreviewBoard(result, etag)
+	} else {
+		body, err = renderServedBoardHTMLWithETag(result, etag)
+	}
 	if err != nil {
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return
@@ -156,6 +167,10 @@ func serveBoardPage(w http.ResponseWriter, method string, boardService BoardHTTP
 }
 
 func serveIssueDetailPage(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, path string) {
+	serveIssueDetailPageWithPreview(w, method, boardService, ctx, path, false)
+}
+
+func serveIssueDetailPageWithPreview(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, path string, preview bool) {
 	identifier, statusCode, err := parseIssueDetailRoute(path)
 	if err != nil {
 		writeBoardHTTPResponse(w, statusCode, "text/plain; charset=utf-8", []byte(err.Error()), true)
@@ -177,7 +192,12 @@ func serveIssueDetailPage(w http.ResponseWriter, method string, boardService Boa
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return
 	}
-	body, err := renderIssueDetailHTML(result)
+	var body string
+	if preview {
+		body, err = renderBoardPreviewIssue(result)
+	} else {
+		body, err = renderIssueDetailHTML(result)
+	}
 	if err != nil {
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return
@@ -190,6 +210,10 @@ func serveIssueDetailPage(w http.ResponseWriter, method string, boardService Boa
 }
 
 func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, requestURL *url.URL) {
+	serveSearchPageWithPreview(w, method, boardService, ctx, requestURL, false)
+}
+
+func serveSearchPageWithPreview(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, requestURL *url.URL, preview bool) {
 	result, err := boardService.GetBoard(ctx)
 	if err != nil {
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
@@ -199,10 +223,17 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 	w.Header().Set("X-Board-ETag", etag)
 	state := servedBoardSearchState{}
 	input, err := parseBoardSearchRequest(requestURL)
+	var page domain.SearchPage
+	render := func() (string, error) {
+		if preview {
+			return renderBoardPreviewSearch(result, input, page, state, etag)
+		}
+		return renderServedBoardHTMLWithSearchStateAndETag(result, state, etag)
+	}
 	if err != nil {
 		state.Invalid = true
 		state.StatusMessage = buildBoardSearchStatusMessage(state.Query, 0, false, true, false)
-		body, err := renderServedBoardHTMLWithSearchStateAndETag(result, state, etag)
+		body, err := render()
 		if err != nil {
 			writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 			return
@@ -220,7 +251,7 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 	}
 	if state.Query == "" {
 		state.StatusMessage = buildBoardSearchStatusMessage(state.Query, 0, false, false, false)
-		body, err := renderServedBoardHTMLWithSearchStateAndETag(result, state, etag)
+		body, err := render()
 		if err != nil {
 			writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 			return
@@ -232,7 +263,7 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 		writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), true)
 		return
 	}
-	page, err := executeBoardSearch(ctx, boardService, input)
+	page, err = executeBoardSearch(ctx, boardService, input)
 	if err != nil {
 		var domainErr *domain.Error
 		if errors.As(err, &domainErr) {
@@ -250,7 +281,7 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 			state.Error = true
 			state.StatusMessage = buildBoardSearchStatusMessage(state.Query, 0, false, false, true)
 		}
-		body, err := renderServedBoardHTMLWithSearchStateAndETag(result, state, etag)
+		body, err := render()
 		if err != nil {
 			writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 			return
@@ -265,7 +296,7 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 	state.Results = page.Results
 	state.HasMore = page.HasMore
 	state.StatusMessage = buildBoardSearchStatusMessage(state.Query, len(state.Results), state.HasMore, false, false)
-	body, err := renderServedBoardHTMLWithSearchStateAndETag(result, state, etag)
+	body, err := render()
 	if err != nil {
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return

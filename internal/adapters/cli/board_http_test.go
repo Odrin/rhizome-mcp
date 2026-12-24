@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -2653,3 +2654,146 @@ func TestBoardSearchOwnerProjection(t *testing.T) {
 }
 
 func ptrStringForBoardTest(value string) *string { return &value }
+
+func TestBoardBootstrapInjectedRoutes(t *testing.T) {
+	if !previewEnabled {
+		t.Skip("injected routes require boardpreview")
+	}
+	hostile := `inert </template><script>sentinel</script> & \"`
+	board := boardResultFixture()
+	detail := domain.IssueDetail{Issue: domain.Issue{ID: "issue-1", DisplayID: "ISSUE-1", Title: hostile}}
+	service := &stubBoardService{board: board, detail: detail, searchPage: domain.SearchPage{Results: []domain.SearchResult{{EntityType: domain.SearchEntityTypeIssue, EntityID: "issue-1", Title: hostile, Snippet: hostile}}}}
+	opts := defaultBoardHTTPOptions()
+	opts.previewRoutes = map[string]bool{"board": true, "issue": true, "search": true}
+	handler := newBoardHTTPHandlerWithOptions(service, opts)
+	for _, tc := range []struct{ path, page string }{{"/", "board"}, {"/issues/ISSUE-1", "issue"}, {"/search?q=sentinel", "search"}} {
+		t.Run(tc.page, func(t *testing.T) {
+			before := service.calls
+			get := httptest.NewRecorder()
+			handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			if get.Code != 200 || service.calls != before+1 {
+				t.Fatalf("status %d, calls %d", get.Code, service.calls-before)
+			}
+			body := get.Body.String()
+			start := strings.Index(body, `<template id="board-bootstrap">`)
+			end := strings.Index(body, `</template>`)
+			if start < 0 || end < start {
+				t.Fatal("missing seed")
+			}
+			seed := html.UnescapeString(body[start+len(`<template id="board-bootstrap">`) : end])
+			var envelope struct {
+				Version int             `json:"v"`
+				Page    string          `json:"page"`
+				ETag    *string         `json:"etag"`
+				Data    json.RawMessage `json:"data"`
+			}
+			if err := json.Unmarshal([]byte(seed), &envelope); err != nil || envelope.Version != 1 || envelope.Page != tc.page {
+				t.Fatalf("invalid seed: %s %v", seed, err)
+			}
+			if strings.Contains(body, hostile) {
+				t.Fatal("hostile text escaped its inert context")
+			}
+			if tc.page != "board" && !strings.Contains(string(envelope.Data), `\u003c/template\u003e`) {
+				t.Fatal("missing JSON HTML escaping")
+			}
+			if strings.Contains(body, "new EventSource(") || strings.Contains(body, "data-board-search-script") {
+				t.Fatal("legacy script in preview")
+			}
+			head := httptest.NewRecorder()
+			handler.ServeHTTP(head, httptest.NewRequest(http.MethodHead, tc.path, nil))
+			if head.Code != 200 || head.Body.Len() != 0 {
+				t.Fatal("HEAD differs")
+			}
+			if tc.page == "board" {
+				cond := httptest.NewRequest(http.MethodGet, tc.path, nil)
+				cond.Header.Set("If-None-Match", get.Header().Get("ETag"))
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, cond)
+				if rec.Code != http.StatusNotModified {
+					t.Fatal("expected 304")
+				}
+			}
+			if tc.page == "search" && (envelope.ETag != nil || get.Header().Get("X-Board-ETag") == "") {
+				t.Fatal("search validator mismatch")
+			}
+			if tc.page == "board" || tc.page == "issue" {
+				apiPath := "/api/board"
+				if tc.page == "issue" {
+					apiPath = "/api/issues/ISSUE-1"
+				}
+				api := httptest.NewRecorder()
+				handler.ServeHTTP(api, httptest.NewRequest(http.MethodGet, apiPath, nil))
+				var apiData any
+				var seedData any
+				if err := json.Unmarshal(api.Body.Bytes(), &apiData); err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(envelope.Data, &seedData); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(apiData, seedData) || envelope.ETag == nil || *envelope.ETag != api.Header().Get("ETag") {
+					t.Fatal("bootstrap differs from API payload or validator")
+				}
+				if tc.page == "issue" && string(envelope.Data) != api.Body.String() {
+					t.Fatal("issue JSON bytes differ")
+				}
+			}
+			if tc.page == "search" {
+				api := httptest.NewRecorder()
+				handler.ServeHTTP(api, httptest.NewRequest(http.MethodGet, "/api/search?q=sentinel", nil))
+				var seedData map[string]any
+				var apiData map[string]any
+				if err := json.Unmarshal(envelope.Data, &seedData); err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(api.Body.Bytes(), &apiData); err != nil {
+					t.Fatal(err)
+				}
+				for _, key := range []string{"results", "next_cursor", "has_more"} {
+					if !reflect.DeepEqual(seedData[key], apiData[key]) {
+						t.Fatalf("search %s mismatch", key)
+					}
+				}
+			}
+		})
+	}
+	legacy := httptest.NewRecorder()
+	NewBoardHTTPHandler(service).ServeHTTP(legacy, httptest.NewRequest(http.MethodGet, "/", nil))
+	if strings.Contains(legacy.Body.String(), `id="board-bootstrap"`) {
+		t.Fatal("shipped route enabled")
+	}
+}
+
+// TestBoardBootstrapExport renders the same injected handlers for browser tests.
+func TestBoardBootstrapExport(t *testing.T) {
+	dir := os.Getenv("BOARD_BOOTSTRAP_EXPORT")
+	if dir == "" {
+		t.Skip("browser fixture export not requested")
+	}
+	if !previewEnabled {
+		t.Fatal("preview tag required")
+	}
+	hostile := `inert </template><script>sentinel</script> & text`
+	issue := domain.Issue{ID: "issue-1", DisplayID: "ISSUE-1", Title: hostile, Status: domain.StatusReady}
+	projection := domain.IssueProjection{Issue: issue}
+	board := boardResultFixture()
+	board.PlanningGraph.Nodes = []domain.IssueProjection{projection}
+	board.BlockedIssues = []domain.IssueProjection{projection}
+	board.ActiveAttempts = []domain.ActiveAttemptSummary{{AttemptID: "attempt-1", IssueID: "issue-1", IssueDisplayID: "ISSUE-1", IssueTitle: hostile}}
+	board.ActiveReservations = []domain.Reservation{{ID: "reservation-1", IssueID: "issue-1", AttemptID: "attempt-1", DisplayValue: "src"}}
+	detail := domain.IssueDetail{Issue: issue, Graph: domain.GraphResult{Nodes: []domain.IssueProjection{projection}}, Reservations: []domain.ReservationSummary{{ID: "reservation-1", IssueID: "issue-1", AttemptID: "attempt-1", DisplayValue: "src"}}}
+	service := &stubBoardService{board: board, detail: detail, searchPage: domain.SearchPage{Results: []domain.SearchResult{{EntityType: domain.SearchEntityTypeIssue, EntityID: "issue-1", Title: hostile, Snippet: hostile}}}}
+	opts := defaultBoardHTTPOptions()
+	opts.previewRoutes = map[string]bool{"board": true, "issue": true, "search": true}
+	handler := newBoardHTTPHandlerWithOptions(service, opts)
+	for name, route := range map[string]string{"board": "/", "issue": "/issues/ISSUE-1", "search": "/search?q=sentinel"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d", name, rec.Code)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+".html"), rec.Body.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

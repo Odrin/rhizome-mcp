@@ -303,7 +303,7 @@ export const test = base.extend<{}, Worker>({
       try {
         const result = spawnSync(
           "go",
-          ["build", "-trimpath", "-o", binary, "."],
+          ["build", ...(process.env.BOARD_TEST_RENDERER === "preview" ? ["-tags=boardpreview"] : []), "-trimpath", "-o", binary, "."],
           {
             cwd: root,
             env: { ...process.env, CGO_ENABLED: "0" },
