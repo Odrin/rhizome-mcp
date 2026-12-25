@@ -3154,7 +3154,56 @@ func TestBoardIssueListAPI(t *testing.T) {
 		}
 	}
 
-	// 3. Invalid queries return 400 JSON error without internals.
+	// 3. Aligned boolean spellings succeed consistently.
+	for _, tc := range []struct {
+		query     string
+		claimable bool
+		blocked   bool
+		archived  bool
+	}{
+		{"/api/issue-list?is_claimable=1&is_blocked=0&include_archived=1", true, false, true},
+		{"/api/issue-list?is_claimable=TRUE&is_blocked=False&include_archived=0", true, false, false},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.query, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200 (body=%s)", tc.query, rec.Code, rec.Body.String())
+		}
+		if svc.lastInput.IsClaimable == nil || *svc.lastInput.IsClaimable != tc.claimable {
+			t.Fatalf("GET %s IsClaimable = %v, want %v", tc.query, svc.lastInput.IsClaimable, tc.claimable)
+		}
+		if svc.lastInput.IsBlocked == nil || *svc.lastInput.IsBlocked != tc.blocked {
+			t.Fatalf("GET %s IsBlocked = %v, want %v", tc.query, svc.lastInput.IsBlocked, tc.blocked)
+		}
+		if svc.lastInput.IncludeArchived != tc.archived {
+			t.Fatalf("GET %s IncludeArchived = %v, want %v", tc.query, svc.lastInput.IncludeArchived, tc.archived)
+		}
+	}
+
+	// 4. Malformed query strings return 400 JSON error for both GET and HEAD.
+	for _, malformed := range []string{
+		"/api/issue-list?priority=%ZZ",
+		"/api/issue-list?priority=high;type=task",
+	} {
+		getBad := httptest.NewRecorder()
+		handler.ServeHTTP(getBad, httptest.NewRequest(http.MethodGet, malformed, nil))
+		if getBad.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s status = %d, want 400 (body=%s)", malformed, getBad.Code, getBad.Body.String())
+		}
+		if !strings.Contains(getBad.Body.String(), `"invalid query string"`) {
+			t.Fatalf("GET %s body = %s, want invalid query string JSON error", malformed, getBad.Body.String())
+		}
+		headBad := httptest.NewRecorder()
+		handler.ServeHTTP(headBad, httptest.NewRequest(http.MethodHead, malformed, nil))
+		if headBad.Code != http.StatusBadRequest {
+			t.Fatalf("HEAD %s status = %d, want 400", malformed, headBad.Code)
+		}
+		if headBad.Body.Len() != 0 || headBad.Header().Get("Content-Length") != getBad.Header().Get("Content-Length") {
+			t.Fatalf("HEAD %s mismatch: len=%d CL=%s vs GET CL=%s", malformed, headBad.Body.Len(), headBad.Header().Get("Content-Length"), getBad.Header().Get("Content-Length"))
+		}
+	}
+
+	// 5. Invalid queries return 400 JSON error without internals.
 	for _, bad := range []string{
 		"/api/issue-list?foo=bar",
 		"/api/issue-list?effective_status=bogus",
@@ -3165,8 +3214,12 @@ func TestBoardIssueListAPI(t *testing.T) {
 		"/api/issue-list?limit=101",
 		"/api/issue-list?limit=10&limit=20",
 		"/api/issue-list?is_claimable=maybe",
+		"/api/issue-list?is_claimable=t",
+		"/api/issue-list?is_claimable=",
 		"/api/issue-list?is_blocked=nope",
+		"/api/issue-list?is_blocked=f",
 		"/api/issue-list?include_archived=invalid",
+		"/api/issue-list?include_archived=T",
 		"/api/issue-list?effective_status=ready&effective_status=ready",
 		"/api/issue-list?effective_status=",
 	} {
@@ -3180,7 +3233,7 @@ func TestBoardIssueListAPI(t *testing.T) {
 		}
 	}
 
-	// 4. Bare /api/issues and /issues remain 404 even with provider attached.
+	// 6. Bare /api/issues and /issues remain 404 even with provider attached.
 	for _, path := range []string{"/api/issues", "/issues"} {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))

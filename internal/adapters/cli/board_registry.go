@@ -99,12 +99,26 @@ func boardIssueListResponseFromDomain(page domain.IssueList) BoardIssueListRespo
 	}
 }
 
+func parseBoardIssueListBool(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1":
+		return true, true
+	case "false", "0":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 func parseBoardIssueListRequest(requestURL *url.URL) (domain.ListIssuesInput, error) {
 	input := domain.ListIssuesInput{}
 	if requestURL == nil {
 		return input.Validate()
 	}
-	values := requestURL.Query()
+	values, err := url.ParseQuery(requestURL.RawQuery)
+	if err != nil {
+		return domain.ListIssuesInput{}, fmt.Errorf("invalid query string")
+	}
 	for key := range values {
 		switch key {
 		case "effective_status", "priority", "type", "label",
@@ -159,8 +173,8 @@ func parseBoardIssueListRequest(requestURL *url.URL) (domain.ListIssuesInput, er
 	if raw, ok, err := singleValue("is_claimable"); err != nil {
 		return domain.ListIssuesInput{}, err
 	} else if ok {
-		parsed, err := strconv.ParseBool(raw)
-		if err != nil {
+		parsed, valid := parseBoardIssueListBool(raw)
+		if !valid {
 			return domain.ListIssuesInput{}, fmt.Errorf("invalid is_claimable")
 		}
 		input.IsClaimable = &parsed
@@ -168,8 +182,8 @@ func parseBoardIssueListRequest(requestURL *url.URL) (domain.ListIssuesInput, er
 	if raw, ok, err := singleValue("is_blocked"); err != nil {
 		return domain.ListIssuesInput{}, err
 	} else if ok {
-		parsed, err := strconv.ParseBool(raw)
-		if err != nil {
+		parsed, valid := parseBoardIssueListBool(raw)
+		if !valid {
 			return domain.ListIssuesInput{}, fmt.Errorf("invalid is_blocked")
 		}
 		input.IsBlocked = &parsed
@@ -177,8 +191,8 @@ func parseBoardIssueListRequest(requestURL *url.URL) (domain.ListIssuesInput, er
 	if raw, ok, err := singleValue("include_archived"); err != nil {
 		return domain.ListIssuesInput{}, err
 	} else if ok {
-		parsed, err := strconv.ParseBool(raw)
-		if err != nil {
+		parsed, valid := parseBoardIssueListBool(raw)
+		if !valid {
 			return domain.ListIssuesInput{}, fmt.Errorf("invalid include_archived")
 		}
 		input.IncludeArchived = parsed

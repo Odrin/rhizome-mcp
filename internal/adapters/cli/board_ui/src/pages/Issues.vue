@@ -74,11 +74,19 @@ const selectedStatus = computed(() =>
 );
 
 const selectedPriority = computed(() =>
-  filters.value.priorities.length === 1 ? filters.value.priorities[0]! : "",
+  filters.value.priorities.length === 1
+    ? filters.value.priorities[0]!
+    : filters.value.priorities.length === 0
+      ? ""
+      : "__multi__",
 );
 
 const selectedType = computed(() =>
-  filters.value.types.length === 1 ? filters.value.types[0]! : "",
+  filters.value.types.length === 1
+    ? filters.value.types[0]!
+    : filters.value.types.length === 0
+      ? ""
+      : "__multi__",
 );
 
 function cancelActive(): void {
@@ -89,8 +97,21 @@ function cancelActive(): void {
 }
 
 async function loadPage(options: { append: boolean }): Promise<void> {
-  if (!options.append) {
+  if (options.append) {
+    if (
+      loading.value ||
+      loadingMore.value ||
+      !hasMore.value ||
+      !nextCursor.value
+    ) {
+      return;
+    }
+  } else {
     cancelActive();
+    items.value = [];
+    nextCursor.value = null;
+    hasMore.value = false;
+    loadingMore.value = false;
   }
   const seq = ++requestSeq;
   const controller = new AbortController();
@@ -186,6 +207,7 @@ function onStatusChange(event: Event): void {
 
 function onPriorityChange(event: Event): void {
   const value = (event.target as HTMLSelectElement).value;
+  if (value === "__multi__") return;
   commitFilters({
     ...filters.value,
     priorities: value ? [value] : [],
@@ -194,6 +216,7 @@ function onPriorityChange(event: Event): void {
 
 function onTypeChange(event: Event): void {
   const value = (event.target as HTMLSelectElement).value;
+  if (value === "__multi__") return;
   commitFilters({
     ...filters.value,
     types: value ? [value] : [],
@@ -309,6 +332,9 @@ onUnmounted(() => {
             >
               {{ item }}
             </option>
+            <option v-if="selectedPriority === '__multi__'" value="__multi__">
+              Multiple ({{ filters.priorities.length }})
+            </option>
           </select>
         </div>
 
@@ -318,6 +344,9 @@ onUnmounted(() => {
             <option value="">All types</option>
             <option v-for="item in ISSUE_LIST_TYPES" :key="item" :value="item">
               {{ item }}
+            </option>
+            <option v-if="selectedType === '__multi__'" value="__multi__">
+              Multiple ({{ filters.types.length }})
             </option>
           </select>
         </div>
@@ -461,7 +490,7 @@ onUnmounted(() => {
           </ul>
 
           <div
-            v-if="hasMore || loadMoreError"
+            v-if="!loading && (hasMore || loadMoreError)"
             class="registry-more"
           >
             <p v-if="loadMoreError" class="load-more-error" role="alert">
@@ -471,7 +500,7 @@ onUnmounted(() => {
               v-if="hasMore"
               type="button"
               class="registry-btn"
-              :disabled="loadingMore"
+              :disabled="loading || loadingMore"
               @click="loadPage({ append: true })"
             >
               {{ loadingMore ? "Loading…" : "Load more" }}

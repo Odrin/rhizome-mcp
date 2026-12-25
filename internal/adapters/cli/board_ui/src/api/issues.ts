@@ -160,6 +160,20 @@ function isValidSort(value: string): value is IssueListSort {
   );
 }
 
+function parseIssueListBool(raw: string | null): "true" | "false" | null {
+  if (raw === null) return null;
+  switch (raw.trim().toLowerCase()) {
+    case "true":
+    case "1":
+      return "true";
+    case "false":
+    case "0":
+      return "false";
+    default:
+      return null;
+  }
+}
+
 export function parseIssuesHash(hash: string): {
   filters: IssueListFilters;
   queryParams: URLSearchParams;
@@ -187,16 +201,25 @@ export function parseIssuesHash(hash: string): {
     .map((v) => v.trim())
     .filter(Boolean);
 
-  const claimable = queryParams.get("is_claimable")?.trim().toLowerCase();
-  if (claimable === "true" || claimable === "false") {
+  const claimable =
+    queryParams.getAll("is_claimable").length === 1
+      ? parseIssueListBool(queryParams.get("is_claimable"))
+      : null;
+  if (claimable) {
     filters.isClaimable = claimable;
   }
-  const blocked = queryParams.get("is_blocked")?.trim().toLowerCase();
-  if (blocked === "true" || blocked === "false") {
+  const blocked =
+    queryParams.getAll("is_blocked").length === 1
+      ? parseIssueListBool(queryParams.get("is_blocked"))
+      : null;
+  if (blocked) {
     filters.isBlocked = blocked;
   }
-  const archived = queryParams.get("include_archived")?.trim().toLowerCase();
-  if (archived === "true" || archived === "1") {
+  const archived =
+    queryParams.getAll("include_archived").length === 1
+      ? parseIssueListBool(queryParams.get("include_archived"))
+      : null;
+  if (archived === "true") {
     filters.includeArchived = true;
   }
   const sort = queryParams.get("sort")?.trim();
