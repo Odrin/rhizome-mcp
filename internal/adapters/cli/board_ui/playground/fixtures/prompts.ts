@@ -1,0 +1,64 @@
+import { buildPrompt } from "../../src/prompts/buildPrompt";
+import type { PromptDescriptor } from "../../src/prompts/types";
+
+export const PROMPT_PROJECT_ID = "01ARZ3NDEKTSV4RRFFQ69G5FA0";
+export const PROMPT_ISSUE_ID_A = "01ARZ3NDEKTSV4RRFFQ69G5FA1";
+export const PROMPT_ISSUE_ID_B = "01ARZ3NDEKTSV4RRFFQ69G5FA2";
+export const PROMPT_DISPLAY_ID_A = "ISSUE-42";
+export const PROMPT_DISPLAY_ID_B = "ISSUE-99";
+
+const builtA = buildPrompt({
+  kind: "context",
+  projectId: PROMPT_PROJECT_ID,
+  issueId: PROMPT_ISSUE_ID_A,
+  displayId: PROMPT_DISPLAY_ID_A,
+});
+
+const builtB = buildPrompt({
+  kind: "context",
+  projectId: PROMPT_PROJECT_ID,
+  issueId: PROMPT_ISSUE_ID_B,
+  displayId: PROMPT_DISPLAY_ID_B,
+});
+
+if (!builtA || !builtB) {
+  throw new Error("Invalid prompt playground fixtures");
+}
+
+export const CONTEXT_DESCRIPTOR_A: PromptDescriptor = builtA;
+export const CONTEXT_DESCRIPTOR_B: PromptDescriptor = builtB;
+
+export const ALTERNATE_DESCRIPTOR: PromptDescriptor = {
+  kind: "context-short",
+  label: "Copy summary reminder",
+  key: `context-short:${PROMPT_PROJECT_ID}:${PROMPT_ISSUE_ID_A}:${PROMPT_DISPLAY_ID_A}`,
+  text: [
+    "# Short Context Check",
+    "",
+    `- Project: \`${PROMPT_PROJECT_ID}\``,
+    `- Issue: \`${PROMPT_DISPLAY_ID_A}\` (\`${PROMPT_ISSUE_ID_A}\`)`,
+    "- Mode: Read-only verification only. <script>alert('literal')<" + "/script>",
+    "",
+  ].join("\n"),
+};
+
+const longBodyLines = Array.from({ length: 42 }, (_, index) => {
+  const num = String(index + 1).padStart(2, "0");
+  return `Line ${num}: long-deterministic-segment-${num}-without-spaces-to-verify-wrapping-and-scroll-behavior`;
+});
+
+export const LONG_PROMPT_DESCRIPTOR: PromptDescriptor = {
+  kind: "context-long",
+  label: "Copy long context prompt",
+  key: `context-long:${PROMPT_PROJECT_ID}:${PROMPT_ISSUE_ID_A}:${PROMPT_DISPLAY_ID_A}`,
+  text: `${CONTEXT_DESCRIPTOR_A.text}\n## Extended Deterministic Fixture\n\n${longBodyLines.join("\n")}\n`,
+};
+
+export const DISABLED_PROMPT_DESCRIPTOR: PromptDescriptor = {
+  kind: "context",
+  label: "Copy context prompt",
+  key: "context:unavailable",
+  text: "",
+  disabled: true,
+  disabledReason: "Project identity is unavailable in this snapshot.",
+};

@@ -11,6 +11,7 @@ import IssueDetailExample from "./examples/IssueDetailExample.vue";
 import OverviewExample from "./examples/OverviewExample.vue";
 import GraphExample from "./examples/GraphExample.vue";
 import CopyButtonExample from "./examples/CopyButtonExample.vue";
+import PromptPreviewExample from "./examples/PromptPreviewExample.vue";
 
 function forSection(component: Component, section: string): Component {
   return defineComponent({
@@ -167,6 +168,19 @@ export const catalog: readonly CatalogItem[] = [
       "empty",
       "multiline",
       "manual",
+    ],
+  },
+  {
+    id: "prompt-preview",
+    title: "Prompt preview",
+    example: PromptPreviewExample,
+    variants: [
+      "context",
+      "alternatives",
+      "long",
+      "changing",
+      "disabled",
+      "narrow",
     ],
   },
 ];
