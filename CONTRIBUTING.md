@@ -201,11 +201,10 @@ Install the Playwright Chromium binary once on a clean machine before running
 either browser suite (matching the CI `board-ui` job):
 
 ```bash
-cd internal/adapters/cli/board_ui
-npx --no-install playwright install --with-deps chromium
+(cd internal/adapters/cli/board_ui && npx --no-install playwright install --with-deps chromium)
 ```
 
-On macOS and Windows, `npx --no-install playwright install chromium` is
+On macOS and Windows, `(cd internal/adapters/cli/board_ui && npx --no-install playwright install chromium)` is
 sufficient without Linux OS package dependencies.
 
 For isolated component work without Go or a project database, start the Vite
