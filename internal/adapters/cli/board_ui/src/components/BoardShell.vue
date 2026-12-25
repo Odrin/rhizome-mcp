@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import ThemeSelector from "./ThemeSelector.vue";
 import ConnectionStatus from "./ConnectionStatus.vue";
+import { isGraphHash } from "../graph/focus";
 const props = defineProps<{
   page: "board" | "search" | "issue";
   connection?: "connecting" | "live" | "polling" | "stale";
@@ -17,7 +18,7 @@ onUnmounted(() => window.removeEventListener("hashchange", sync));
 const active = computed(() =>
   props.page === "search"
     ? "search"
-    : props.page === "board" && hash.value === "#graph"
+    : props.page === "board" && isGraphHash(hash.value)
       ? "graph"
       : "overview",
 );

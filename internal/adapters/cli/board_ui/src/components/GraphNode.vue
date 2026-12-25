@@ -5,10 +5,14 @@ import type { PositionedNode } from "../graph/layout";
 const props = defineProps<{
   node: PositionedNode;
   selected: boolean;
+  focused?: boolean;
+  connected?: boolean;
+  dimmed?: boolean;
 }>();
 
 const emit = defineEmits<{
   (event: "focus-node", node: PositionedNode): void;
+  (event: "select-node", node: PositionedNode): void;
 }>();
 
 const label = computed(() => props.node.displayId || props.node.id);
@@ -42,8 +46,17 @@ const statusClass = computed(() => {
 <template>
   <g
     class="graph-node-group"
-    :class="[statusClass, { selected }]"
+    :class="[statusClass, { selected, focused, connected, dimmed }]"
     :data-node-id="node.id"
+    :data-focus-state="
+      focused
+        ? 'focused'
+        : connected
+          ? 'connected'
+          : dimmed
+            ? 'dimmed'
+            : undefined
+    "
   >
     <a
       class="graph-node-row"
@@ -52,6 +65,7 @@ const statusClass = computed(() => {
       @focus="emit('focus-node', node)"
       @mouseenter="emit('focus-node', node)"
       @click="emit('focus-node', node)"
+      @keydown.space.prevent="emit('select-node', node)"
     >
       <title>{{ label }} — {{ node.title }}</title>
       <rect
@@ -150,7 +164,15 @@ const statusClass = computed(() => {
   stroke-linecap: round;
   stroke-linejoin: round;
 }
+.graph-node-group.dimmed {
+  opacity: 0.28;
+}
+.graph-node-group.connected .node-box {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
 .graph-node-group.selected .node-box,
+.graph-node-group.focused .node-box,
 .graph-node-row:focus-visible .node-box {
   stroke: var(--focus);
   stroke-width: 2.5;

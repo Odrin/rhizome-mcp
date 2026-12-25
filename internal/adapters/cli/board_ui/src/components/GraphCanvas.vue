@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, ref, useId, watch } from "vue";
+import { computed, nextTick, ref, useId, watch } from "vue";
 import {
   layoutFullGraph,
   layoutPreviewGraph,
   selectPreviewGraph,
   type NormalizedGraph,
+  type PositionedEdge,
   type PositionedNode,
 } from "../graph/layout";
+import { edgeSignature } from "../graph/focus";
 import { renderMermaid } from "../graph/mermaid";
 import GraphNode from "./GraphNode.vue";
 import IssueLink from "./IssueLink.vue";
@@ -20,9 +22,25 @@ const props = withDefaults(
     mode: "full" | "preview";
     showMermaid?: boolean;
     showLegend?: boolean;
+    focusNodeId?: string | null;
+    highlightedNodeIds?: ReadonlySet<string> | null;
+    highlightedEdgeSigs?: ReadonlySet<string> | null;
+    resetToken?: number;
   }>(),
-  { showMermaid: false, showLegend: false },
+  {
+    showMermaid: false,
+    showLegend: false,
+    focusNodeId: null,
+    highlightedNodeIds: null,
+    highlightedEdgeSigs: null,
+    resetToken: 0,
+  },
 );
+
+const emit = defineEmits<{
+  (event: "select-node", node: PositionedNode): void;
+  (event: "clear-focus"): void;
+}>();
 
 const instanceId = useId();
 const markerContains = `arrow-contains-${instanceId}`;
@@ -62,12 +80,55 @@ const focusedNode = computed<PositionedNode | null>(() => {
   return layout.value.nodes.find((n) => n.id === selectedId.value) ?? null;
 });
 
+const hasFocus = computed(() =>
+  Boolean(props.focusNodeId && props.highlightedNodeIds?.size),
+);
+
+function isEdgeHighlighted(edge: PositionedEdge): boolean {
+  return Boolean(
+    hasFocus.value && props.highlightedEdgeSigs?.has(edgeSignature(edge)),
+  );
+}
+
+function isEdgeDimmed(edge: PositionedEdge): boolean {
+  return Boolean(hasFocus.value && !isEdgeHighlighted(edge));
+}
+
 watch(
   () => layout.value.nodes,
   (nodes) => {
     if (selectedId.value && !nodes.some((n) => n.id === selectedId.value)) {
       selectedId.value = null;
     }
+  },
+);
+
+watch(
+  () => props.focusNodeId,
+  async (next) => {
+    if (!next || props.mode !== "full") return;
+    await nextTick();
+    const el = viewportRef.value;
+    const node = layout.value.nodes.find((n) => n.id === next);
+    if (!el || !node) return;
+    const scale = zoom.value / 100;
+    const centerX = (node.x + node.width / 2) * scale;
+    const centerY = (node.y + node.height / 2) * scale;
+    el.scrollTo({
+      left: Math.max(0, centerX - el.clientWidth / 2),
+      top: Math.max(0, centerY - el.clientHeight / 2),
+    });
+  },
+);
+
+watch(
+  () => props.resetToken,
+  async (next, prev) => {
+    if (next === prev) return;
+    zoom.value = 100;
+    selectedId.value = null;
+    await nextTick();
+    viewportRef.value?.scrollTo({ left: 0, top: 0 });
   },
 );
 
@@ -128,7 +189,11 @@ function onFocusNode(node: PositionedNode) {
 </script>
 
 <template>
-  <div class="graph-canvas" :data-graph-mode="mode">
+  <div
+    class="graph-canvas"
+    :data-graph-mode="mode"
+    @keydown.escape="if (focusNodeId) emit('clear-focus');"
+  >
     <div
       v-if="mode === 'full' && layout.nodes.length"
       class="graph-toolbar"
@@ -170,6 +235,14 @@ function onFocusNode(node: PositionedNode) {
     <div v-if="focusedNode" class="focused-readout" role="status">
       <IssueLink :display-id="focusedNode.displayId" :id="focusedNode.id" />
       <span> — {{ focusedNode.title }}</span>
+      <button
+        v-if="mode === 'full' && focusedNode.id !== focusNodeId"
+        type="button"
+        class="graph-btn readout-focus-btn"
+        @click="emit('select-node', focusedNode)"
+      >
+        Focus in graph
+      </button>
     </div>
 
     <EmptyState
@@ -237,10 +310,18 @@ function onFocusNode(node: PositionedNode) {
             <path
               :d="edge.path"
               class="graph-edge"
-              :class="edgeClass(edge.type)"
+              :class="[
+                edgeClass(edge.type),
+                {
+                  'edge-highlighted': isEdgeHighlighted(edge),
+                  'edge-dimmed': isEdgeDimmed(edge),
+                },
+              ]"
               :data-edge-type="edge.type"
               :data-source="edge.source_issue_id"
               :data-target="edge.target_issue_id"
+              :data-edge-focused="isEdgeHighlighted(edge) ? 'true' : undefined"
+              :data-edge-dimmed="isEdgeDimmed(edge) ? 'true' : undefined"
               fill="none"
               :marker-end="edgeMarker(edge.type)"
             />
@@ -263,7 +344,17 @@ function onFocusNode(node: PositionedNode) {
             :key="node.id"
             :node="node"
             :selected="selectedId === node.id"
+            :focused="Boolean(hasFocus && focusNodeId === node.id)"
+            :connected="
+              Boolean(
+                hasFocus &&
+                  focusNodeId !== node.id &&
+                  highlightedNodeIds?.has(node.id),
+              )
+            "
+            :dimmed="Boolean(hasFocus && !highlightedNodeIds?.has(node.id))"
             @focus-node="onFocusNode"
+            @select-node="emit('select-node', $event)"
           />
         </g>
       </svg>
@@ -390,6 +481,10 @@ function onFocusNode(node: PositionedNode) {
   text-align: center;
 }
 .focused-readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
   padding: var(--s2) var(--s3);
   border: 1px solid var(--line);
   border-radius: var(--control);
@@ -397,6 +492,9 @@ function onFocusNode(node: PositionedNode) {
   font: var(--small);
   color: var(--ink);
   overflow-wrap: anywhere;
+}
+.readout-focus-btn {
+  margin-left: auto;
 }
 .graph-viewport {
   overflow: auto;
@@ -429,6 +527,12 @@ function onFocusNode(node: PositionedNode) {
   stroke-width: 1.6;
   stroke-linecap: round;
   stroke-linejoin: round;
+}
+.graph-edge.edge-dimmed {
+  opacity: 0.18;
+}
+.graph-edge.edge-highlighted {
+  stroke-width: 2.5;
 }
 .edge-contains {
   stroke: var(--edge);
