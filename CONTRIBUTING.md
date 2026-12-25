@@ -29,7 +29,7 @@ Run the full test suite:
 go test ./...
 ```
 
-The real-process MCP workflow tests are isolated behind the `integration` build tag. These build a temporary server binary, initialize a fresh database, and test the full MCP lifecycle. Most of them live in the `integration` package, split into files by tested area (init, smoke/issue workflow, review, logical project round-trip, HTTP transport, connect, board); one test that needs unexported package-main internals stays in `integration_test.go` at the repository root:
+The real-process MCP workflow tests live in `integration/` behind the `integration` build tag. They build a temporary server binary, initialize a fresh database, and test the full MCP lifecycle.
 
 ```bash
 go test -tags=integration ./...
@@ -86,7 +86,7 @@ go build .
 The automated drift checks are:
 
 ```bash
-go test . ./internal/adapters/mcp -run '^(TestPluginSkillsMatchCanonicalSkills|TestGuidesSkillReferencesMatchEmbeddedGuides)$' -count=1
+go test ./internal/repository ./internal/adapters/mcp -run '^(TestPluginSkillsMatchCanonicalSkills|TestGuidesSkillReferencesMatchEmbeddedGuides)$' -count=1
 ```
 
 The focused checks verify that plugin files match canonical skills (excluding

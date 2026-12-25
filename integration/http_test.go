@@ -1404,7 +1404,12 @@ type jsonRPCResponse struct {
 }
 
 func postJSONRPC(client *http.Client, endpoint, sessionID string, id any, method string, params any) (*jsonRPCResponse, error) {
-	payload := jsonRPCRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params}
+	return postJSONRPCWithProtocolVersion(client, endpoint, sessionID, id, "2025-11-25", method, params)
+}
+
+func postJSONRPCWithProtocolVersion(client *http.Client, endpoint, sessionID string, id any, protocolVersion, method string, params any) (*jsonRPCResponse, error) {
+	payloadParams := normalizeMCPParams(protocolVersion, method, params)
+	payload := jsonRPCRequest{JSONRPC: "2.0", ID: id, Method: method, Params: payloadParams}
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -1415,9 +1420,13 @@ func postJSONRPC(client *http.Client, endpoint, sessionID string, id any, method
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("Mcp-Protocol-Version", "2025-11-25")
+	req.Header.Set("Mcp-Method", method)
+	req.Header.Set("Mcp-Protocol-Version", protocolVersion)
 	if sessionID != "" {
 		req.Header.Set("Mcp-Session-Id", sessionID)
+	}
+	if toolName := mcpToolName(method, payloadParams); toolName != "" {
+		req.Header.Set("Mcp-Name", toolName)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1442,7 +1451,12 @@ func postJSONRPC(client *http.Client, endpoint, sessionID string, id any, method
 }
 
 func postNotification(client *http.Client, endpoint, sessionID, method string, params any) (*jsonRPCResponse, error) {
-	payload := jsonRPCRequest{JSONRPC: "2.0", Method: method, Params: params}
+	return postNotificationWithProtocolVersion(client, endpoint, sessionID, "2025-11-25", method, params)
+}
+
+func postNotificationWithProtocolVersion(client *http.Client, endpoint, sessionID, protocolVersion, method string, params any) (*jsonRPCResponse, error) {
+	payloadParams := normalizeMCPParams(protocolVersion, method, params)
+	payload := jsonRPCRequest{JSONRPC: "2.0", Method: method, Params: payloadParams}
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -1453,9 +1467,13 @@ func postNotification(client *http.Client, endpoint, sessionID, method string, p
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	req.Header.Set("Mcp-Protocol-Version", "2025-11-25")
+	req.Header.Set("Mcp-Method", method)
+	req.Header.Set("Mcp-Protocol-Version", protocolVersion)
 	if sessionID != "" {
 		req.Header.Set("Mcp-Session-Id", sessionID)
+	}
+	if toolName := mcpToolName(method, payloadParams); toolName != "" {
+		req.Header.Set("Mcp-Name", toolName)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

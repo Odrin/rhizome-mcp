@@ -1,10 +1,11 @@
-package main
+package command
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"path/filepath"
@@ -19,7 +20,7 @@ import (
 	projectruntime "rhizome-mcp/internal/runtime"
 )
 
-func runServe(ctx context.Context, cfg *config.Config, stderr io.Writer, router projectrouting.ProjectRouter) (err error) {
+func (app process) runServe(ctx context.Context, cfg *config.Config, stderr io.Writer, router projectrouting.ProjectRouter) (err error) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
@@ -38,18 +39,22 @@ func runServe(ctx context.Context, cfg *config.Config, stderr io.Writer, router 
 	}()
 
 	if cfg.HTTPAddress != "" {
-		return serveHTTP(ctx, cfg, stderr, router)
+		return serveHTTP(app, ctx, cfg, stderr, router)
 	}
-	return serveStdio(ctx, cfg, stderr, router)
+	return serveStdio(app, ctx, cfg, stderr, router)
 }
 
-func newMCPServer(cfg *config.Config, router projectrouting.ProjectRouter) (*mcpadapter.Server, error) {
+func (app process) newMCPServer(cfg *config.Config, router projectrouting.ProjectRouter) (*mcpadapter.Server, error) {
 	if router == nil {
 		return nil, errors.New("project router is required")
 	}
-	skillsFS, err := embeddedSkillsFS()
-	if err != nil {
-		return nil, fmt.Errorf("embedded skills catalog could not be loaded: %w", err)
+	var skillsFS fs.FS
+	if app.skillsFS != nil {
+		var err error
+		skillsFS, err = app.skillsFS()
+		if err != nil {
+			return nil, fmt.Errorf("embedded skills catalog could not be loaded: %w", err)
+		}
 	}
 	exportDirectory := ""
 	if rootedRouter, ok := router.(interface{ DataRoot() string }); ok {
@@ -68,8 +73,8 @@ func newMCPServer(cfg *config.Config, router projectrouting.ProjectRouter) (*mcp
 	})
 }
 
-func runServeStdio(ctx context.Context, cfg *config.Config, stderr io.Writer, router projectrouting.ProjectRouter) error {
-	server, err := newMCPServer(cfg, router)
+func (app process) runServeStdio(ctx context.Context, cfg *config.Config, stderr io.Writer, router projectrouting.ProjectRouter) error {
+	server, err := app.newMCPServer(cfg, router)
 	if err != nil {
 		return err
 	}
@@ -80,8 +85,8 @@ func runServeStdio(ctx context.Context, cfg *config.Config, stderr io.Writer, ro
 // envelope. The HTTP wrapper and the MCP SDK must enforce the same limit.
 const mcpHTTPMaxRequestBodyBytes = 6*domain.MaxLogicalProjectImportBytes + 64*1024
 
-func runServeHTTP(ctx context.Context, cfg *config.Config, stderr io.Writer, router projectrouting.ProjectRouter) error {
-	handler, err := newHTTPHandler(cfg, router)
+func (app process) runServeHTTP(ctx context.Context, cfg *config.Config, stderr io.Writer, router projectrouting.ProjectRouter) error {
+	handler, err := app.newHTTPHandler(cfg, router)
 	if err != nil {
 		return err
 	}
@@ -94,7 +99,7 @@ func runServeHTTP(ctx context.Context, cfg *config.Config, stderr io.Writer, rou
 	})
 }
 
-func newHTTPHandler(cfg *config.Config, router projectrouting.ProjectRouter) (http.Handler, error) {
+func (app process) newHTTPHandler(cfg *config.Config, router projectrouting.ProjectRouter) (http.Handler, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
@@ -103,7 +108,7 @@ func newHTTPHandler(cfg *config.Config, router projectrouting.ProjectRouter) (ht
 	}
 	// One server serves every session: the adapter keys all of its state per
 	// session, and the SDK allows the factory to return the same server.
-	server, err := newMCPServer(cfg, router)
+	server, err := app.newMCPServer(cfg, router)
 	if err != nil {
 		return nil, err
 	}

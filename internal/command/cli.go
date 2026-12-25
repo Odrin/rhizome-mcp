@@ -1,4 +1,4 @@
-package main
+package command
 
 import (
 	"context"
@@ -17,6 +17,7 @@ import (
 	"rhizome-mcp/internal/clock"
 	"rhizome-mcp/internal/compose"
 	"rhizome-mcp/internal/config"
+	"rhizome-mcp/internal/connect"
 	"rhizome-mcp/internal/domain"
 	"rhizome-mcp/internal/ids"
 	"rhizome-mcp/internal/inventory"
@@ -49,7 +50,7 @@ func cliFlagValuePositions(args []string) map[int]bool {
 	return values
 }
 
-func runCLI(ctx context.Context, cfg *config.Config, stdout, stderr io.Writer, args []string, startingPath string, pathInputs projectconfig.PathInputs) (resultErr error) {
+func (app process) runCLI(ctx context.Context, cfg *config.Config, stdout, stderr io.Writer, args []string, startingPath string, pathInputs projectconfig.PathInputs) (resultErr error) {
 	// Handle version subcommand and --version/--help flags early (before project initialization)
 	if len(args) > 0 && args[0] == "version" {
 		versionStr := formatVersionOutput(cfg.Version, cfg.VersionCommit, cfg.VersionDate)
@@ -147,7 +148,7 @@ func runCLI(ctx context.Context, cfg *config.Config, stdout, stderr io.Writer, a
 				err = errors.Join(err, closer.Close(closeCtx))
 			}
 		}()
-		return serveRunner(ctx, cfg, stderr, router)
+		return serveRunner(app, ctx, cfg, stderr, router)
 	}
 	boardServeHandler := func(ctx context.Context, httpAddress string, stdoutWriter io.Writer) error {
 		if httpAddress == "" {
@@ -203,7 +204,7 @@ func runCLI(ctx context.Context, cfg *config.Config, stdout, stderr io.Writer, a
 			fixedHome := pathInputs.HomeDir
 			homeDirFn = func() (string, error) { return fixedHome, nil }
 		}
-		return runConnectWithOptions(ctx, startingPath, realPath, dataRootOverride, npxLaunched, opts, homeDirFn, stdout, stderr)
+		return connect.Run(ctx, startingPath, realPath, dataRootOverride, npxLaunched, opts, homeDirFn, stdout, stderr)
 	}
 
 	adapter := cliadapter.New(cliadapter.Services{}, stdout, stderr, initHandler, serveHandler)

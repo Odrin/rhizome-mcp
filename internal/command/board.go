@@ -1,7 +1,8 @@
-package main
+package command
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -53,4 +54,39 @@ func boardServeURL(listener net.Listener) string {
 		return fmt.Sprintf("http://%s/", listener.Addr().String())
 	}
 	return "http://" + net.JoinHostPort(host, port) + "/"
+}
+
+func (service boardServeService) GetBoard(ctx context.Context) (domain.BoardResult, error) {
+	if service.boardService == nil {
+		return domain.BoardResult{}, errors.New("board service is not configured")
+	}
+	return service.boardService.GetBoard(ctx)
+}
+
+func (service boardServeService) GetBoardWatermark(ctx context.Context) (string, error) {
+	if service.boardService == nil {
+		return "", errors.New("board service is not configured")
+	}
+	return service.boardService.GetBoardWatermark(ctx)
+}
+
+func (service boardServeService) GetIssueDetail(ctx context.Context, identifier string) (domain.IssueDetail, error) {
+	if service.issueDetailService == nil {
+		return domain.IssueDetail{}, errors.New("issue detail service is not configured")
+	}
+	return service.issueDetailService.GetIssueDetail(ctx, identifier)
+}
+
+func (service boardServeService) Search(ctx context.Context, input domain.SearchInput) (domain.SearchPage, error) {
+	if service.searchService == nil {
+		return domain.SearchPage{}, errors.New("search service is not configured")
+	}
+	return service.searchService.Search(ctx, input)
+}
+
+func (service boardServeService) ListIssues(ctx context.Context, input domain.ListIssuesInput) (domain.IssueList, error) {
+	if service.issueService == nil {
+		return domain.IssueList{}, errors.New("issue service is not configured")
+	}
+	return service.issueService.ListIssues(ctx, input)
 }

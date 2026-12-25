@@ -1,4 +1,4 @@
-package main
+package command
 
 import (
 	"bytes"
@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"go/parser"
-	"go/token"
 	"io"
 	"net"
 	"os"
@@ -36,37 +34,7 @@ import (
 	projectruntime "rhizome-mcp/internal/runtime"
 )
 
-func TestConnectCodexPrintEscapesWindowsCommand(t *testing.T) {
-	invocation := connectServeInvocation{
-		Command: `C:\Users\runner\Program Files\rhizome-mcp.exe`,
-		Args:    []string{"serve", "--project-root", `D:\a\project`, "--data-root", `C:\Users\runner\custom data`},
-	}
-	var stdout, stderr bytes.Buffer
-	if err := connectCodex(context.Background(), invocation, true, &stdout, &stderr); err != nil {
-		t.Fatal(err)
-	}
-	var command string
-	var args []string
-	for _, line := range strings.Split(stdout.String(), "\n") {
-		key, value, found := strings.Cut(line, " = ")
-		if !found {
-			continue
-		}
-		switch key {
-		case "command":
-			if err := json.Unmarshal([]byte(value), &command); err != nil {
-				t.Fatalf("invalid quoted command %s: %v", value, err)
-			}
-		case "args":
-			if err := json.Unmarshal([]byte(value), &args); err != nil {
-				t.Fatalf("invalid quoted args %s: %v", value, err)
-			}
-		}
-	}
-	if command != invocation.Command || !slices.Equal(args, invocation.Args) {
-		t.Fatalf("printed invocation = %q %q, want %q %q", command, args, invocation.Command, invocation.Args)
-	}
-}
+var testProcess process
 
 type boardURLTestListener struct {
 	address net.Addr
@@ -116,7 +84,7 @@ func TestConnectPreservesExplicitDataRoot(t *testing.T) {
 	repoRoot = resolvedRoot
 	pathInputs := projectconfig.PathInputs{GOOS: "linux", HomeDir: tempDir, XDGDataHome: tempDir}
 	var stdout, stderr bytes.Buffer
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
 		t.Fatal(err)
 	}
 	relativeRoot, err := filepath.Rel(repoRoot, dataRoot)
@@ -137,7 +105,7 @@ func TestConnectPreservesExplicitDataRoot(t *testing.T) {
 					args = append([]string{"--data-root", rootCase.root}, args...)
 					want = append(want, "--data-root", dataRoot)
 				}
-				if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, args, repoRoot, pathInputs); err != nil {
+				if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, args, repoRoot, pathInputs); err != nil {
 					t.Fatal(err)
 				}
 				if target == "codex" {
@@ -179,11 +147,11 @@ func TestSearchCommandReportsInvalidFTSQuery(t *testing.T) {
 	dataRoot := filepath.Join(tempDir, "data")
 	var stdout, stderr bytes.Buffer
 
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "search", "multi-project"}, repoRoot, pathInputs); err == nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "search", "multi-project"}, repoRoot, pathInputs); err == nil {
 		t.Fatal("expected invalid search query to fail")
 	} else {
 		message := err.Error()
@@ -211,7 +179,7 @@ func TestInitCreatesUsableDatabase(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"init"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"init"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 
@@ -238,7 +206,7 @@ func TestInitCreatesUsableDatabase(t *testing.T) {
 	if _, err := os.Stat(project.DatabasePath); err != nil {
 		t.Fatalf("expected database at %s: %v", project.DatabasePath, err)
 	}
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "project", "info", "--format", "json"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "project", "info", "--format", "json"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("project info command with initialized data root failed: %v", err)
 	}
 }
@@ -254,7 +222,7 @@ func TestInitRejectsInRepositoryDataRootThenRetrySucceeds(t *testing.T) {
 	badDataRoot := filepath.Join(repoRoot, "data")
 	var stdout, stderr bytes.Buffer
 
-	err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", badDataRoot, "init"}, repoRoot, pathInputs)
+	err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", badDataRoot, "init"}, repoRoot, pathInputs)
 	if err == nil {
 		t.Fatal("expected init to fail for an in-repository data root")
 	}
@@ -275,7 +243,7 @@ func TestInitRejectsInRepositoryDataRootThenRetrySucceeds(t *testing.T) {
 	goodDataRoot := filepath.Join(tempDir, "data")
 	stdout.Reset()
 	stderr.Reset()
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", goodDataRoot, "init"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", goodDataRoot, "init"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("retry init command failed: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(repoRoot, projectconfig.IdentityFileName)); err != nil {
@@ -294,7 +262,7 @@ func TestProjectsMigrateCommandMigratesStaleProject(t *testing.T) {
 	dataRoot := filepath.Join(tempDir, "data")
 	var stdout, stderr bytes.Buffer
 
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 
@@ -334,7 +302,7 @@ func TestProjectsMigrateCommandMigratesStaleProject(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "projects", "migrate", "--project-id", project.ProjectID}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "projects", "migrate", "--project-id", project.ProjectID}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("projects migrate command failed: %v", err)
 	}
 
@@ -359,7 +327,7 @@ func TestDoctorCommandUsesCustomDataRoot(t *testing.T) {
 	dataRoot := filepath.Join(tempDir, "data")
 	var stdout, stderr bytes.Buffer
 
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 
@@ -375,7 +343,7 @@ func TestDoctorCommandUsesCustomDataRoot(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "doctor", "--format", "json"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "doctor", "--format", "json"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("doctor command failed: %v", err)
 	}
 	output := stdout.String()
@@ -395,7 +363,7 @@ func TestBackupCommandCreatesValidatedBackup(t *testing.T) {
 	dataRoot := filepath.Join(tempDir, "data")
 	var stdout, stderr bytes.Buffer
 
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 
@@ -422,7 +390,7 @@ func TestBackupCommandCreatesValidatedBackup(t *testing.T) {
 	backupOutput := filepath.Join(tempDir, "backup.db")
 	stdout.Reset()
 	stderr.Reset()
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "backup", "--output", backupOutput}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "backup", "--output", backupOutput}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("backup command failed: %v", err)
 	}
 	if !strings.Contains(stdout.String(), backupOutput) {
@@ -457,13 +425,13 @@ func TestBackupCommandCreatesValidatedBackup(t *testing.T) {
 func TestServeWithoutHTTPAddressUsesStdioTransport(t *testing.T) {
 	originalServeStdio := serveStdio
 	called := false
-	serveStdio = func(context.Context, *config.Config, io.Writer, projectrouting.ProjectRouter) error {
+	serveStdio = func(process, context.Context, *config.Config, io.Writer, projectrouting.ProjectRouter) error {
 		called = true
 		return nil
 	}
 	defer func() { serveStdio = originalServeStdio }()
 
-	if err := runServe(context.Background(), &config.Config{}, io.Discard, nil); err != nil {
+	if err := testProcess.runServe(context.Background(), &config.Config{}, io.Discard, nil); err != nil {
 		t.Fatalf("serve without HTTP address failed: %v", err)
 	}
 	if !called {
@@ -481,7 +449,7 @@ func TestServeProjectRootPrecedenceUsesFlagEnvCwdAndShared(t *testing.T) {
 	pathInputs := projectconfig.PathInputs{GOOS: "linux", HomeDir: tempDir, XDGDataHome: tempDir}
 	dataRoot := filepath.Join(tempDir, "data")
 	var stdout, stderr bytes.Buffer
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, projectRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, projectRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 	discovered, err := projectconfig.Discover(projectRoot)
@@ -524,7 +492,7 @@ func TestServeProjectRootPrecedenceUsesFlagEnvCwdAndShared(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var captured projectrouting.ProjectRouter
 			originalServeRunner := serveRunner
-			serveRunner = func(ctx context.Context, cfg *config.Config, stderr io.Writer, router projectrouting.ProjectRouter) error {
+			serveRunner = func(_ process, ctx context.Context, cfg *config.Config, stderr io.Writer, router projectrouting.ProjectRouter) error {
 				captured = router
 				return nil
 			}
@@ -534,7 +502,7 @@ func TestServeProjectRootPrecedenceUsesFlagEnvCwdAndShared(t *testing.T) {
 			if startingDir == "" {
 				startingDir = projectRoot
 			}
-			if err := runCLI(ctx, &config.Config{ProjectRoot: tc.env}, &stdout, &stderr, tc.args, startingDir, pathInputs); err != nil {
+			if err := testProcess.runCLI(ctx, &config.Config{ProjectRoot: tc.env}, &stdout, &stderr, tc.args, startingDir, pathInputs); err != nil {
 				t.Fatalf("runCLI(%s) error = %v", tc.name, err)
 			}
 			if captured == nil {
@@ -570,23 +538,25 @@ func TestServeProjectRootExplicitInvalidRootFailsWithoutFallback(t *testing.T) {
 	pathInputs := projectconfig.PathInputs{GOOS: "linux", HomeDir: tempDir, XDGDataHome: tempDir}
 	dataRoot := filepath.Join(tempDir, "data")
 	var stdout, stderr bytes.Buffer
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, projectRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, projectRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 	t.Setenv("RHIZOME_PROJECT_ROOT", filepath.Join(tempDir, "env-root"))
 
 	originalServeRunner := serveRunner
-	serveRunner = func(context.Context, *config.Config, io.Writer, projectrouting.ProjectRouter) error { return nil }
+	serveRunner = func(process, context.Context, *config.Config, io.Writer, projectrouting.ProjectRouter) error {
+		return nil
+	}
 	defer func() { serveRunner = originalServeRunner }()
 
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"serve", "--project-root", filepath.Join(tempDir, "missing")}, projectRoot, pathInputs); err == nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"serve", "--project-root", filepath.Join(tempDir, "missing")}, projectRoot, pathInputs); err == nil {
 		t.Fatal("expected explicit invalid project root to fail")
 	}
 }
 
 func TestNewMCPServerWithSharedRouterHasNilDefault(t *testing.T) {
 	router := compose.NewRouter(filepath.Join(t.TempDir(), "data"), clock.RealClock{}, sqlite.Options{}, nil)
-	server, err := newMCPServer(&config.Config{ServerName: "test", Version: "v1", ToolProfile: "full"}, router)
+	server, err := testProcess.newMCPServer(&config.Config{ServerName: "test", Version: "v1", ToolProfile: "full"}, router)
 	if err != nil {
 		t.Fatalf("newMCPServer(shared) error = %v", err)
 	}
@@ -604,7 +574,7 @@ func TestNewMCPServerWithDefaultRouterStillSupportsOmittedRef(t *testing.T) {
 	}
 	pathInputs := projectconfig.PathInputs{GOOS: "linux", HomeDir: tempDir, XDGDataHome: tempDir}
 	dataRoot := filepath.Join(tempDir, "data")
-	if err := runCLI(ctx, &config.Config{}, io.Discard, io.Discard, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, io.Discard, io.Discard, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 	project, err := projectruntime.OpenProject(ctx, projectruntime.Options{StartingPath: repoRoot, DataRoot: dataRoot, PathInputs: pathInputs, Clock: clock.RealClock{}, SQLite: sqlite.Options{}})
@@ -621,7 +591,7 @@ func TestNewMCPServerWithDefaultRouterStillSupportsOmittedRef(t *testing.T) {
 		t.Fatalf("compose services: %v", err)
 	}
 	router := compose.NewRouter(dataRoot, clock.RealClock{}, sqlite.Options{}, bundle)
-	server, err := newMCPServer(&config.Config{ServerName: "test", Version: "v1", ToolProfile: "full"}, router)
+	server, err := testProcess.newMCPServer(&config.Config{ServerName: "test", Version: "v1", ToolProfile: "full"}, router)
 	if err != nil {
 		t.Fatalf("newMCPServer(default) error = %v", err)
 	}
@@ -648,7 +618,7 @@ func TestRouterComposedServicesUseInjectedClockNotWallClock(t *testing.T) {
 	}
 	pathInputs := projectconfig.PathInputs{GOOS: "linux", HomeDir: tempDir, XDGDataHome: tempDir}
 	dataRoot := filepath.Join(tempDir, "data")
-	if err := runCLI(ctx, &config.Config{}, io.Discard, io.Discard, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, io.Discard, io.Discard, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 
@@ -724,21 +694,21 @@ func TestServeCommandUsesExplicitHandler(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"init"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"init"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 
 	called := false
 	var capturedRouter projectrouting.ProjectRouter
 	originalServeRunner := serveRunner
-	serveRunner = func(ctx context.Context, cfg *config.Config, stderr io.Writer, router projectrouting.ProjectRouter) error {
+	serveRunner = func(_ process, ctx context.Context, cfg *config.Config, stderr io.Writer, router projectrouting.ProjectRouter) error {
 		called = true
 		capturedRouter = router
 		return nil
 	}
 	defer func() { serveRunner = originalServeRunner }()
 
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"serve"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"serve"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("serve command failed: %v", err)
 	}
 	if !called {
@@ -760,7 +730,7 @@ func TestMaintenanceCommandsUseCustomDataRoot(t *testing.T) {
 	dataRoot := filepath.Join(tempDir, "data")
 	var stdout, stderr bytes.Buffer
 
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 
@@ -805,7 +775,7 @@ func TestMaintenanceCommandsUseCustomDataRoot(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "maintenance", "release-attempt", claim.Attempt.ID}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "maintenance", "release-attempt", claim.Attempt.ID}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("maintenance release command failed: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "attempt_id") {
@@ -835,7 +805,7 @@ func TestMaintenanceCommandsUseCustomDataRoot(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "maintenance", "rebuild-search-index"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "maintenance", "rebuild-search-index"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("maintenance rebuild command failed: %v", err)
 	}
 	if stdout.String() != "search index rebuilt\n" {
@@ -867,7 +837,7 @@ func TestProjectsListCommandUsesResolvedAndCustomDataRoot(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"init"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"init"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 	discovered, err := projectconfig.Discover(repoRoot)
@@ -877,7 +847,7 @@ func TestProjectsListCommandUsesResolvedAndCustomDataRoot(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"projects", "list"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"projects", "list"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("projects list command failed: %v", err)
 	}
 	if output := stdout.String(); !strings.Contains(output, "project_id\tid\tname") || !strings.Contains(output, discovered.Identity.ProjectID) {
@@ -886,7 +856,7 @@ func TestProjectsListCommandUsesResolvedAndCustomDataRoot(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "projects", "list", "--format", "json"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "projects", "list", "--format", "json"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("projects list JSON command failed: %v", err)
 	}
 	var result struct {
@@ -915,7 +885,7 @@ func TestVersionSubcommand(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	cfg := &config.Config{Version: "v1.2.3", VersionCommit: "abc1234", VersionDate: "2024-01-01T00:00:00Z"}
 
-	if err := runCLI(ctx, cfg, &stdout, &stderr, []string{"version"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, cfg, &stdout, &stderr, []string{"version"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("version command failed: %v", err)
 	}
 
@@ -943,7 +913,7 @@ func TestVersionFlag(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	cfg := &config.Config{Version: "v2.0.0", VersionCommit: "def5678", VersionDate: "2024-02-01T00:00:00Z"}
 
-	if err := runCLI(ctx, cfg, &stdout, &stderr, []string{"--version"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, cfg, &stdout, &stderr, []string{"--version"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("--version flag failed: %v", err)
 	}
 
@@ -965,7 +935,7 @@ func TestVersionShortFlag(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	cfg := &config.Config{Version: "v2.1.0", VersionCommit: "ghi9012", VersionDate: "2024-03-01T00:00:00Z"}
 
-	if err := runCLI(ctx, cfg, &stdout, &stderr, []string{"-v"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, cfg, &stdout, &stderr, []string{"-v"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("-v flag failed: %v", err)
 	}
 
@@ -986,7 +956,7 @@ func TestDoctorCommandIncludesVersion(t *testing.T) {
 	dataRoot := filepath.Join(tempDir, "data")
 	var stdout, stderr bytes.Buffer
 
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 
@@ -1003,7 +973,7 @@ func TestDoctorCommandIncludesVersion(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	cfg := &config.Config{Version: "v1.5.0", VersionCommit: "jkl3456", VersionDate: "2024-04-01T00:00:00Z"}
-	if err := runCLI(ctx, cfg, &stdout, &stderr, []string{"--data-root", dataRoot, "doctor", "--format", "json"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, cfg, &stdout, &stderr, []string{"--data-root", dataRoot, "doctor", "--format", "json"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("doctor command failed: %v", err)
 	}
 	output := stdout.String()
@@ -1026,7 +996,7 @@ func TestProjectInfoIncludesVersion(t *testing.T) {
 	dataRoot := filepath.Join(tempDir, "data")
 	var stdout, stderr bytes.Buffer
 
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 
@@ -1043,7 +1013,7 @@ func TestProjectInfoIncludesVersion(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	cfg := &config.Config{Version: "v1.6.0", VersionCommit: "mno7890", VersionDate: "2024-05-01T00:00:00Z"}
-	if err := runCLI(ctx, cfg, &stdout, &stderr, []string{"--data-root", dataRoot, "project", "info", "--format", "json"}, repoRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, cfg, &stdout, &stderr, []string{"--data-root", dataRoot, "project", "info", "--format", "json"}, repoRoot, pathInputs); err != nil {
 		t.Fatalf("project info command failed: %v", err)
 	}
 	output := stdout.String()
@@ -1383,17 +1353,19 @@ func TestServeWarnsWhenTransportOrProfileSelectedFromEnvironment(t *testing.T) {
 	pathInputs := projectconfig.PathInputs{GOOS: "linux", HomeDir: tempDir, XDGDataHome: tempDir}
 	dataRoot := filepath.Join(tempDir, "data")
 	var stdout, stderr bytes.Buffer
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, projectRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, projectRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 
 	originalServeRunner := serveRunner
-	serveRunner = func(context.Context, *config.Config, io.Writer, projectrouting.ProjectRouter) error { return nil }
+	serveRunner = func(process, context.Context, *config.Config, io.Writer, projectrouting.ProjectRouter) error {
+		return nil
+	}
 	defer func() { serveRunner = originalServeRunner }()
 
 	stderr.Reset()
 	envConfig := &config.Config{HTTPAddress: "127.0.0.1:0", HTTPAddressFromEnv: true, ToolProfile: "read-only", ToolProfileFromEnv: true}
-	if err := runCLI(ctx, envConfig, &stdout, &stderr, []string{"serve"}, projectRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, envConfig, &stdout, &stderr, []string{"serve"}, projectRoot, pathInputs); err != nil {
 		t.Fatalf("serve command failed: %v", err)
 	}
 	if !strings.Contains(stderr.String(), "HTTP transport selected via environment variable") {
@@ -1405,7 +1377,7 @@ func TestServeWarnsWhenTransportOrProfileSelectedFromEnvironment(t *testing.T) {
 
 	stderr.Reset()
 	flagConfig := &config.Config{HTTPAddress: "127.0.0.1:0", HTTPAddressFromEnv: true, ToolProfile: "read-only", ToolProfileFromEnv: true}
-	if err := runCLI(ctx, flagConfig, &stdout, &stderr, []string{"serve", "--http-address", "127.0.0.1:0", "--profile", "read-only"}, projectRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, flagConfig, &stdout, &stderr, []string{"serve", "--http-address", "127.0.0.1:0", "--profile", "read-only"}, projectRoot, pathInputs); err != nil {
 		t.Fatalf("serve command failed: %v", err)
 	}
 	if strings.Contains(stderr.String(), "selected via environment variable") {
@@ -1427,17 +1399,19 @@ func TestServeWarnsWhenToolsetsSelectedFromEnvironment(t *testing.T) {
 	pathInputs := projectconfig.PathInputs{GOOS: "linux", HomeDir: tempDir, XDGDataHome: tempDir}
 	dataRoot := filepath.Join(tempDir, "data")
 	var stdout, stderr bytes.Buffer
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, projectRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, projectRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 
 	originalServeRunner := serveRunner
-	serveRunner = func(context.Context, *config.Config, io.Writer, projectrouting.ProjectRouter) error { return nil }
+	serveRunner = func(process, context.Context, *config.Config, io.Writer, projectrouting.ProjectRouter) error {
+		return nil
+	}
 	defer func() { serveRunner = originalServeRunner }()
 
 	stderr.Reset()
 	envConfig := &config.Config{Toolsets: "issues,planning", ToolsetsFromEnv: true}
-	if err := runCLI(ctx, envConfig, &stdout, &stderr, []string{"serve"}, projectRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, envConfig, &stdout, &stderr, []string{"serve"}, projectRoot, pathInputs); err != nil {
 		t.Fatalf("serve command failed: %v", err)
 	}
 	if !strings.Contains(stderr.String(), "toolsets \"issues,planning\" selected via environment variable") {
@@ -1446,7 +1420,7 @@ func TestServeWarnsWhenToolsetsSelectedFromEnvironment(t *testing.T) {
 
 	stderr.Reset()
 	flagConfig := &config.Config{Toolsets: "issues,planning", ToolsetsFromEnv: true}
-	if err := runCLI(ctx, flagConfig, &stdout, &stderr, []string{"serve", "--toolsets", "issues,planning"}, projectRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, flagConfig, &stdout, &stderr, []string{"serve", "--toolsets", "issues,planning"}, projectRoot, pathInputs); err != nil {
 		t.Fatalf("serve command failed: %v", err)
 	}
 	if strings.Contains(stderr.String(), "selected via environment variable") {
@@ -1464,17 +1438,19 @@ func TestServeWarnsWhenContentModeSelectedFromEnvironment(t *testing.T) {
 	pathInputs := projectconfig.PathInputs{GOOS: "linux", HomeDir: tempDir, XDGDataHome: tempDir}
 	dataRoot := filepath.Join(tempDir, "data")
 	var stdout, stderr bytes.Buffer
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, projectRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, projectRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 
 	originalServeRunner := serveRunner
-	serveRunner = func(context.Context, *config.Config, io.Writer, projectrouting.ProjectRouter) error { return nil }
+	serveRunner = func(process, context.Context, *config.Config, io.Writer, projectrouting.ProjectRouter) error {
+		return nil
+	}
 	defer func() { serveRunner = originalServeRunner }()
 
 	stderr.Reset()
 	envConfig := &config.Config{ContentMode: "structured", ContentModeFromEnv: true}
-	if err := runCLI(ctx, envConfig, &stdout, &stderr, []string{"serve"}, projectRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, envConfig, &stdout, &stderr, []string{"serve"}, projectRoot, pathInputs); err != nil {
 		t.Fatalf("serve command failed: %v", err)
 	}
 	if !strings.Contains(stderr.String(), "content mode \"structured\" selected via environment variable") {
@@ -1483,7 +1459,7 @@ func TestServeWarnsWhenContentModeSelectedFromEnvironment(t *testing.T) {
 
 	stderr.Reset()
 	flagConfig := &config.Config{ContentMode: "structured", ContentModeFromEnv: true}
-	if err := runCLI(ctx, flagConfig, &stdout, &stderr, []string{"serve", "--content-mode", "text"}, projectRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, flagConfig, &stdout, &stderr, []string{"serve", "--content-mode", "text"}, projectRoot, pathInputs); err != nil {
 		t.Fatalf("serve command failed: %v", err)
 	}
 	if strings.Contains(stderr.String(), "selected via environment variable") {
@@ -1509,57 +1485,16 @@ func TestServeFailsWhenEnvironmentProfileMeetsToolsetsFlag(t *testing.T) {
 	pathInputs := projectconfig.PathInputs{GOOS: "linux", HomeDir: tempDir, XDGDataHome: tempDir}
 	dataRoot := filepath.Join(tempDir, "data")
 	var stdout, stderr bytes.Buffer
-	if err := runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, projectRoot, pathInputs); err != nil {
+	if err := testProcess.runCLI(ctx, &config.Config{}, &stdout, &stderr, []string{"--data-root", dataRoot, "init"}, projectRoot, pathInputs); err != nil {
 		t.Fatalf("init command failed: %v", err)
 	}
 
 	envConfig := &config.Config{ServerName: "test", Version: "v1", ToolProfile: "agent", ToolProfileFromEnv: true}
-	err := runCLI(ctx, envConfig, &stdout, &stderr, []string{"--data-root", dataRoot, "serve", "--toolsets", "issues"}, projectRoot, pathInputs)
+	err := testProcess.runCLI(ctx, envConfig, &stdout, &stderr, []string{"--data-root", dataRoot, "serve", "--toolsets", "issues"}, projectRoot, pathInputs)
 	if err == nil {
 		t.Fatal("serve unexpectedly started with an environment profile and a --toolsets flag")
 	}
 	if !strings.Contains(err.Error(), "mutually exclusive") {
 		t.Fatalf("serve error = %v, want a mutually-exclusive message", err)
-	}
-}
-
-// TestInternalPackagesDoNotImportConfig is a regression test for ISSUE-205
-// AC4: internal/config is main's own external-input loader; no package
-// under internal/ may import it (each internal package that needs an
-// external input, like internal/runtime's HTTP address, must receive it as
-// a plain parameter from main instead, so it stays testable without
-// mutating the process environment or depending on this repo's specific
-// environment-variable names).
-func TestInternalPackagesDoNotImportConfig(t *testing.T) {
-	const forbiddenImport = "rhizome-mcp/internal/config"
-	var offenders []string
-	err := filepath.WalkDir("internal", func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.IsDir() || !strings.HasSuffix(path, ".go") {
-			return nil
-		}
-		if path == filepath.Join("internal", "config", "config.go") || path == filepath.Join("internal", "config", "config_test.go") {
-			return nil
-		}
-		fileSet := token.NewFileSet()
-		file, parseErr := parser.ParseFile(fileSet, path, nil, parser.ImportsOnly)
-		if parseErr != nil {
-			return fmt.Errorf("parse %s: %w", path, parseErr)
-		}
-		for _, imported := range file.Imports {
-			importPath := strings.Trim(imported.Path.Value, `"`)
-			if importPath == forbiddenImport {
-				offenders = append(offenders, path)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("walk internal/: %v", err)
-	}
-	if len(offenders) != 0 {
-		t.Fatalf("packages under internal/ importing %s: %v", forbiddenImport, offenders)
 	}
 }

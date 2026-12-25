@@ -1,4 +1,4 @@
-package main
+package repository
 
 import (
 	"bytes"
@@ -16,6 +16,7 @@ import (
 // target .github/skills. The copy must never drift; refresh it with
 // scripts/sync-plugin-skills.sh.
 func TestPluginSkillsMatchCanonicalSkills(t *testing.T) {
+	t.Chdir(filepath.Join("..", ".."))
 	canonical := collectSkillFiles(t, filepath.Join(".github", "skills"))
 	plugin := collectSkillFiles(t, filepath.Join("plugins", "rhizome-mcp", "skills"))
 
@@ -37,6 +38,7 @@ func TestPluginSkillsMatchCanonicalSkills(t *testing.T) {
 }
 
 func TestPluginManifestsParse(t *testing.T) {
+	t.Chdir(filepath.Join("..", ".."))
 	for _, path := range []string{
 		filepath.Join(".claude-plugin", "marketplace.json"),
 		filepath.Join("plugins", "rhizome-mcp", ".claude-plugin", "plugin.json"),
