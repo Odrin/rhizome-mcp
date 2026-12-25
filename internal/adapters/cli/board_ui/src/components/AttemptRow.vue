@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import type { BoardDTO } from "../api/decoders";
+import {
+  evaluateLease,
+  type LeaseState,
+} from "../composables/useLeaseClock";
+import type { LiveResourceStatus } from "../composables/useLiveResource";
 import IssueLink from "./IssueLink.vue";
 
 type AttemptItem = BoardDTO["active_attempts"][number];
@@ -14,6 +19,8 @@ const props = defineProps<{
   expanded: boolean;
   snapshotAt?: string;
   leaseWarning?: boolean;
+  nowMs?: number;
+  connectionStatus?: LiveResourceStatus;
 }>();
 
 const emit = defineEmits<{
@@ -50,23 +57,41 @@ const unmetKeys = computed(() => {
 
 const startedUTC = computed(() => formatUTC(props.attempt.started_at));
 const expiresUTC = computed(() => formatUTC(props.attempt.lease_expires_at));
-const leaseLeft = computed(() => {
-  const seconds = Math.max(
-    0,
-    Math.floor(
-      (Date.parse(props.attempt.lease_expires_at) -
-        Date.parse(props.snapshotAt ?? props.attempt.started_at)) /
-        1000,
-    ),
-  );
-  if (!Number.isFinite(seconds)) return "Unavailable";
-  const minutes = Math.floor(seconds / 60);
-  return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
+const refNowMs = computed(() =>
+  typeof props.nowMs === "number" && Number.isFinite(props.nowMs)
+    ? props.nowMs
+    : Date.parse(props.snapshotAt ?? props.attempt.started_at),
+);
+
+const leaseEval = computed(() =>
+  evaluateLease(
+    props.attempt.lease_expires_at,
+    refNowMs.value,
+    props.connectionStatus,
+  ),
+);
+
+const leaseState = computed<LeaseState>(() => {
+  if (props.leaseWarning && leaseEval.value.state === "normal") {
+    return "warning";
+  }
+  return leaseEval.value.state;
+});
+
+const leaseNote = computed<string | null>(() => {
+  if (leaseState.value === "warning") return "Expiring";
+  if (leaseState.value === "expired") return "Checking…";
+  if (leaseState.value === "stale") return "Uncertain";
+  return null;
 });
 </script>
 
 <template>
-  <li class="attempt-row" :data-attempt-id="attempt.attempt_id">
+  <li
+    class="attempt-row"
+    :data-attempt-id="attempt.attempt_id"
+    :data-lease-state="leaseState"
+  >
     <div class="attempt-main">
       <div class="attempt-cell attempt-issue">
         <span class="cell-label">Issue</span>
@@ -104,9 +129,29 @@ const leaseLeft = computed(() => {
 
       <div class="attempt-cell attempt-lease">
         <span class="cell-label">Lease left</span>
-        <span class="cell-value mono" :class="{ warning: leaseWarning }">{{
-          leaseLeft
-        }}</span>
+        <time
+          v-if="leaseState !== 'unavailable'"
+          class="cell-value mono"
+          :class="{
+            warning: leaseState === 'warning',
+            expired: leaseState === 'expired',
+            'stale-lease': leaseState === 'stale',
+          }"
+          :datetime="attempt.lease_expires_at"
+          :title="`Expires ${expiresUTC}`"
+          >{{ leaseEval.formatted }}</time
+        >
+        <span v-else class="cell-value mono">Unavailable</span>
+        <span
+          v-if="leaseNote"
+          class="lease-note"
+          :class="{
+            warning: leaseState === 'warning',
+            expired: leaseState === 'expired',
+            'stale-lease': leaseState === 'stale',
+          }"
+          >{{ leaseNote }}</span
+        >
       </div>
 
       <div class="attempt-toggle-cell">
@@ -183,7 +228,7 @@ const leaseLeft = computed(() => {
 }
 .attempt-main {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 95px 64px 75px 30px;
+  grid-template-columns: minmax(0, 1fr) 95px 64px 96px 30px;
   gap: var(--s2) var(--s3);
   align-items: start;
 }
@@ -225,7 +270,18 @@ const leaseLeft = computed(() => {
   overflow-wrap: anywhere;
 }
 .warning {
+  color: var(--running);
+  font-weight: 600;
+}
+.expired {
   color: var(--blocked);
+  font-weight: 600;
+}
+.stale-lease {
+  color: var(--muted);
+}
+.lease-note {
+  font: var(--small);
 }
 .issue-title {
   color: var(--ink);
@@ -336,7 +392,7 @@ const leaseLeft = computed(() => {
     gap: var(--s1);
     white-space: nowrap;
   }
-  .attempt-lease .cell-value::after {
+  .attempt-lease time.cell-value::after {
     content: " left";
   }
   .attempt-toggle-cell {

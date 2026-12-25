@@ -126,6 +126,7 @@ const formattedLastSuccess = computed(() => {
         :data="boardLive.data.value"
         :status="boardLive.status.value"
         :last-success="boardLive.lastSuccess.value"
+        @revalidate="boardLive.refresh()"
       />
       <Search v-else-if="seed.page === 'search'" :seed="seed.data" />
       <Issue

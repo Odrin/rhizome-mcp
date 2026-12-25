@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from "vue";
 import type { BoardDTO } from "../api/decoders";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
+import { useLeaseClock } from "../composables/useLeaseClock";
 import { normalizeBoardGraph, selectPreviewGraph } from "../graph/layout";
 import GraphCanvas from "../components/GraphCanvas.vue";
 import StatusCounts from "../components/StatusCounts.vue";
@@ -19,6 +20,28 @@ const props = defineProps<{
   status: LiveResourceStatus;
   lastSuccess: Date | null;
 }>();
+
+const emit = defineEmits<{
+  (event: "revalidate"): void;
+}>();
+
+const sortedAttempts = computed(() =>
+  [...props.data.active_attempts].sort((a, b) => {
+    const aMs = Date.parse(a.lease_expires_at);
+    const bMs = Date.parse(b.lease_expires_at);
+    const aKey = Number.isFinite(aMs) ? aMs : Number.POSITIVE_INFINITY;
+    const bKey = Number.isFinite(bMs) ? bMs : Number.POSITIVE_INFINITY;
+    if (aKey !== bKey) return aKey - bKey;
+    return a.attempt_id.localeCompare(b.attempt_id);
+  }),
+);
+
+const leaseClock = useLeaseClock({
+  snapshotAt: () => props.data.generated_at,
+  attempts: () => sortedAttempts.value,
+  connectionStatus: () => props.status,
+  onRevalidate: () => emit("revalidate"),
+});
 
 const expandedAttempts = ref<Record<string, boolean>>({});
 const expandedReviews = ref<Record<string, boolean>>({});
@@ -283,10 +306,12 @@ watch(
               </div>
               <ul class="row-list">
                 <AttemptRow
-                  v-for="attempt in data.active_attempts"
+                  v-for="attempt in sortedAttempts"
                   :key="attempt.attempt_id"
                   :attempt="attempt"
                   :snapshot-at="data.generated_at"
+                  :now-ms="leaseClock.calibratedNowMs.value"
+                  :connection-status="status"
                   :gate="indexed.gatesByAttempt.get(attempt.attempt_id) ?? null"
                   :reservations="
                     indexed.reservationsByAttempt.get(attempt.attempt_id) ?? []
@@ -609,7 +634,7 @@ watch(
 }
 .attempt-col-headers {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 95px 64px 75px 30px;
+  grid-template-columns: minmax(0, 1fr) 95px 64px 96px 30px;
   gap: var(--s3);
   padding: var(--s2) var(--s4);
   font: var(--small);
