@@ -9,7 +9,7 @@ const test = base.extend<{}, Fixture>({
   html: [async ({ }, use) => {
     const dir = await mkdtemp(path.join(tmpdir(), 'board-bootstrap-'));
     try {
-      const result = spawnSync('go', ['test', '-tags=boardpreview', './internal/adapters/cli', '-run', '^TestBoardBootstrapExport$', '-count=1'], { cwd: root, env: { ...process.env, BOARD_BOOTSTRAP_EXPORT: dir }, encoding: 'utf8', timeout: 120000 });
+      const result = spawnSync('go', ['test', './internal/adapters/cli', '-run', '^TestBoardBootstrapExport$', '-count=1'], { cwd: root, env: { ...process.env, BOARD_BOOTSTRAP_EXPORT: dir }, encoding: 'utf8', timeout: 120000 });
       if (result.status !== 0) throw new Error(result.stdout + result.stderr);
       const html: Record<string, string> = {}; for (const page of ['board', 'issue', 'search']) html[page] = await readFile(path.join(dir, `${page}.html`), 'utf8');
       await use(html);
@@ -89,22 +89,16 @@ test('hostile search snippet round trips as inert text', async ({ page, html }) 
 test('disabled JavaScript keeps Go fallback readable', async ({ browser, html }) => {
   const context = await browser.newContext({ javaScriptEnabled: false }); const page = await context.newPage(); for (const value of Object.values(html)) { await page.setContent(value); await expect(page.locator('main[data-board-main]')).toBeVisible(); await expect(page.locator('#board-app')).toBeHidden(); } await context.close();
 });
-test('shipped binary keeps all routes legacy', async ({ binary, page }) => {
-  const isPreview = process.env.BOARD_TEST_RENDERER === 'preview';
+test('shipped binary serves Vue bootstrap shell on all routes', async ({ binary, page }) => {
   const fixture = await BoardFixture.create(binary, 'seeded');
   try {
     for (const route of ['/', '/issues/ISSUE-2', '/search?q=payment']) {
       await page.goto(fixture.url + route);
-      if (isPreview) {
-        await expect(page.locator('#board-bootstrap')).toHaveCount(1);
-        await expect(page.locator('main[data-board-main]')).toHaveAttribute('id', 'board-app');
-        await expect(page.locator('main[data-board-main]')).toBeVisible();
-        await expect(page.locator('main:not([hidden])')).toHaveCount(1);
-        await expect(page.locator('footer:visible')).toHaveCount(1);
-      } else {
-        await expect(page.locator('#board-bootstrap')).toHaveCount(0);
-        await expect(page.locator('main[data-board-main]')).toBeVisible();
-      }
+      await expect(page.locator('#board-bootstrap')).toHaveCount(1);
+      await expect(page.locator('main[data-board-main]')).toHaveAttribute('id', 'board-app');
+      await expect(page.locator('main[data-board-main]')).toBeVisible();
+      await expect(page.locator('main:not([hidden])')).toHaveCount(1);
+      await expect(page.locator('footer:visible')).toHaveCount(1);
     }
   } finally {
     await fixture.close();

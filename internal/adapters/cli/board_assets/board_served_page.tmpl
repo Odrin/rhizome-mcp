@@ -1,24 +1,3 @@
-{{define "boardServedPage"}}<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{.Title}}</title>
-{{template "themePrepaint" .}}
-<style>{{.Style}}</style>
-</head>
-<body>
-{{template "themeControls" .}}
-{{template "themeInit" .}}
-<main data-board-main data-board-endpoint="/api/board" data-board-route="/" data-board-etag="{{.BoardETag}}">
-{{template "boardServedContent" .}}
-</main>
-<script>{{.LiveRefreshScript}}</script>
-<script>{{.SearchScript}}</script>
-<footer>Generated locally by <code>rhizome-mcp board --serve</code>.</footer>
-</body>
-</html>
-{{end}}
 {{define "boardServedContent"}}<h1>{{.Title}}</h1>
 <p class="generated">Generated {{.GeneratedAt}}</p>
 <section data-board-search-section>

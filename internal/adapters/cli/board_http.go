@@ -41,14 +41,12 @@ const (
 type boardHTTPOptions struct {
 	pollInterval      time.Duration
 	keepaliveInterval time.Duration
-	previewRoutes     map[string]bool
 }
 
 func defaultBoardHTTPOptions() boardHTTPOptions {
 	return boardHTTPOptions{
 		pollInterval:      defaultBoardSSEPollInterval,
 		keepaliveInterval: defaultBoardSSEKeepaliveInterval,
-		previewRoutes:     enabledRoutes,
 	}
 }
 
@@ -103,7 +101,7 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 		second, secondOK := decodeSegment(1)
 		switch {
 		case escapedPath == "/" || (path == "/" && firstOK && first == ""):
-			serveBoardPageWithPreview(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header), useBoardPreview("board", opts.previewRoutes))
+			serveBoardPage(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header))
 		case firstOK && first == "api" && secondOK && second == "board" && len(rawSegments) == 2:
 			serveBoardAPI(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header))
 		case firstOK && first == "api" && secondOK && second == "events" && len(rawSegments) == 2:
@@ -111,9 +109,9 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 		case firstOK && first == "api" && secondOK && second == "search" && len(rawSegments) == 2:
 			serveSearchAPI(w, request.Method, boardService, request.Context(), request.URL)
 		case firstOK && first == "search" && len(rawSegments) == 1:
-			serveSearchPageWithPreview(w, request.Method, boardService, request.Context(), request.URL, useBoardPreview("search", opts.previewRoutes))
+			serveSearchPage(w, request.Method, boardService, request.Context(), request.URL)
 		case firstOK && first == "issues":
-			serveIssueDetailPageWithPreview(w, request.Method, boardService, request.Context(), request.URL.EscapedPath(), useBoardPreview("issue", opts.previewRoutes))
+			serveIssueDetailPage(w, request.Method, boardService, request.Context(), request.URL.EscapedPath())
 		case firstOK && first == "api" && secondOK && second == "issues":
 			serveIssueDetailAPI(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header), request.URL.EscapedPath())
 		default:
@@ -131,10 +129,6 @@ func (w headResponseWriter) Write(p []byte) (int, error) {
 }
 
 func serveBoardPage(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, ifNoneMatch string) {
-	serveBoardPageWithPreview(w, method, boardService, ctx, ifNoneMatch, false)
-}
-
-func serveBoardPageWithPreview(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, ifNoneMatch string, preview bool) {
 	result, err := boardService.GetBoard(ctx)
 	if err != nil {
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
@@ -147,12 +141,7 @@ func serveBoardPageWithPreview(w http.ResponseWriter, method string, boardServic
 		writeBoardHTTPResponse(w, http.StatusNotModified, "text/html; charset=utf-8", nil, false)
 		return
 	}
-	var body string
-	if preview {
-		body, err = renderBoardPreviewBoard(result, etag)
-	} else {
-		body, err = renderServedBoardHTMLWithETag(result, etag)
-	}
+	body, err := renderServedBoardAppHTML(result, etag)
 	if err != nil {
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return
@@ -167,10 +156,6 @@ func serveBoardPageWithPreview(w http.ResponseWriter, method string, boardServic
 }
 
 func serveIssueDetailPage(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, path string) {
-	serveIssueDetailPageWithPreview(w, method, boardService, ctx, path, false)
-}
-
-func serveIssueDetailPageWithPreview(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, path string, preview bool) {
 	identifier, statusCode, err := parseIssueDetailRoute(path)
 	if err != nil {
 		writeBoardHTTPResponse(w, statusCode, "text/plain; charset=utf-8", []byte(err.Error()), true)
@@ -192,12 +177,7 @@ func serveIssueDetailPageWithPreview(w http.ResponseWriter, method string, board
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return
 	}
-	var body string
-	if preview {
-		body, err = renderBoardPreviewIssue(result)
-	} else {
-		body, err = renderIssueDetailHTML(result)
-	}
+	body, err := renderIssueDetailAppHTML(result)
 	if err != nil {
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return
@@ -210,10 +190,6 @@ func serveIssueDetailPageWithPreview(w http.ResponseWriter, method string, board
 }
 
 func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, requestURL *url.URL) {
-	serveSearchPageWithPreview(w, method, boardService, ctx, requestURL, false)
-}
-
-func serveSearchPageWithPreview(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, requestURL *url.URL, preview bool) {
 	result, err := boardService.GetBoard(ctx)
 	if err != nil {
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
@@ -225,10 +201,7 @@ func serveSearchPageWithPreview(w http.ResponseWriter, method string, boardServi
 	input, err := parseBoardSearchRequest(requestURL)
 	var page domain.SearchPage
 	render := func() (string, error) {
-		if preview {
-			return renderBoardPreviewSearch(result, input, page, state, etag)
-		}
-		return renderServedBoardHTMLWithSearchStateAndETag(result, state, etag)
+		return renderSearchPageAppHTML(result, input, page, state, etag)
 	}
 	if err != nil {
 		state.Invalid = true

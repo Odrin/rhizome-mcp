@@ -626,10 +626,13 @@ func TestServedBoardHTMLIncludesLiveRefreshBootstrap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("renderServedBoardHTML: %v", err)
 	}
-	for _, want := range []string{"data-board-main", "data-board-endpoint=\"/api/board\"", "data-board-route=\"/\"", "data-board-etag=", "visibilitychange", "pagehide", "If-None-Match", `<details id="planning-graph-mermaid-source">`} {
+	for _, want := range []string{"data-board-main", "data-board-endpoint=\"/api/board\"", "data-board-route=\"/\"", "data-board-etag=", `id="board-app"`, `<template id="board-bootstrap">`, `<details id="planning-graph-mermaid-source">`} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("served board HTML missing %q: %s", want, html)
 		}
+	}
+	if strings.Contains(html, "__rhizomeBoardLiveClient") || strings.Contains(html, "data-board-search-script") {
+		t.Fatalf("served board HTML unexpectedly includes legacy scripts")
 	}
 }
 
@@ -2663,16 +2666,11 @@ func TestBoardSearchOwnerProjection(t *testing.T) {
 func ptrStringForBoardTest(value string) *string { return &value }
 
 func TestBoardBootstrapInjectedRoutes(t *testing.T) {
-	if !previewEnabled {
-		t.Skip("injected routes require boardpreview")
-	}
 	hostile := `inert </template><script>sentinel</script> & \"`
 	board := boardResultFixture()
 	detail := domain.IssueDetail{Issue: domain.Issue{ID: "issue-1", DisplayID: "ISSUE-1", Title: hostile}}
 	service := &stubBoardService{board: board, detail: detail, searchPage: domain.SearchPage{Results: []domain.SearchResult{{EntityType: domain.SearchEntityTypeIssue, EntityID: "issue-1", Title: hostile, Snippet: hostile}}}}
-	opts := defaultBoardHTTPOptions()
-	opts.previewRoutes = map[string]bool{"board": true, "issue": true, "search": true}
-	handler := newBoardHTTPHandlerWithOptions(service, opts)
+	handler := NewBoardHTTPHandler(service)
 	for _, tc := range []struct{ path, page string }{{"/", "board"}, {"/issues/ISSUE-1", "issue"}, {"/search?q=sentinel", "search"}} {
 		t.Run(tc.page, func(t *testing.T) {
 			before := service.calls
@@ -2764,23 +2762,11 @@ func TestBoardBootstrapInjectedRoutes(t *testing.T) {
 			}
 		})
 	}
-	emptyOpts := defaultBoardHTTPOptions()
-	emptyOpts.previewRoutes = map[string]bool{}
-	emptyHandler := newBoardHTTPHandlerWithOptions(service, emptyOpts)
 	for _, route := range []string{"/", "/issues/ISSUE-1", "/search?q=sentinel"} {
 		rec := httptest.NewRecorder()
-		emptyHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
-		if strings.Contains(rec.Body.String(), `id="board-bootstrap"`) {
-			t.Fatalf("route %s served bootstrap with empty preview gate", route)
-		}
-	}
-	defaultHandler := NewBoardHTTPHandler(service)
-	for page, route := range map[string]string{"board": "/", "issue": "/issues/ISSUE-1", "search": "/search?q=sentinel"} {
-		rec := httptest.NewRecorder()
-		defaultHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
-		hasBootstrap := strings.Contains(rec.Body.String(), `id="board-bootstrap"`)
-		if hasBootstrap != enabledRoutes[page] {
-			t.Fatalf("default handler %s hasBootstrap = %v, want %v", route, hasBootstrap, enabledRoutes[page])
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+		if !strings.Contains(rec.Body.String(), `id="board-bootstrap"`) {
+			t.Fatalf("default handler %s missing board-bootstrap", route)
 		}
 	}
 }
@@ -2790,9 +2776,6 @@ func TestBoardBootstrapExport(t *testing.T) {
 	dir := os.Getenv("BOARD_BOOTSTRAP_EXPORT")
 	if dir == "" {
 		t.Skip("browser fixture export not requested")
-	}
-	if !previewEnabled {
-		t.Fatal("preview tag required")
 	}
 	hostile := `inert </template><script>sentinel</script> & text`
 	issue := domain.Issue{ID: "issue-1", DisplayID: "ISSUE-1", Title: hostile, Status: domain.StatusReady}
@@ -2804,9 +2787,7 @@ func TestBoardBootstrapExport(t *testing.T) {
 	board.ActiveReservations = []domain.Reservation{{ID: "reservation-1", IssueID: "issue-1", AttemptID: "attempt-1", DisplayValue: "src"}}
 	detail := domain.IssueDetail{Issue: issue, Graph: domain.GraphResult{Nodes: []domain.IssueProjection{projection}}, Reservations: []domain.ReservationSummary{{ID: "reservation-1", IssueID: "issue-1", AttemptID: "attempt-1", DisplayValue: "src"}}}
 	service := &stubBoardService{board: board, detail: detail, searchPage: domain.SearchPage{Results: []domain.SearchResult{{EntityType: domain.SearchEntityTypeIssue, EntityID: "issue-1", Title: hostile, Snippet: hostile}}}}
-	opts := defaultBoardHTTPOptions()
-	opts.previewRoutes = map[string]bool{"board": true, "issue": true, "search": true}
-	handler := newBoardHTTPHandlerWithOptions(service, opts)
+	handler := NewBoardHTTPHandler(service)
 	for name, route := range map[string]string{"board": "/", "issue": "/issues/ISSUE-1", "search": "/search?q=sentinel"} {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))

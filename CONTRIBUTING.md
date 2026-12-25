@@ -184,8 +184,47 @@ behavior without publishing anything.
 
 See [SPEC.md](SPEC.md) for the specification index and [docs/06-deferred-and-open.md](docs/06-deferred-and-open.md) for known trade-offs and future work.
 
-## Board component playground
+## Board UI and playground
 
-Run `npm --prefix internal/adapters/cli/board_ui run playground` and open [the playground](http://127.0.0.1:4173/playground/). Stop it with Ctrl-C. Run `npm --prefix internal/adapters/cli/board_ui run test:playground` for its isolated browser checks.
+The shipped board frontend lives in `internal/adapters/cli/board_ui/`. Prebuilt
+assets under `dist/` are embedded in the Go binary, so a clean checkout builds
+with only Go. To rebuild or test the frontend, use the Node version in
+`internal/adapters/cli/board_ui/.nvmrc` and `npm@11.21.3`:
 
-The catalog and deterministic examples live in `internal/adapters/cli/board_ui/playground`. To add a variant, add its name to the catalog entry and handle it in the corresponding example. Use `board --serve` for visual checks against the production board.
+```bash
+UI=internal/adapters/cli/board_ui
+npm --prefix "$UI" ci
+npm --prefix "$UI" run build
+```
+
+For isolated component work without Go or a project database, start the Vite
+Playground and open [http://127.0.0.1:4173/playground/](http://127.0.0.1:4173/playground/):
+
+```bash
+npm --prefix internal/adapters/cli/board_ui run playground
+```
+
+Stop the dev server manually with `Ctrl-C` before running the Playground
+Playwright suite (its config sets `reuseExistingServer: false` and manages the
+server lifecycle itself):
+
+```bash
+npm --prefix internal/adapters/cli/board_ui run test:playground
+```
+
+### Adding a typed Playground variant
+
+1. Add fixture data in `internal/adapters/cli/board_ui/playground/fixtures/<group>.ts` (for example, adding a `"paused"` status entry to `fixtures/overview.ts`).
+2. Add the variant name to that entry's `variants` array in `internal/adapters/cli/board_ui/playground/catalog.ts`.
+3. Handle the new variant in `internal/adapters/cli/board_ui/playground/examples/<Group>Example.vue`.
+4. Cover its expected rendering in `internal/adapters/cli/board_ui/playground/tests/<group>.spec.ts` (and `catalog.spec.ts` automatically enumerates every registered example/variant).
+
+### When to use the real Go board
+
+Use `rhizome-mcp board --serve` and the full end-to-end suite when verifying
+HTTP headers, ETags, SSE reconnect/coalescing, real SQLite search/truncation,
+bootstrap validation, no-JS Go fallback, or offline `--output` snapshots:
+
+```bash
+npm --prefix internal/adapters/cli/board_ui run test:e2e
+```

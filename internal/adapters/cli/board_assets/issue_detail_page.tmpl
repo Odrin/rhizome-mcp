@@ -1,23 +1,3 @@
-{{define "boardIssueDetailPage"}}<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{.Title}}</title>
-{{template "themePrepaint" .}}
-<style>{{.Style}}</style>
-</head>
-<body>
-{{template "themeControls" .}}
-{{template "themeInit" .}}
-<main data-board-main data-board-endpoint="{{.BoardEndpoint}}" data-board-route="{{.BoardRoute}}">
-{{template "boardIssueContent" .}}
-</main>
-<script>{{.LiveRefreshScript}}</script>
-<footer>Generated locally by <code>rhizome-mcp board --serve</code>.</footer>
-</body>
-</html>
-{{end}}
 {{define "boardIssueContent"}}<p><a href="{{.ReturnHref}}">Return to board</a></p>
 <h1>{{.IssueHeading}}</h1>
 <p class="generated">{{.StatusLine}}</p>

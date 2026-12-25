@@ -74,13 +74,6 @@ jobs:
         working-directory: packages/npm/rhizome-mcp
         run: node --test test/*.test.js
 
-      - name: Run Board Node tests
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          node --test \
-            internal/adapters/cli/board_live_refresh_test.js \
-            internal/adapters/cli/board_search_test.js
-
       - name: Run npm publisher tests
         if: matrix.os == 'ubuntu-latest'
         run: node --test packages/npm/scripts/publish.test.mjs
@@ -218,10 +211,8 @@ jobs:
         working-directory: internal/adapters/cli/board_ui
         run: npm run test:playground
 
-      - name: Run preview board browser tests
+      - name: Run board browser tests
         working-directory: internal/adapters/cli/board_ui
-        env:
-          BOARD_TEST_RENDERER: preview
         run: npm run test:e2e
 
   race-smoke:

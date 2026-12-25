@@ -359,6 +359,9 @@ func TestIntegrationBoardServe(t *testing.T) {
 	if !strings.Contains(string(body), "Rhizome status board") {
 		t.Fatalf("board page body missing heading: %s", body)
 	}
+	if !strings.Contains(string(body), `<template id="board-bootstrap">`) {
+		t.Fatalf("board page body missing Vue bootstrap template")
+	}
 
 	activeHref := findBoardAnchorHref(t, string(body), readyIssue.DisplayID)
 	activeResponse, err := client.Get(strings.TrimSuffix(endpoint, "/") + activeHref)

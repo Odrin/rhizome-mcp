@@ -35,8 +35,6 @@ type boardStaticPageViewModel struct {
 type boardServedPageViewModel struct {
 	boardCommonViewModel
 	BoardETag           string
-	LiveRefreshScript   template.JS
-	SearchScript        template.JS
 	SearchQuery         string
 	SelectedEntityType  string
 	SearchStatusMessage string
@@ -142,7 +140,6 @@ type issueDetailPageViewModel struct {
 	HasMoreReservations bool
 	Gates               issueDetailGatesViewModel
 	Style               template.CSS
-	LiveRefreshScript   template.JS
 }
 
 // issueDetailGatesViewModel is the issue page's workflow-gate section
@@ -332,8 +329,6 @@ func newBoardServedPageViewModelWithETag(result domain.BoardResult, state served
 	vm := boardServedPageViewModel{
 		boardCommonViewModel: newBoardCommonViewModel(result, true),
 		BoardETag:            etag,
-		LiveRefreshScript:    template.JS(boardLiveRefreshScript),
-		SearchScript:         template.JS(boardSearchScript),
 		SearchQuery:          state.Query,
 		SelectedEntityType:   state.EntityType,
 		SearchStatusMessage:  state.StatusMessage,
@@ -385,7 +380,6 @@ func newIssueDetailPageViewModel(detail domain.IssueDetail) issueDetailPageViewM
 		AcceptanceCriteria: issueDetailTextSectionViewModel{Heading: "Acceptance criteria", EmptyMessage: "No acceptance criteria provided."},
 		BlockedReason:      issueDetailTextSectionViewModel{Heading: "Blocked reason", EmptyMessage: "No blocked reason provided."},
 		Style:              template.CSS(boardHTMLStyle),
-		LiveRefreshScript:  template.JS(boardLiveRefreshScript),
 	}
 	if vm.IssueHeading == "" {
 		vm.IssueHeading = detail.Issue.ID

@@ -75,7 +75,7 @@ func TestRenderBoardHTMLCoverage(t *testing.T) {
 		if strings.Contains(html, "/issues/") {
 			t.Fatalf("static board unexpectedly contained issue route: %s", html)
 		}
-		if strings.Contains(html, "data-board-search-form") || strings.Contains(html, "boardLiveRefreshScript") {
+		if strings.Contains(html, "data-board-search-form") || strings.Contains(html, "board-bootstrap") {
 			t.Fatalf("static board unexpectedly included served-only UI/scripts: %s", html)
 		}
 		if strings.Contains(html, "<script>alert(4)</script>") {
@@ -578,8 +578,9 @@ func TestRenderIssueDetailHTMLCoverage(t *testing.T) {
 				t.Fatalf("sparse detail missing %q:\n%s", want, html)
 			}
 		}
-		if strings.Contains(html, "Latest attempt") || strings.Contains(html, "Related graph") {
-			t.Fatalf("sparse detail unexpectedly rendered detail sections: %s", html)
+		stripped := stripBoardHTMLScripts(html)
+		if strings.Contains(stripped, "Latest attempt") || strings.Contains(stripped, "Related graph") {
+			t.Fatalf("sparse detail unexpectedly rendered detail sections: %s", stripped)
 		}
 	})
 }

@@ -1,7 +1,5 @@
 import { defineConfig } from "@playwright/test";
 
-process.env.BOARD_TEST_RENDERER ||= "preview";
-
 export default defineConfig({
   testDir: "./tests",
   timeout: 120_000,

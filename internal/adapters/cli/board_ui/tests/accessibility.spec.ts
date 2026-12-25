@@ -359,6 +359,7 @@ test("keyboard navigation shows visible focus and retains focus across live refr
 
     // Navigate to graph, focus a node row, mutate another issue, verify focus retained.
     await navLink.click();
+    await expect(app.getByRole("heading", { name: "Planning graph", level: 1 })).toBeVisible();
     const firstNode = app.locator(".graph-node-row").first();
     await firstNode.focus();
     await expect(firstNode).toBeFocused();
@@ -369,6 +370,7 @@ test("keyboard navigation shows visible focus and retains focus across live refr
       expected_version: 1,
       changes: { title: "Graph focus update" },
     });
+    await expect(app.locator('.graph-node-row[aria-label*="Graph focus update"]')).toBeAttached({ timeout: 10_000 });
     await expect(app.locator(".connection")).toHaveText("Live");
     await expect(firstNode).toBeFocused();
 
