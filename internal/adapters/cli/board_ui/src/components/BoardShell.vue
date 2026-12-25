@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import ThemeSelector from "./ThemeSelector.vue";
 import ConnectionStatus from "./ConnectionStatus.vue";
+import { isIssuesHash } from "../api/issues";
 import { isGraphHash } from "../graph/focus";
 const props = defineProps<{
   page: "board" | "search" | "issue";
@@ -18,9 +19,11 @@ onUnmounted(() => window.removeEventListener("hashchange", sync));
 const active = computed(() =>
   props.page === "search"
     ? "search"
-    : props.page === "board" && isGraphHash(hash.value)
-      ? "graph"
-      : "overview",
+    : props.page === "board" && isIssuesHash(hash.value)
+      ? "issues"
+      : props.page === "board" && isGraphHash(hash.value)
+        ? "graph"
+        : "overview",
 );
 </script>
 <template>
@@ -59,6 +62,16 @@ const active = computed(() =>
               <rect x="14" y="14" width="7" height="7" rx="1.5" />
             </svg>
             Overview</a
+          ><a
+            href="/#issues"
+            :aria-current="active === 'issues' ? 'page' : undefined"
+            ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M8 6h13M8 12h13M8 18h13" />
+              <circle cx="4" cy="6" r="1" />
+              <circle cx="4" cy="12" r="1" />
+              <circle cx="4" cy="18" r="1" />
+            </svg>
+            Issues</a
           ><a
             href="/#graph"
             :aria-current="active === 'graph' ? 'page' : undefined"

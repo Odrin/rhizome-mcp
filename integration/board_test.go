@@ -577,6 +577,112 @@ func TestIntegrationBoardServe(t *testing.T) {
 		t.Fatalf("host mismatch status = %d, want %d", hostResponse.StatusCode, http.StatusMisdirectedRequest)
 	}
 
+	baseURL := strings.TrimSuffix(endpoint, "/")
+	// /api/issue-list contract checks on the live served binary.
+	bareIssuesResp, err := client.Get(baseURL + "/api/issues")
+	if err != nil {
+		t.Fatalf("GET /api/issues: %v", err)
+	}
+	bareIssuesResp.Body.Close()
+	if bareIssuesResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("bare GET /api/issues status = %d, want 404", bareIssuesResp.StatusCode)
+	}
+
+	listResp, err := client.Get(baseURL + "/api/issue-list?effective_status=open&limit=10")
+	if err != nil {
+		t.Fatalf("GET /api/issue-list: %v", err)
+	}
+	listBody, err := io.ReadAll(listResp.Body)
+	listResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /api/issue-list body: %v", err)
+	}
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/issue-list status = %d, want 200 (body=%s)", listResp.StatusCode, listBody)
+	}
+	var listPayload struct {
+		Items []struct {
+			DisplayID       string `json:"display_id"`
+			EffectiveStatus string `json:"effective_status"`
+		} `json:"items"`
+		HasMore bool `json:"has_more"`
+	}
+	if err := json.Unmarshal(listBody, &listPayload); err != nil {
+		t.Fatalf("decode /api/issue-list: %v", err)
+	}
+	if len(listPayload.Items) != 1 || listPayload.Items[0].DisplayID != openIssue.DisplayID || listPayload.Items[0].EffectiveStatus != "open" {
+		t.Fatalf("unexpected /api/issue-list items: %+v", listPayload.Items)
+	}
+	for _, forbidden := range []string{"description", "acceptance_criteria", "created_by_session_id", "archived_by_session_id", "lease_token", "comparison_value"} {
+		if strings.Contains(string(listBody), forbidden) {
+			t.Fatalf("/api/issue-list leaked forbidden field %q", forbidden)
+		}
+	}
+
+	headListReq, err := http.NewRequest(http.MethodHead, baseURL+"/api/issue-list?effective_status=open&limit=10", nil)
+	if err != nil {
+		t.Fatalf("construct HEAD /api/issue-list: %v", err)
+	}
+	headListResp, err := client.Do(headListReq)
+	if err != nil {
+		t.Fatalf("HEAD /api/issue-list: %v", err)
+	}
+	headListBody, _ := io.ReadAll(headListResp.Body)
+	headListResp.Body.Close()
+	if headListResp.StatusCode != http.StatusOK || len(headListBody) != 0 {
+		t.Fatalf("HEAD /api/issue-list = (%d, len=%d), want (200, len=0)", headListResp.StatusCode, len(headListBody))
+	}
+
+	badListResp, err := client.Get(baseURL + "/api/issue-list?effective_status=bogus")
+	if err != nil {
+		t.Fatalf("GET invalid /api/issue-list: %v", err)
+	}
+	badListResp.Body.Close()
+	if badListResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid /api/issue-list status = %d, want 400", badListResp.StatusCode)
+	}
+
+	postListReq, err := http.NewRequest(http.MethodPost, baseURL+"/api/issue-list", nil)
+	if err != nil {
+		t.Fatalf("construct POST /api/issue-list: %v", err)
+	}
+	postListResp, err := client.Do(postListReq)
+	if err != nil {
+		t.Fatalf("POST /api/issue-list: %v", err)
+	}
+	postListResp.Body.Close()
+	if postListResp.StatusCode != http.StatusMethodNotAllowed || postListResp.Header.Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST /api/issue-list = (%d, Allow=%q), want (405, GET, HEAD)", postListResp.StatusCode, postListResp.Header.Get("Allow"))
+	}
+
+	originListReq, err := http.NewRequest(http.MethodGet, baseURL+"/api/issue-list", nil)
+	if err != nil {
+		t.Fatalf("construct bad Origin /api/issue-list: %v", err)
+	}
+	originListReq.Header.Set("Origin", "https://evil.example")
+	originListResp, err := client.Do(originListReq)
+	if err != nil {
+		t.Fatalf("bad Origin /api/issue-list: %v", err)
+	}
+	originListResp.Body.Close()
+	if originListResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("bad Origin /api/issue-list status = %d, want 403", originListResp.StatusCode)
+	}
+
+	hostListReq, err := http.NewRequest(http.MethodGet, baseURL+"/api/issue-list", nil)
+	if err != nil {
+		t.Fatalf("construct bad Host /api/issue-list: %v", err)
+	}
+	hostListReq.Host = "example.com:8080"
+	hostListResp, err := client.Do(hostListReq)
+	if err != nil {
+		t.Fatalf("bad Host /api/issue-list: %v", err)
+	}
+	hostListResp.Body.Close()
+	if hostListResp.StatusCode != http.StatusMisdirectedRequest {
+		t.Fatalf("bad Host /api/issue-list status = %d, want 421", hostListResp.StatusCode)
+	}
+
 	stopIntegrationBoardServer(t, server)
 	if err := server.waitForExit(t); err != nil {
 		t.Fatalf("wait for board server exit: %v", err)

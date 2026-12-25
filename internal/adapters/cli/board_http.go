@@ -32,6 +32,12 @@ type BoardWatermarkProvider interface {
 	GetBoardWatermark(context.Context) (string, error)
 }
 
+// BoardIssueListProvider is optionally implemented by board services that expose
+// a bounded, read-only paginated issue registry over IssueService.ListIssues.
+type BoardIssueListProvider interface {
+	ListIssues(context.Context, domain.ListIssuesInput) (domain.IssueList, error)
+}
+
 const (
 	defaultBoardSSEPollInterval      = 500 * time.Millisecond
 	defaultBoardSSEKeepaliveInterval = 15 * time.Second
@@ -108,6 +114,8 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 			serveBoardEventsSSE(w, request, boardService, sseHub, opts)
 		case firstOK && first == "api" && secondOK && second == "search" && len(rawSegments) == 2:
 			serveSearchAPI(w, request.Method, boardService, request.Context(), request.URL)
+		case firstOK && first == "api" && secondOK && second == "issue-list" && len(rawSegments) == 2:
+			serveIssueListAPI(w, request.Method, boardService, request.Context(), request.URL)
 		case firstOK && first == "search" && len(rawSegments) == 1:
 			serveSearchPage(w, request.Method, boardService, request.Context(), request.URL)
 		case firstOK && first == "issues":

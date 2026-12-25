@@ -3041,3 +3041,151 @@ func TestBoardPromptContractETagAndRedaction(t *testing.T) {
 		}
 	}
 }
+
+type stubIssueListBoardService struct {
+	stubBoardService
+	lastInput domain.ListIssuesInput
+	page      domain.IssueList
+	err       error
+}
+
+func (s *stubIssueListBoardService) ListIssues(_ context.Context, input domain.ListIssuesInput) (domain.IssueList, error) {
+	s.lastInput = input
+	if s.err != nil {
+		return domain.IssueList{}, s.err
+	}
+	return s.page, nil
+}
+
+func TestBoardIssueListAPI(t *testing.T) {
+	now := time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC)
+	desc := "private description"
+	ac := "private acceptance criteria"
+	sess := "01ARZ3NDEKTSV4RRFFQ69G5FS0"
+	next := "cursor-page-2"
+
+	// 1. Service without BoardIssueListProvider returns 503; bare /api/issues and /issues stay 404.
+	baseHandler := NewBoardHTTPHandler(&stubBoardService{board: boardResultFixture()})
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   int
+	}{
+		{http.MethodGet, "/api/issue-list", http.StatusServiceUnavailable},
+		{http.MethodHead, "/api/issue-list", http.StatusServiceUnavailable},
+		{http.MethodGet, "/api/issues", http.StatusNotFound},
+		{http.MethodGet, "/issues", http.StatusNotFound},
+	} {
+		rec := httptest.NewRecorder()
+		baseHandler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != tc.want {
+			t.Fatalf("%s %s without provider = %d, want %d", tc.method, tc.path, rec.Code, tc.want)
+		}
+		if tc.method == http.MethodHead && rec.Body.Len() != 0 {
+			t.Fatalf("HEAD %s unexpectedly returned body", tc.path)
+		}
+	}
+
+	// 2. Full provider: GET/HEAD parity, filters, 405, security headers, no private fields.
+	svc := &stubIssueListBoardService{
+		stubBoardService: stubBoardService{board: boardResultFixture()},
+		page: domain.IssueList{
+			Items: []domain.IssueProjection{
+				{
+					Issue: domain.Issue{
+						ID: "01ARZ3NDEKTSV4RRFFQ69G5FA1", DisplayID: "ISSUE-1", SequenceNo: 1,
+						Type: domain.TypeTask, Title: "Done task", Description: &desc,
+						AcceptanceCriteria: &ac, Status: domain.StatusDone, Priority: domain.PriorityHigh,
+						Version: 2, CreatedBySessionID: &sess, ArchivedBySessionID: &sess,
+						CreatedAt: now, UpdatedAt: now, ClosedAt: &now,
+						Labels: []domain.Label{{ID: "01ARZ3NDEKTSV4RRFFQ69G5FL1", Name: "backend"}},
+					},
+					EffectiveStatus: domain.EffectiveStatusDone,
+					IsClaimable:     false,
+					IsBlocked:       false,
+				},
+			},
+			NextCursor: &next,
+			HasMore:    true,
+		},
+	}
+	handler := NewBoardHTTPHandler(svc)
+
+	query := "/api/issue-list?effective_status=done&effective_status=cancelled&priority=high&type=task&label=backend&is_claimable=false&is_blocked=false&include_archived=true&sort=sequence_desc&limit=50&cursor=prev"
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, query, nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d, body = %s", query, getRec.Code, getRec.Body.String())
+	}
+	if ct := getRec.Header().Get("Content-Type"); ct != "application/json; charset=utf-8" {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	if svc.lastInput.Sort != domain.IssueSortSequenceDesc || !svc.lastInput.IncludeArchived || svc.lastInput.Limit != 50 || svc.lastInput.Cursor != "prev" {
+		t.Fatalf("unexpected parsed input: %+v", svc.lastInput)
+	}
+	if len(svc.lastInput.EffectiveStatuses) != 2 || len(svc.lastInput.Priorities) != 1 || len(svc.lastInput.Types) != 1 || len(svc.lastInput.Labels) != 1 {
+		t.Fatalf("unexpected parsed slices: %+v", svc.lastInput)
+	}
+	body := getRec.Body.String()
+	for _, forbidden := range []string{"description", "acceptance_criteria", "created_by_session_id", "archived_by_session_id", "lease_token", "comparison_value", "private description", "private acceptance criteria"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("/api/issue-list leaked forbidden field/value %q in %s", forbidden, body)
+		}
+	}
+	var resp BoardIssueListResponse
+	if err := json.Unmarshal(getRec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.HasMore || resp.NextCursor == nil || *resp.NextCursor != next || len(resp.Items) != 1 || resp.Items[0].EffectiveStatus != "done" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+
+	headRec := httptest.NewRecorder()
+	handler.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, query, nil))
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("Content-Length") != getRec.Header().Get("Content-Length") {
+		t.Fatalf("HEAD /api/issue-list mismatch: code=%d len=%d CL=%s vs GET CL=%s", headRec.Code, headRec.Body.Len(), headRec.Header().Get("Content-Length"), getRec.Header().Get("Content-Length"))
+	}
+
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, "/api/issue-list", nil))
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
+			t.Fatalf("%s /api/issue-list = (%d, Allow=%q), want (405, GET, HEAD)", method, rec.Code, rec.Header().Get("Allow"))
+		}
+	}
+
+	// 3. Invalid queries return 400 JSON error without internals.
+	for _, bad := range []string{
+		"/api/issue-list?foo=bar",
+		"/api/issue-list?effective_status=bogus",
+		"/api/issue-list?priority=urgent",
+		"/api/issue-list?type=story",
+		"/api/issue-list?sort=random",
+		"/api/issue-list?limit=-1",
+		"/api/issue-list?limit=101",
+		"/api/issue-list?limit=10&limit=20",
+		"/api/issue-list?is_claimable=maybe",
+		"/api/issue-list?is_blocked=nope",
+		"/api/issue-list?include_archived=invalid",
+		"/api/issue-list?effective_status=ready&effective_status=ready",
+		"/api/issue-list?effective_status=",
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bad, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s status = %d, want 400 (body=%s)", bad, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"error"`) {
+			t.Fatalf("GET %s body missing JSON error: %s", bad, rec.Body.String())
+		}
+	}
+
+	// 4. Bare /api/issues and /issues remain 404 even with provider attached.
+	for _, path := range []string{"/api/issues", "/issues"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s with provider = %d, want 404", path, rec.Code)
+		}
+	}
+}

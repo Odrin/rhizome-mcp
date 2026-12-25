@@ -161,10 +161,15 @@ func runCLI(ctx context.Context, cfg *config.Config, stdout, stderr io.Writer, a
 			}
 		}
 		b := bundle.Bundle()
-		if bundle == nil || b.BoardService == nil || b.IssueDetailService == nil {
+		if bundle == nil || b.BoardService == nil || b.IssueService == nil || b.IssueDetailService == nil {
 			return errors.New("board service is not configured")
 		}
-		return runBoardServe(ctx, cfg, stdoutWriter, boardServeService{boardService: b.BoardService, issueDetailService: b.IssueDetailService, searchService: b.SearchService})
+		return runBoardServe(ctx, cfg, stdoutWriter, boardServeService{
+			boardService:       b.BoardService,
+			issueService:       b.IssueService,
+			issueDetailService: b.IssueDetailService,
+			searchService:      b.SearchService,
+		})
 	}
 	backupHandler := func(ctx context.Context, output string) (cliadapter.BackupReport, error) {
 		if project == nil {

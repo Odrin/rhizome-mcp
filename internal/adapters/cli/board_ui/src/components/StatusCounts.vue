@@ -17,7 +17,10 @@ export interface StatusCountItem {
 
 <script setup lang="ts">
 import { computed } from "vue";
+import { issueListHrefForStatus } from "../api/issues";
 import StatusLabel from "./StatusLabel.vue";
+
+const KNOWN_STATUS_SET = new Set<string>(KNOWN_STATUS_ORDER);
 
 const props = withDefaults(
   defineProps<{
@@ -25,7 +28,7 @@ const props = withDefaults(
     valid?: boolean;
     interactive?: boolean;
   }>(),
-  { valid: true },
+  { valid: true, interactive: true },
 );
 
 const items = computed<StatusCountItem[]>(() => {
@@ -66,8 +69,19 @@ const items = computed<StatusCountItem[]>(() => {
         :data-status="item.effective_status"
       >
         <slot name="item" :item="item" :interactive="interactive">
-          <StatusLabel :status="item.effective_status" />
-          <strong class="status-count-value">{{ item.count }}</strong>
+          <a
+            v-if="interactive && KNOWN_STATUS_SET.has(item.effective_status)"
+            class="status-count-link"
+            :href="issueListHrefForStatus(item.effective_status)"
+            :aria-label="`${item.effective_status.replace('_', ' ')}: ${item.count} issues`"
+          >
+            <StatusLabel :status="item.effective_status" />
+            <strong class="status-count-value">{{ item.count }}</strong>
+          </a>
+          <template v-else>
+            <StatusLabel :status="item.effective_status" />
+            <strong class="status-count-value">{{ item.count }}</strong>
+          </template>
         </slot>
       </li>
     </ul>
@@ -98,6 +112,24 @@ const items = computed<StatusCountItem[]>(() => {
   min-width: 0;
   padding: 0 var(--s6);
   border-left: 1px solid var(--line);
+}
+.status-count-link {
+  display: block;
+  text-decoration: none;
+  color: inherit;
+  border-radius: var(--control);
+  margin: -4px;
+  padding: 4px;
+}
+.status-count-link:hover {
+  background: var(--subtle);
+}
+.status-count-link:hover .status-count-value {
+  color: var(--accent);
+}
+.status-count-link:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 .status-count-card:first-child {
   border: 0;

@@ -5,6 +5,7 @@ import Search from "./pages/Search.vue";
 import Issue from "./pages/Issue.vue";
 import Overview from "./pages/Overview.vue";
 import Graph from "./pages/Graph.vue";
+import Issues from "./pages/Issues.vue";
 import type { Bootstrap } from "./api/bootstrap";
 import { decodeBoard, type BoardDTO, type IssueDTO } from "./api/decoders";
 import {
@@ -117,6 +118,11 @@ const formattedLastSuccess = computed(() => {
       <Graph
         v-if="seed.page === 'board' && boardLive && active === 'graph'"
         :data="boardLive.data.value"
+        :status="boardLive.status.value"
+        :last-success="boardLive.lastSuccess.value"
+      />
+      <Issues
+        v-else-if="seed.page === 'board' && boardLive && active === 'issues'"
         :status="boardLive.status.value"
         :last-success="boardLive.lastSuccess.value"
       />

@@ -237,6 +237,13 @@ func (service boardServeService) Search(ctx context.Context, input domain.Search
 	return service.searchService.Search(ctx, input)
 }
 
+func (service boardServeService) ListIssues(ctx context.Context, input domain.ListIssuesInput) (domain.IssueList, error) {
+	if service.issueService == nil {
+		return domain.IssueList{}, errors.New("issue service is not configured")
+	}
+	return service.issueService.ListIssues(ctx, input)
+}
+
 // connectServeInvocation is the command/args every connect target agrees
 // on (ISSUE-206 AC2): they all pin --project-root to the discovered
 // project root, and they all resolve to the same command form.

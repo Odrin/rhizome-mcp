@@ -39,6 +39,7 @@ func runBoardServe(ctx context.Context, cfg *config.Config, stdout io.Writer, bo
 
 type boardServeService struct {
 	boardService       *application.BoardService
+	issueService       *application.IssueService
 	issueDetailService *application.IssueDetailService
 	searchService      *application.SearchService
 }
