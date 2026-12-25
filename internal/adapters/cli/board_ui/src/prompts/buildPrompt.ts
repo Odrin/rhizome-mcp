@@ -1,4 +1,6 @@
 import { buildContextPrompt } from "./context";
+import { buildImplementationPrompt } from "./implementation";
+import { buildReviewPrompt } from "./review";
 import type { BuiltPrompt, PromptTarget } from "./types";
 
 function assertNever(_value: never): null {
@@ -15,7 +17,11 @@ export function buildPrompt(
   switch (target.kind) {
     case "context":
       return buildContextPrompt(target);
+    case "implementation":
+      return buildImplementationPrompt(target);
+    case "review":
+      return buildReviewPrompt(target);
     default:
-      return assertNever(target.kind);
+      return assertNever(target);
   }
 }

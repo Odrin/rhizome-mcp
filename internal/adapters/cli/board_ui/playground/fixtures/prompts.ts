@@ -6,6 +6,9 @@ export const PROMPT_ISSUE_ID_A = "01ARZ3NDEKTSV4RRFFQ69G5FA1";
 export const PROMPT_ISSUE_ID_B = "01ARZ3NDEKTSV4RRFFQ69G5FA2";
 export const PROMPT_DISPLAY_ID_A = "ISSUE-42";
 export const PROMPT_DISPLAY_ID_B = "ISSUE-99";
+export const PROMPT_REVIEW_REQUEST_ID = "01ARZ3NDEKTSV4RRFFQ69G5FA3";
+export const PROMPT_TARGET_ISSUE_VERSION = 3;
+export const PROMPT_TARGET_EVENT_ID = 42;
 
 const builtA = buildPrompt({
   kind: "context",
@@ -21,12 +24,31 @@ const builtB = buildPrompt({
   displayId: PROMPT_DISPLAY_ID_B,
 });
 
-if (!builtA || !builtB) {
+const builtImpl = buildPrompt({
+  kind: "implementation",
+  projectId: PROMPT_PROJECT_ID,
+  issueId: PROMPT_ISSUE_ID_A,
+  displayId: PROMPT_DISPLAY_ID_A,
+});
+
+const builtReview = buildPrompt({
+  kind: "review",
+  projectId: PROMPT_PROJECT_ID,
+  issueId: PROMPT_ISSUE_ID_A,
+  displayId: PROMPT_DISPLAY_ID_A,
+  reviewRequestId: PROMPT_REVIEW_REQUEST_ID,
+  targetIssueVersion: PROMPT_TARGET_ISSUE_VERSION,
+  targetEventId: PROMPT_TARGET_EVENT_ID,
+});
+
+if (!builtA || !builtB || !builtImpl || !builtReview) {
   throw new Error("Invalid prompt playground fixtures");
 }
 
 export const CONTEXT_DESCRIPTOR_A: PromptDescriptor = builtA;
 export const CONTEXT_DESCRIPTOR_B: PromptDescriptor = builtB;
+export const IMPLEMENTATION_DESCRIPTOR: PromptDescriptor = builtImpl;
+export const REVIEW_DESCRIPTOR: PromptDescriptor = builtReview;
 
 export const ALTERNATE_DESCRIPTOR: PromptDescriptor = {
   kind: "context-short",

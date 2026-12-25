@@ -7,7 +7,9 @@ import {
   CONTEXT_DESCRIPTOR_A,
   CONTEXT_DESCRIPTOR_B,
   DISABLED_PROMPT_DESCRIPTOR,
+  IMPLEMENTATION_DESCRIPTOR,
   LONG_PROMPT_DESCRIPTOR,
+  REVIEW_DESCRIPTOR,
 } from "../fixtures/prompts";
 
 const props = defineProps<{
@@ -20,6 +22,10 @@ const lastCopiedKey = ref("");
 
 const descriptors = computed<readonly PromptDescriptor[]>(() => {
   switch (props.variant) {
+    case "implementation":
+      return [IMPLEMENTATION_DESCRIPTOR, CONTEXT_DESCRIPTOR_A];
+    case "review":
+      return [REVIEW_DESCRIPTOR, CONTEXT_DESCRIPTOR_A];
     case "alternatives":
     case "narrow":
       return [CONTEXT_DESCRIPTOR_A, ALTERNATE_DESCRIPTOR];

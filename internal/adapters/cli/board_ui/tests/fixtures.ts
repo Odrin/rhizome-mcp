@@ -119,6 +119,9 @@ export class BoardFixture {
   private mcp?: MCP;
   private server?: ChildProcessWithoutNullStreams;
   private ref = "";
+  projectId = "";
+  projectDir = "";
+  dataDir = "";
   url = "";
   private constructor(
     readonly dir: string,
@@ -135,6 +138,8 @@ export class BoardFixture {
     try {
       const project = path.join(dir, "project"),
         data = path.join(dir, "data");
+      fixture.projectDir = project;
+      fixture.dataDir = data;
       await mkdir(project);
       await mkdir(data);
       command(binary, ["--data-root", data, "init"], project);
@@ -145,9 +150,11 @@ export class BoardFixture {
       child.stderr.resume();
       fixture.mcp = new MCP(child);
       await fixture.mcp.init();
-      fixture.ref = (
-        await fixture.mcp.call("open_project", { project_root: project })
-      ).project_ref;
+      const opened = await fixture.mcp.call("open_project", {
+        project_root: project,
+      });
+      fixture.ref = opened.project_ref;
+      fixture.projectId = opened.project?.id ?? "";
       if (kind === "seeded") {
         await fixture.plan(
           [

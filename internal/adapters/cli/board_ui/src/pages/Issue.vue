@@ -4,9 +4,12 @@ import type { IssueDTO } from "../api/decoders";
 import { consumeSearchReturnMarker, normalizeIssueDetail } from "../api/issue";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
 import { normalizeIssueGraph } from "../graph/layout";
+import { selectIssuePromptActions } from "../prompts/selectPromptActions";
 import SectionPanel from "../components/SectionPanel.vue";
 import StatusLabel from "../components/StatusLabel.vue";
 import IssueLink from "../components/IssueLink.vue";
+import CopyButton from "../components/CopyButton.vue";
+import CopyPromptButton from "../components/CopyPromptButton.vue";
 import GateProgress, {
   parseGateHash,
   type ParsedGateHash,
@@ -22,6 +25,9 @@ const props = defineProps<{
 }>();
 
 const detail = computed(() => normalizeIssueDetail(props.data));
+const promptActions = computed(() =>
+  selectIssuePromptActions(props.data, props.status),
+);
 const normalizedIssueGraph = computed(() =>
   normalizeIssueGraph(props.data.Graph),
 );
@@ -145,7 +151,32 @@ function setExpanded(key: string, event: Event) {
         <StatusLabel :status="detail.effectiveStatus" />
         <span v-if="detail.archivedAt" class="archived-badge"> Archived </span>
       </div>
-      <slot name="header-actions" />
+      <div class="issue-actions">
+        <CopyPromptButton
+          :descriptors="promptActions.descriptors"
+          :disabled-reason="promptActions.unavailableReason ?? undefined"
+        />
+        <CopyButton
+          v-if="promptActions.copyIssueId"
+          :text="promptActions.copyIssueId"
+          label="Copy issue ID"
+          :target-key="detail.id"
+        />
+        <CopyButton
+          v-if="promptActions.copyIssueLink"
+          :text="promptActions.copyIssueLink"
+          label="Copy issue link"
+          :target-key="detail.id"
+        />
+        <slot name="header-actions" />
+      </div>
+      <p
+        v-if="promptActions.unavailableReason"
+        class="issue-action-note"
+        data-prompt-unavailable-reason
+      >
+        {{ promptActions.unavailableReason }}
+      </p>
     </header>
 
     <div class="board-columns">
@@ -469,6 +500,19 @@ function setExpanded(key: string, event: Event) {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--s3);
+}
+.issue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  max-width: 100%;
+}
+.issue-action-note {
+  flex-basis: 100%;
+  margin: 0;
+  font: var(--small);
+  color: var(--muted);
 }
 .archived-badge {
   font: var(--small);

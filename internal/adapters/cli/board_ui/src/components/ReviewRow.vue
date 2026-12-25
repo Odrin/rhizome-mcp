@@ -1,15 +1,26 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import type { BoardDTO } from "../api/decoders";
+import type { PromptDescriptor } from "../prompts/types";
+import CopyPromptButton from "./CopyPromptButton.vue";
 import IssueLink from "./IssueLink.vue";
 
 type ReviewItem = BoardDTO["review_requests"][number];
 
-const props = defineProps<{
-  review: ReviewItem;
-  expanded: boolean;
-  snapshotAt?: string;
-}>();
+const props = withDefaults(
+  defineProps<{
+    review: ReviewItem;
+    expanded: boolean;
+    snapshotAt?: string;
+    promptAction?: PromptDescriptor | null;
+    promptUnavailableReason?: string | null;
+  }>(),
+  {
+    snapshotAt: undefined,
+    promptAction: null,
+    promptUnavailableReason: null,
+  },
+);
 
 const emit = defineEmits<{
   (event: "toggle"): void;
@@ -64,6 +75,22 @@ const age = computed(() => {
         <span>v{{ review.target_issue_version }}</span>
         <span aria-hidden="true">·</span>
         <span>{{ age }}</span>
+      </div>
+      <div
+        v-if="promptAction || promptUnavailableReason"
+        class="review-prompt-action"
+      >
+        <CopyPromptButton
+          v-if="promptAction"
+          :descriptors="[promptAction]"
+        />
+        <span
+          v-else-if="promptUnavailableReason"
+          class="review-prompt-note"
+          data-review-prompt-reason
+        >
+          {{ promptUnavailableReason }}
+        </span>
       </div>
       <button
         type="button"
@@ -129,6 +156,15 @@ const age = computed(() => {
   display: flex;
   flex-wrap: wrap;
   gap: var(--s1);
+  font: var(--small);
+  color: var(--muted);
+}
+.review-prompt-action {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+}
+.review-prompt-note {
   font: var(--small);
   color: var(--muted);
 }

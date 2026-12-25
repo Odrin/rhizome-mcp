@@ -4,6 +4,10 @@ import type { BoardDTO } from "../api/decoders";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
 import { useLeaseClock } from "../composables/useLeaseClock";
 import { normalizeBoardGraph, selectPreviewGraph } from "../graph/layout";
+import {
+  selectOverviewReviewPromptAction,
+  type OverviewReviewPromptSelection,
+} from "../prompts/selectPromptActions";
 import GraphCanvas from "../components/GraphCanvas.vue";
 import StatusCounts from "../components/StatusCounts.vue";
 import AttemptRow from "../components/AttemptRow.vue";
@@ -187,6 +191,17 @@ const indexed = computed(() => {
     unlistedGroups,
     incomingBlockersByIssue,
   };
+});
+
+const reviewPromptsById = computed(() => {
+  const map = new Map<string, OverviewReviewPromptSelection>();
+  for (const review of props.data.review_requests) {
+    map.set(
+      review.id,
+      selectOverviewReviewPromptAction(props.data, review, props.status),
+    );
+  }
+  return map;
 });
 
 function countLabel(count: number, truncated: boolean): string {
@@ -499,6 +514,12 @@ watch(
                 :review="review"
                 :snapshot-at="data.generated_at"
                 :expanded="Boolean(expandedReviews[review.id])"
+                :prompt-action="
+                  reviewPromptsById.get(review.id)?.descriptor ?? null
+                "
+                :prompt-unavailable-reason="
+                  reviewPromptsById.get(review.id)?.unavailableReason ?? null
+                "
                 @toggle="toggleReview(review.id)"
               />
             </ul>

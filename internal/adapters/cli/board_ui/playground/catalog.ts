@@ -176,6 +176,8 @@ export const catalog: readonly CatalogItem[] = [
     example: PromptPreviewExample,
     variants: [
       "context",
+      "implementation",
+      "review",
       "alternatives",
       "long",
       "changing",

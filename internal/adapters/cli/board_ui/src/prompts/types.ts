@@ -13,7 +13,7 @@ export function isPositiveSafeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-export type PromptKind = "context";
+export type PromptKind = "context" | "implementation" | "review";
 
 export interface PromptTargetBase {
   readonly projectId: string;
@@ -25,7 +25,21 @@ export interface ContextPromptTarget extends PromptTargetBase {
   readonly kind: "context";
 }
 
-export type PromptTarget = ContextPromptTarget;
+export interface ImplementationPromptTarget extends PromptTargetBase {
+  readonly kind: "implementation";
+}
+
+export interface ReviewPromptTarget extends PromptTargetBase {
+  readonly kind: "review";
+  readonly reviewRequestId: string;
+  readonly targetIssueVersion: number;
+  readonly targetEventId: number;
+}
+
+export type PromptTarget =
+  | ContextPromptTarget
+  | ImplementationPromptTarget
+  | ReviewPromptTarget;
 
 export interface BuiltPrompt {
   readonly kind: PromptKind;
