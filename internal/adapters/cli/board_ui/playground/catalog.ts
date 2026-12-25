@@ -10,6 +10,7 @@ import SearchHit from "./examples/SearchHitExample.vue";
 import IssueDetailExample from "./examples/IssueDetailExample.vue";
 import OverviewExample from "./examples/OverviewExample.vue";
 import GraphExample from "./examples/GraphExample.vue";
+import CopyButtonExample from "./examples/CopyButtonExample.vue";
 
 function forSection(component: Component, section: string): Component {
   return defineComponent({
@@ -153,6 +154,19 @@ export const catalog: readonly CatalogItem[] = [
       "wide",
       "truncated",
       "large",
+    ],
+  },
+  {
+    id: "copy-button",
+    title: "Copy button",
+    example: CopyButtonExample,
+    variants: [
+      "normal",
+      "compact",
+      "disabled",
+      "empty",
+      "multiline",
+      "manual",
     ],
   },
 ];
