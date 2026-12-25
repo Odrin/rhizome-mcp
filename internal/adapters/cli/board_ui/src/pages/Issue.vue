@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import type { IssueDTO } from "../api/decoders";
 import { consumeSearchReturnMarker, normalizeIssueDetail } from "../api/issue";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
@@ -7,7 +7,10 @@ import { normalizeIssueGraph } from "../graph/layout";
 import SectionPanel from "../components/SectionPanel.vue";
 import StatusLabel from "../components/StatusLabel.vue";
 import IssueLink from "../components/IssueLink.vue";
-import GateProgress from "../components/GateProgress.vue";
+import GateProgress, {
+  parseGateHash,
+  type ParsedGateHash,
+} from "../components/GateProgress.vue";
 import ActivityList from "../components/ActivityList.vue";
 import ReservationList from "../components/ReservationList.vue";
 import GraphCanvas from "../components/GraphCanvas.vue";
@@ -48,12 +51,24 @@ const leaseLeft = computed(() => {
 });
 const searchReturnPath = ref<string | null>(null);
 const expandedSections = ref<Record<string, boolean>>({});
+const gateTarget = ref<ParsedGateHash | null>(null);
+
+function syncGateTargetFromHash() {
+  gateTarget.value =
+    typeof window !== "undefined" ? parseGateHash(window.location.hash) : null;
+}
 
 onMounted(() => {
   searchReturnPath.value = consumeSearchReturnMarker([
     detail.value.id,
     detail.value.displayId,
   ]);
+  syncGateTargetFromHash();
+  window.addEventListener("hashchange", syncGateTargetFromHash);
+});
+
+onUnmounted(() => {
+  window.removeEventListener("hashchange", syncGateTargetFromHash);
 });
 
 function handleBackToSearch(event: MouseEvent) {
@@ -170,7 +185,7 @@ function setExpanded(key: string, event: Event) {
           title="Workflow gates"
           :count="`${detail.gates.satisfiedCount}/${detail.gates.requirementCount}`"
         >
-          <GateProgress :gates="detail.gates" />
+          <GateProgress :gates="detail.gates" :target="gateTarget" />
         </SectionPanel>
 
         <SectionPanel

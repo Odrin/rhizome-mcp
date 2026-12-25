@@ -7,6 +7,7 @@ import {
 } from "../composables/useLeaseClock";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
 import IssueLink from "./IssueLink.vue";
+import { buildGateHref } from "./GateProgress.vue";
 
 type AttemptItem = BoardDTO["active_attempts"][number];
 type GateItem = BoardDTO["attempt_gates"][number];
@@ -47,12 +48,43 @@ const gateSummary = computed(() => {
   return `${props.gate.satisfied_count}/${props.gate.requirement_count}`;
 });
 
-const unmetKeys = computed(() => {
+const unmetItems = computed(() => {
   if (!props.gate?.unmet?.length) return [];
   return props.gate.unmet.map((row) => ({
-    key: String(row.requirement_key ?? ""),
+    policyId: String(row.policy_id ?? ""),
+    requirementKey: String(row.requirement_key ?? ""),
     reason: String(row.reason ?? ""),
   }));
+});
+
+const gateState = computed<"unavailable" | "none" | "unmet" | "complete">(
+  () => {
+    if (!props.gate) return "unavailable";
+    if (props.gate.requirement_count === 0) return "none";
+    if (
+      unmetItems.value.length > 0 ||
+      props.gate.satisfied_count < props.gate.requirement_count
+    ) {
+      return "unmet";
+    }
+    return "complete";
+  },
+);
+
+const issueTargetId = computed(
+  () => props.attempt.issue_display_id || props.attempt.issue_id,
+);
+
+const primaryGateHref = computed<string | null>(() => {
+  if (gateState.value !== "unmet") return null;
+  if (unmetItems.value.length > 0) {
+    const first = unmetItems.value[0]!;
+    return buildGateHref(issueTargetId.value, {
+      policyId: first.policyId,
+      requirementKey: first.requirementKey,
+    });
+  }
+  return buildGateHref(issueTargetId.value, null);
 });
 
 const startedUTC = computed(() => formatUTC(props.attempt.started_at));
@@ -120,10 +152,22 @@ const leaseNote = computed<string | null>(() => {
         <span class="cell-value">{{ sessionText }}</span>
       </div>
 
-      <div class="attempt-cell attempt-gates">
+      <div class="attempt-cell attempt-gates" :data-gate-state="gateState">
         <span class="cell-label">Gates</span>
         <div class="gate-stack">
-          <span class="cell-value">◉ {{ gateSummary }}</span>
+          <a
+            v-if="primaryGateHref"
+            class="cell-value gate-link"
+            :href="primaryGateHref"
+            :aria-label="`Inspect unmet gates for ${attempt.issue_display_id}: ${gateSummary}`"
+            >◉ {{ gateSummary }}</a
+          >
+          <span
+            v-else
+            class="cell-value"
+            :class="`gate-state-${gateState}`"
+            >◉ {{ gateSummary }}</span
+          >
         </div>
       </div>
 
@@ -203,11 +247,24 @@ const leaseNote = computed<string | null>(() => {
         </ul>
       </div>
 
-      <div v-if="unmetKeys.length" class="detail-group">
+      <div v-if="unmetItems.length" class="detail-group">
         <h4>Unmet gates</h4>
         <ul class="unmet-list">
-          <li v-for="(item, idx) in unmetKeys" :key="`${item.key}::${idx}`">
-            <code>{{ item.key }}</code
+          <li
+            v-for="(item, idx) in unmetItems"
+            :key="`${item.policyId}::${item.requirementKey}::${idx}`"
+          >
+            <a
+              class="unmet-link"
+              :href="
+                buildGateHref(issueTargetId, {
+                  policyId: item.policyId,
+                  requirementKey: item.requirementKey,
+                })
+              "
+              ><code>{{ item.requirementKey }}</code></a
+            ><template v-if="item.policyId">
+              <span class="unmet-policy"> ({{ item.policyId }})</span></template
             >: {{ item.reason }}
           </li>
         </ul>
@@ -290,6 +347,25 @@ const leaseNote = computed<string | null>(() => {
 .cell-value {
   color: var(--ink);
   overflow-wrap: normal;
+}
+.gate-link {
+  color: var(--running);
+  font-weight: 600;
+}
+.gate-link:hover {
+  text-decoration: underline;
+}
+.gate-state-complete {
+  color: var(--accent);
+}
+.gate-state-none,
+.gate-state-unavailable {
+  color: var(--muted);
+}
+.unmet-policy {
+  color: var(--muted);
+  font: var(--code);
+  word-break: break-all;
 }
 .unmet-keys {
   font: var(--code);
