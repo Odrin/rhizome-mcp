@@ -7,6 +7,7 @@ import { normalizeBoardGraph, selectPreviewGraph } from "../graph/layout";
 import GraphCanvas from "../components/GraphCanvas.vue";
 import StatusCounts from "../components/StatusCounts.vue";
 import AttemptRow from "../components/AttemptRow.vue";
+import SessionSummary from "../components/SessionSummary.vue";
 import BlockerRow, { type IncomingBlocker } from "../components/BlockerRow.vue";
 import ReviewRow from "../components/ReviewRow.vue";
 import EntryPoints from "../components/EntryPoints.vue";
@@ -44,6 +45,7 @@ const leaseClock = useLeaseClock({
   onRevalidate: () => emit("revalidate"),
 });
 
+const attemptsView = ref<"attempt" | "session">("attempt");
 const expandedAttempts = ref<Record<string, boolean>>({});
 const expandedReviews = ref<Record<string, boolean>>({});
 const focusedAttemptId = ref<string | null>(null);
@@ -291,12 +293,43 @@ watch(
                 data.truncation.active_attempts,
               )
             }}</small
-            ><slot name="header-actions" panel="attempts" />
+            ><div
+              v-if="data.active_attempts.length"
+              class="view-toggle"
+              role="group"
+              aria-label="Active attempts view"
+            >
+              <button
+                type="button"
+                class="view-toggle-btn"
+                :aria-pressed="attemptsView === 'attempt'"
+                @click="attemptsView = 'attempt'"
+              >
+                By attempt
+              </button>
+              <button
+                type="button"
+                class="view-toggle-btn"
+                :aria-pressed="attemptsView === 'session'"
+                @click="attemptsView = 'session'"
+              >
+                By session
+              </button>
+            </div>
+            <slot name="header-actions" panel="attempts" />
           </h2>
           <div class="board-panel-body panel-flush">
             <div v-if="!data.active_attempts.length" class="panel-pad">
               <EmptyState message="No active attempts." />
             </div>
+            <SessionSummary
+              v-else-if="attemptsView === 'session'"
+              :attempts="sortedAttempts"
+              :reservations-by-attempt="indexed.reservationsByAttempt"
+              :now-ms="leaseClock.calibratedNowMs.value"
+              :connection-status="status"
+              :reservations-truncated="data.truncation.active_reservations"
+            />
             <template v-else>
               <div class="attempt-col-headers" aria-hidden="true">
                 <span>Issue</span>
@@ -634,6 +667,31 @@ watch(
 .row-list {
   margin: 0;
   padding: 0;
+}
+.view-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+}
+.view-toggle-btn {
+  padding: 3px 8px;
+  border: 0;
+  border-radius: calc(var(--control) - 2px);
+  background: transparent;
+  color: var(--muted);
+  font: var(--small);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.view-toggle-btn[aria-pressed="true"] {
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: var(--shadow);
 }
 .attempt-col-headers {
   display: grid;
