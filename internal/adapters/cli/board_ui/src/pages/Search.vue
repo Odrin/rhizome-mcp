@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { nextTick, ref, watch } from "vue";
 import { SwitchRoot, SwitchThumb } from "reka-ui";
 import type { SearchDTO } from "../api/decoders";
 import { saveSearchReturnMarker } from "../api/issue";
@@ -21,9 +22,55 @@ const filters = [
   ["review", "Reviews"],
   ["attempt_note", "Attempt notes"],
 ];
+const copyFeedback = ref("");
+const manualCopyOpen = ref(false);
+const fullUrlInputRef = ref<HTMLInputElement | null>(null);
+const relativePathInputRef = ref<HTMLInputElement | null>(null);
+
+watch(
+  () => search.relativeSearchPath.value,
+  () => {
+    copyFeedback.value = "";
+  },
+);
+
 function changeArchived(value: boolean) {
-  search.includeArchived.value = value;
-  if (search.draftQuery.value.trim()) search.submit();
+  search.setIncludeArchived(value);
+}
+
+async function copySearchLink(mode: "url" | "path") {
+  const value =
+    mode === "path"
+      ? search.relativeSearchPath.value
+      : search.fullSearchURL.value;
+  try {
+    if (
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      await navigator.clipboard.writeText(value);
+    } else {
+      throw new Error("clipboard unavailable");
+    }
+    manualCopyOpen.value = false;
+    copyFeedback.value =
+      mode === "path"
+        ? "Copied relative path (works across server ports)."
+        : "Copied search link.";
+  } catch {
+    manualCopyOpen.value = true;
+    copyFeedback.value =
+      "Clipboard unavailable. Copy the link or port-independent relative path manually below.";
+    await nextTick();
+    const target =
+      mode === "path" ? relativePathInputRef.value : fullUrlInputRef.value;
+    target?.focus();
+    target?.select();
+  }
+}
+
+function selectInput(event: Event) {
+  (event.target as HTMLInputElement | null)?.select();
 }
 
 function handleNavigateIssue(target: string) {
@@ -75,16 +122,82 @@ function handleNavigateIssue(target: string) {
       <slot name="search-actions" />
     </form>
 
-    <div class="filters" aria-label="Filter results by type">
-      <button
-        v-for="[value, label] in filters"
-        :key="value"
-        type="button"
-        :aria-pressed="search.selectedFilter.value === value"
-        @click="search.changeFilter(value!)"
-      >
-        {{ label }}
-      </button>
+    <div class="search-toolbar">
+      <div class="filters" aria-label="Filter results by type">
+        <button
+          v-for="[value, label] in filters"
+          :key="value"
+          type="button"
+          :aria-pressed="search.selectedFilter.value === value"
+          @click="search.changeFilter(value!)"
+        >
+          {{ label }}
+        </button>
+      </div>
+      <div v-if="search.hasShareableLink.value" class="search-link-actions">
+        <button
+          type="button"
+          class="link-action"
+          @click="copySearchLink('url')"
+        >
+          Copy link
+        </button>
+        <button
+          type="button"
+          class="link-action"
+          @click="copySearchLink('path')"
+        >
+          Copy path
+        </button>
+        <span
+          v-if="copyFeedback && !manualCopyOpen"
+          class="copy-feedback"
+          role="status"
+          >{{ copyFeedback }}</span
+        >
+      </div>
+    </div>
+
+    <div
+      v-if="manualCopyOpen && search.hasShareableLink.value"
+      class="copy-fallback"
+    >
+      <div class="copy-fallback-head">
+        <p class="copy-fallback-hint" role="status">{{ copyFeedback }}</p>
+        <button
+          type="button"
+          class="link-action"
+          @click="manualCopyOpen = false"
+        >
+          Close
+        </button>
+      </div>
+      <div class="copy-fallback-field">
+        <label for="search-copy-full-url">Current server link</label>
+        <input
+          id="search-copy-full-url"
+          ref="fullUrlInputRef"
+          type="text"
+          readonly
+          :value="search.fullSearchURL.value"
+          @focus="selectInput"
+          @click="selectInput"
+        />
+      </div>
+      <div class="copy-fallback-field">
+        <label for="search-copy-relative-path"
+          >Relative path (across server ports)</label
+        >
+        <input
+          id="search-copy-relative-path"
+          ref="relativePathInputRef"
+          type="text"
+          readonly
+          :value="search.relativeSearchPath.value"
+          @focus="selectInput"
+          @click="selectInput"
+        />
+      </div>
     </div>
 
     <p
@@ -255,10 +368,85 @@ function handleNavigateIssue(target: string) {
 .archive-thumb[data-state="checked"] {
   transform: translateX(14px);
 }
+.search-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--s2) var(--s3);
+}
 .filters {
   display: flex;
   flex-wrap: wrap;
   gap: var(--s3);
+}
+.search-link-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  min-width: 0;
+}
+.link-action {
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--panel);
+  color: var(--ink);
+  font: var(--small);
+  font-weight: 500;
+  cursor: pointer;
+}
+.link-action:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.copy-feedback {
+  font: var(--small);
+  color: var(--accent);
+}
+.copy-fallback {
+  display: grid;
+  gap: var(--s2);
+  padding: var(--s3) var(--s4);
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  min-width: 0;
+}
+.copy-fallback-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--s2);
+}
+.copy-fallback-hint {
+  margin: 0;
+  font: var(--small);
+  color: var(--ink);
+}
+.copy-fallback-field {
+  display: grid;
+  gap: var(--s1);
+  min-width: 0;
+}
+.copy-fallback-field label {
+  font: var(--small);
+  color: var(--muted);
+}
+.copy-fallback-field input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--panel);
+  color: var(--ink);
+  font: var(--code);
 }
 .filters button {
   border: 0;

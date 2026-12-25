@@ -231,6 +231,34 @@ export function useSearch(seed: SearchDTO) {
     () => viewState.value === "loading" || viewState.value === "loading_more",
   );
 
+  const relativeSearchPath = computed<string>(() => {
+    const params = buildSearchParams({
+      query: committedQuery.value,
+      entityTypes: committedEntityTypes.value,
+      includeArchived: includeArchived.value,
+      limit: limit.value,
+      snippetLength: snippetLength.value,
+      cursor: "",
+    });
+    const qs = params.toString();
+    return `/search${qs ? `?${qs}` : ""}`;
+  });
+
+  const fullSearchURL = computed<string>(() => {
+    const rel = relativeSearchPath.value;
+    return typeof window !== "undefined" && window.location?.origin
+      ? `${window.location.origin}${rel}`
+      : rel;
+  });
+
+  const hasShareableLink = computed<boolean>(() =>
+    Boolean(
+      committedQuery.value ||
+        committedEntityTypes.value.length > 0 ||
+        includeArchived.value,
+    ),
+  );
+
   const statusMessage = computed<string>(() => {
     if (viewState.value === "loading") {
       return `Searching for "${committedQuery.value}"…`;
@@ -518,11 +546,34 @@ export function useSearch(seed: SearchDTO) {
       resetToInitial(true);
       return;
     }
-    const queryChanged = trimmed !== committedQuery.value;
     committedQuery.value = trimmed;
-    if (queryChanged) {
-      initialCursor.value = "";
+    initialCursor.value = "";
+    const params = buildSearchParams({
+      query: committedQuery.value,
+      entityTypes: committedEntityTypes.value,
+      includeArchived: includeArchived.value,
+      limit: limit.value,
+      snippetLength: snippetLength.value,
+      cursor: "",
+    });
+    const qs = params.toString();
+    const targetURL = `/search${qs ? `?${qs}` : ""}`;
+    if (targetURL !== currentRelativeURL()) {
+      writeHistoryState("pushState", targetURL, { pagesLoaded: 1, scrollY: 0 });
     }
+    void executeSearch({ append: false });
+  }
+
+  function setIncludeArchived(value: boolean) {
+    includeArchived.value = Boolean(value);
+    initialCursor.value = "";
+
+    const draftTrimmed = draftQuery.value.trim();
+    if (!draftTrimmed) {
+      resetToInitial(true);
+      return;
+    }
+    committedQuery.value = draftTrimmed;
     const params = buildSearchParams({
       query: committedQuery.value,
       entityTypes: committedEntityTypes.value,
@@ -634,6 +685,8 @@ export function useSearch(seed: SearchDTO) {
         pagesLoaded: Math.max(0, pagesLoaded.value),
         scrollY: window.scrollY,
       });
+    } else if (meta.scrollY > 0) {
+      void nextTick(() => window.scrollTo(0, meta.scrollY));
     }
     window.addEventListener("popstate", handlePopState);
   });
@@ -655,7 +708,11 @@ export function useSearch(seed: SearchDTO) {
     canLoadMore,
     appendError,
     statusMessage,
+    relativeSearchPath,
+    fullSearchURL,
+    hasShareableLink,
     submit,
+    setIncludeArchived,
     changeFilter,
     loadMore,
     retry,
