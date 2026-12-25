@@ -40,7 +40,7 @@ test("empty board and seeded board expose their state", async ({
   binary,
   page,
 }) => {
-  const isPreview = process.env.BOARD_TEST_RENDERER === "preview";
+  const isPreview = (process.env.BOARD_TEST_RENDERER ?? "preview") === "preview";
   await withBoard(binary, "empty", async (board) => {
     await page.goto(board.url);
     if (isPreview) {
@@ -123,7 +123,7 @@ test("empty board and seeded board expose their state", async ({
 
 for (const count of [100, 101] as const)
   test(`graph boundary ${count}`, async ({ binary, page }) => {
-    const isPreview = process.env.BOARD_TEST_RENDERER === "preview";
+    const isPreview = (process.env.BOARD_TEST_RENDERER ?? "preview") === "preview";
     await withBoard(binary, String(count) as "100" | "101", async (board) => {
       await page.goto(board.url);
       if (isPreview) {
@@ -147,7 +147,7 @@ test("ISSUE-418 direct search does not replay API request", async ({
   binary,
   page,
 }) => {
-  const isPreview = process.env.BOARD_TEST_RENDERER === "preview";
+  const isPreview = (process.env.BOARD_TEST_RENDERER ?? "preview") === "preview";
   const scope = isPreview ? page.locator("#board-app") : page;
   let requests = 0;
   await withBoard(binary, "seeded", async (board) => {
@@ -157,9 +157,6 @@ test("ISSUE-418 direct search does not replay API request", async ({
     await page.goto(`${board.url}/search?q=payment`);
     await expect(scope.locator("[data-board-search-results] li")).toHaveCount(2);
   });
-  if (!isPreview) {
-    test.fail(true, "ISSUE-418: direct search replays the server-rendered query");
-  }
   expect(requests).toBe(0);
 });
 
@@ -167,7 +164,7 @@ test("ISSUE-418 direct search leaves Searching status", async ({
   binary,
   page,
 }) => {
-  const isPreview = process.env.BOARD_TEST_RENDERER === "preview";
+  const isPreview = (process.env.BOARD_TEST_RENDERER ?? "preview") === "preview";
   const scope = isPreview ? page.locator("#board-app") : page;
   let status = "";
   await withBoard(binary, "seeded", async (board) => {
@@ -175,9 +172,6 @@ test("ISSUE-418 direct search leaves Searching status", async ({
     await expect(scope.locator("[data-board-search-results] li")).toHaveCount(2);
     status = await scope.locator("[data-board-search-status]").innerText();
   });
-  if (!isPreview) {
-    test.fail(true, "ISSUE-418: direct search remains in Searching status");
-  }
   expect(status).not.toContain("Searching");
   if (isPreview) {
     expect(status).toContain("2");
@@ -188,7 +182,7 @@ test("ISSUE-419 issue detail stays fresh after first SSE catch-up", async ({
   binary,
   page,
 }) => {
-  const isPreview = process.env.BOARD_TEST_RENDERER === "preview";
+  const isPreview = (process.env.BOARD_TEST_RENDERER ?? "preview") === "preview";
   if (isPreview) {
     await withBoard(binary, "seeded", async (board) => {
       const catchup = page.waitForResponse(
@@ -224,7 +218,6 @@ test("ISSUE-419 issue detail stays fresh after first SSE catch-up", async ({
     });
     stale = await page.locator("#board-refresh-status").isVisible();
   });
-  test.fail(true, "ISSUE-419: detail reports stale after SSE catch-up");
   expect(stale).toBe(false);
 });
 
@@ -255,7 +248,7 @@ test("performance baseline: five fresh contexts per fixture", async ({
     }).trim(),
     binaryBytes: (await stat(binary)).size,
   };
-  const isPreview = process.env.BOARD_TEST_RENDERER === "preview";
+  const isPreview = (process.env.BOARD_TEST_RENDERER ?? "preview") === "preview";
   const refreshPath = isPreview ? "/api/board" : "/";
   expect(metadata.npm, "Run the baseline using npm run test:e2e").toBeTruthy();
   for (const kind of ["empty", "seeded", "100", "101"] as const)

@@ -2703,7 +2703,7 @@ func TestBoardBootstrapInjectedRoutes(t *testing.T) {
 			if tc.page != "board" && !strings.Contains(string(envelope.Data), `\u003c/template\u003e`) {
 				t.Fatal("missing JSON HTML escaping")
 			}
-			if strings.Contains(body, "new EventSource(") || strings.Contains(body, "data-board-search-script") {
+			if strings.Contains(body, "__rhizomeBoardLiveClient") || strings.Contains(body, "data-board-search-script") {
 				t.Fatal("legacy script in preview")
 			}
 			head := httptest.NewRecorder()

@@ -295,6 +295,14 @@ type Worker = { binary: string };
 export const test = base.extend<{}, Worker>({
   binary: [
     async ({}, use) => {
+      const prebuilt = process.env.BOARD_TEST_BINARY;
+      if (prebuilt) {
+        await stat(prebuilt);
+        await use(prebuilt);
+        return;
+      }
+      const isPreview =
+        (process.env.BOARD_TEST_RENDERER ?? "preview") === "preview";
       const dir = await mkdtemp(path.join(tmpdir(), "rhizome-board-build-"));
       const binary = path.join(
         dir,
@@ -303,7 +311,14 @@ export const test = base.extend<{}, Worker>({
       try {
         const result = spawnSync(
           "go",
-          ["build", ...(process.env.BOARD_TEST_RENDERER === "preview" ? ["-tags=boardpreview"] : []), "-trimpath", "-o", binary, "."],
+          [
+            "build",
+            ...(isPreview ? ["-tags=boardpreview"] : []),
+            "-trimpath",
+            "-o",
+            binary,
+            ".",
+          ],
           {
             cwd: root,
             env: { ...process.env, CGO_ENABLED: "0" },

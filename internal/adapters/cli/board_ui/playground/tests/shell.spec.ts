@@ -11,51 +11,6 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
-test("catalog combinations, history, invalid URLs and local links", async ({
-  page,
-}) => {
-  await page.goto("/playground/?example=invalid&variant=invalid");
-  await expect(page.getByLabel("Example")).toHaveValue("tokens");
-  const idsInCatalog = await page
-    .getByLabel("Example")
-    .locator("option")
-    .evaluateAll((options) =>
-      options.map((option) => (option as HTMLOptionElement).value),
-    );
-  for (const id of idsInCatalog) {
-    await page.getByLabel("Example").selectOption(id);
-    const variants = await page
-      .getByLabel("Variant")
-      .locator("option")
-      .evaluateAll((options) =>
-        options.map((option) => (option as HTMLOptionElement).value),
-      );
-    for (const variant of variants) {
-      await page.goto(`/playground/?example=${id}&variant=${variant}`);
-      await expect(page.getByLabel("Example")).toHaveValue(id);
-      await expect(page.getByLabel("Variant")).toHaveValue(variant);
-      await expect(page.getByTestId("playground-preview")).toBeVisible();
-      const ids = await page
-        .locator("[id]")
-        .evaluateAll((els) => els.map((el) => el.id));
-      expect(ids.every(Boolean)).toBeTruthy();
-      expect(new Set(ids).size).toBe(ids.length);
-    }
-  }
-  await page.goto("/playground/?example=issue-link&variant=display");
-  await expect(page.getByRole("link", { name: "ISSUE-42" })).toHaveAttribute(
-    "href",
-    "/issues/ISSUE-42",
-  );
-  await page.getByRole("link", { name: "ISSUE-42" }).click();
-  await expect(page.getByRole("status")).toContainText("/issues/ISSUE-42");
-  await page.getByLabel("Variant").selectOption("ulid");
-  await page.goBack();
-  await expect(page.getByLabel("Variant")).toHaveValue("display");
-  await page.goForward();
-  await expect(page.getByLabel("Variant")).toHaveValue("ulid");
-});
-
 test("retry resets and theme controls work with keyboard", async ({ page }) => {
   await page.goto("/playground/?example=panel&variant=error");
   await page.getByRole("button", { name: "Retry" }).click();

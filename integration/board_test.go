@@ -1618,3 +1618,90 @@ func mustCreateBoardIssueWithTimeout(t *testing.T, session *mcp.ClientSession, a
 	}
 	return boardIssueRef{ID: issue.ID, DisplayID: issue.DisplayID}
 }
+
+// TestIntegrationBoardRejectsPlaygroundAndKeepsDistClean verifies that the
+// development-only Playground is excluded from served routes, HTML output,
+// offline snapshots, and shipped dist assets.
+func TestIntegrationBoardRejectsPlaygroundAndKeepsDistClean(t *testing.T) {
+	t.Parallel()
+	env := newIntegrationEnvironment(t)
+	session := env.connect(t)
+	issue := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Board playground exclusion check", "status": "ready",
+	})
+
+	server := launchIntegrationBoardServer(t, env, "127.0.0.1:0")
+	t.Cleanup(func() { stopIntegrationBoardServer(t, server) })
+	endpoint := strings.TrimSuffix(server.waitForEndpoint(t), "/")
+	client := &http.Client{Timeout: integrationTimeout}
+
+	for _, path := range []string{"/playground/", "/playground/index.html"} {
+		resp, err := client.Get(endpoint + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want %d", path, resp.StatusCode, http.StatusNotFound)
+		}
+	}
+
+	markers := []string{"playground-root", "/playground/", "playground/main.ts", "@vite/client"}
+	for _, route := range []string{"/", "/issues/" + issue.DisplayID, "/search?q=exclusion"} {
+		resp, err := client.Get(endpoint + route)
+		if err != nil {
+			t.Fatalf("GET %s: %v", route, err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("read %s: %v", route, readErr)
+		}
+		text := string(body)
+		for _, marker := range markers {
+			if strings.Contains(text, marker) {
+				t.Fatalf("GET %s unexpectedly contains %q", route, marker)
+			}
+		}
+	}
+
+	snapshotPath := filepath.Join(t.TempDir(), "snapshot.html")
+	runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--output", snapshotPath)
+	snapshotBytes, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+	for _, marker := range markers {
+		if strings.Contains(string(snapshotBytes), marker) {
+			t.Fatalf("offline snapshot unexpectedly contains %q", marker)
+		}
+	}
+
+	distDir := filepath.Join("..", "internal", "adapters", "cli", "board_ui", "dist")
+	entries, err := os.ReadDir(distDir)
+	if err != nil {
+		t.Fatalf("read dist dir %s: %v", distDir, err)
+	}
+	wantFiles := []string{"board.css", "board.js", "snapshot.css"}
+	if len(entries) != len(wantFiles) {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Fatalf("dist entries = %v, want %v", names, wantFiles)
+	}
+	for i, want := range wantFiles {
+		if entries[i].IsDir() || entries[i].Name() != want {
+			t.Fatalf("dist entry[%d] = %q (dir=%t), want file %q", i, entries[i].Name(), entries[i].IsDir(), want)
+		}
+		data, err := os.ReadFile(filepath.Join(distDir, want))
+		if err != nil {
+			t.Fatalf("read dist/%s: %v", want, err)
+		}
+		for _, marker := range markers {
+			if strings.Contains(string(data), marker) {
+				t.Fatalf("dist/%s unexpectedly contains %q", want, marker)
+			}
+		}
+	}
+}
