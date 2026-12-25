@@ -70,23 +70,63 @@ test("real board serves preview on overview, full graph on /#graph with single S
       /url\(#arrow-contains-/,
     );
 
-    // Zoom persists across live SSE update.
+    // Zoom, Mermaid disclosure (open and closed), and nonzero scroll persist
+    // across confirmed live SSE refreshes.
+    await page.setViewportSize({ width: 1280, height: 360 });
     await app.getByRole("button", { name: "Zoom in" }).click();
     await expect(app.locator(".zoom-readout")).toHaveText("125%");
+
+    const mermaidCard = app.locator(".mermaid-card");
+    await mermaidCard.locator("summary").click();
+    await expect(mermaidCard).toHaveAttribute("open", "");
+    await expect(mermaidCard.locator("pre")).toContainText("graph TD");
+
+    await page.evaluate(() => window.scrollTo(0, 120));
+    const scrollBeforeOpen = await page.evaluate(() => window.scrollY);
+    expect(scrollBeforeOpen).toBeGreaterThan(0);
+
     await fixture.call("update_issue", {
       issue_id: "ISSUE-2",
       expected_version: 1,
       changes: { title: "Hostile <script>window.__xss=1</script> title" },
     });
-    await app.locator(".graph-node-row").first().focus();
-    await expect
-      .poll(() => app.locator(".zoom-readout").innerText(), { timeout: 10_000 })
-      .toBe("125%");
-
-    // Verify hostile title escaped cleanly in SVG and Mermaid.
-    await app.locator(".mermaid-card summary").click();
-    await expect(app.locator(".mermaid-card pre")).toContainText("graph TD");
+    await expect(
+      app.locator('.graph-node-row[aria-label*="Hostile"]'),
+    ).toBeAttached({ timeout: 10_000 });
+    await expect(mermaidCard.locator("pre")).toContainText("graph TD");
+    await expect(mermaidCard.locator("pre")).not.toContainText("window.__xss");
+    await expect(app.locator(".zoom-readout")).toHaveText("125%");
+    await expect(mermaidCard).toHaveAttribute("open", "");
     expect(await page.evaluate(() => (window as any).__xss ?? null)).toBeNull();
+    const scrollAfterOpen = await page.evaluate(() => window.scrollY);
+    expect(scrollAfterOpen).toBeGreaterThan(0);
+    expect(Math.abs(scrollAfterOpen - scrollBeforeOpen)).toBeLessThanOrEqual(2);
+
+    // Close Mermaid disclosure and confirm closed state + nonzero scroll persist.
+    await mermaidCard.locator("summary").click();
+    await expect(mermaidCard).not.toHaveAttribute("open", /.*/);
+    await page.evaluate(() => window.scrollTo(0, 80));
+    const scrollBeforeClosed = await page.evaluate(() => window.scrollY);
+    expect(scrollBeforeClosed).toBeGreaterThan(0);
+
+    await fixture.call("update_issue", {
+      issue_id: "ISSUE-2",
+      expected_version: 2,
+      changes: { title: "Retained closed disclosure update" },
+    });
+    await expect(
+      app.locator(
+        '.graph-node-row[aria-label*="Retained closed disclosure update"]',
+      ),
+    ).toBeAttached({ timeout: 10_000 });
+    await expect(mermaidCard).not.toHaveAttribute("open", /.*/);
+    const scrollAfterClosed = await page.evaluate(() => window.scrollY);
+    expect(scrollAfterClosed).toBeGreaterThan(0);
+    expect(
+      Math.abs(scrollAfterClosed - scrollBeforeClosed),
+    ).toBeLessThanOrEqual(2);
+
+    await page.setViewportSize({ width: 1280, height: 720 });
     expect(sseRequests).toHaveLength(1);
 
     // Back hash navigation keeps single SSE subscription.

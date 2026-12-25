@@ -197,6 +197,17 @@ npm --prefix "$UI" ci
 npm --prefix "$UI" run build
 ```
 
+Install the Playwright Chromium binary once on a clean machine before running
+either browser suite (matching the CI `board-ui` job):
+
+```bash
+cd internal/adapters/cli/board_ui
+npx --no-install playwright install --with-deps chromium
+```
+
+On macOS and Windows, `npx --no-install playwright install chromium` is
+sufficient without Linux OS package dependencies.
+
 For isolated component work without Go or a project database, start the Vite
 Playground and open [http://127.0.0.1:4173/playground/](http://127.0.0.1:4173/playground/):
 
@@ -214,10 +225,87 @@ npm --prefix internal/adapters/cli/board_ui run test:playground
 
 ### Adding a typed Playground variant
 
-1. Add fixture data in `internal/adapters/cli/board_ui/playground/fixtures/<group>.ts` (for example, adding a `"paused"` status entry to `fixtures/overview.ts`).
-2. Add the variant name to that entry's `variants` array in `internal/adapters/cli/board_ui/playground/catalog.ts`.
-3. Handle the new variant in `internal/adapters/cli/board_ui/playground/examples/<Group>Example.vue`.
-4. Cover its expected rendering in `internal/adapters/cli/board_ui/playground/tests/<group>.spec.ts` (and `catalog.spec.ts` automatically enumerates every registered example/variant).
+For example, to add a typed `"review"` variant to the existing `search-hit`
+example:
+
+1. Add a fixture typed against `SearchHitItem` in
+   `internal/adapters/cli/board_ui/playground/fixtures/search.ts`:
+
+   ```ts
+   import type { SearchHitItem } from "../../src/components/SearchHit.vue";
+
+   export const searchHitFixtures: Record<string, SearchHitItem> = {
+     // ...existing variants...
+     review: {
+       entity_type: "review",
+       entity_id: "01REVIEW00000000000000001",
+       title: "Cutover review request",
+       snippet: "Pinned [implementation] target awaiting approval.",
+       score: 0.91,
+       issue_id: "01ISSUE000000000000000424",
+       issue_display_id: "ISSUE-424",
+     },
+   };
+   ```
+
+2. Register `"review"` under `search-hit` in
+   `internal/adapters/cli/board_ui/playground/catalog.ts`:
+
+   ```ts
+   {
+     id: "search-hit",
+     title: "Search hit",
+     example: SearchHit,
+     variants: [
+       "display",
+       "orphan",
+       "decision",
+       "reservation",
+       "highlights",
+       "malformed",
+       "hostile",
+       "long",
+       "review",
+     ],
+   },
+   ```
+
+3. Keep the typed SFC wrapper in
+   `internal/adapters/cli/board_ui/playground/examples/SearchHitExample.vue`
+   pointing at `searchHitFixtures` (the props type stays checked by `vue-tsc`
+   during `npm run build`):
+
+   ```vue
+   <script setup lang="ts">
+   import { computed } from "vue";
+   import SearchHit from "../../src/components/SearchHit.vue";
+   import { searchHitFixtures } from "../fixtures/search";
+
+   const props = defineProps<{ variant: string }>();
+   const hit = computed(
+     () => searchHitFixtures[props.variant] ?? searchHitFixtures.display!,
+   );
+   </script>
+
+   <template>
+     <ul class="example-list">
+       <SearchHit :hit="hit" />
+     </ul>
+   </template>
+   ```
+
+4. Assert the new variant in
+   `internal/adapters/cli/board_ui/playground/tests/search.spec.ts`
+   (`catalog.spec.ts` automatically enumerates every registered entry too):
+
+   ```ts
+   await page.goto("/playground/?example=search-hit&variant=review");
+   await expect(page.locator(".search-hit-type")).toHaveText("review");
+   await expect(page.getByRole("link", { name: "View ISSUE-424" })).toHaveAttribute(
+     "href",
+     "/issues/ISSUE-424",
+   );
+   ```
 
 ### When to use the real Go board
 
