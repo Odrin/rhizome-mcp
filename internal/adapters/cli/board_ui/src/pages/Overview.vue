@@ -9,6 +9,7 @@ import StatusCounts from "../components/StatusCounts.vue";
 import AttemptRow from "../components/AttemptRow.vue";
 import BlockerRow, { type IncomingBlocker } from "../components/BlockerRow.vue";
 import ReviewRow from "../components/ReviewRow.vue";
+import EntryPoints from "../components/EntryPoints.vue";
 import EmptyState from "../components/EmptyState.vue";
 import IssueLink from "../components/IssueLink.vue";
 import StatusLabel from "../components/StatusLabel.vue";
@@ -480,6 +481,8 @@ watch(
             </div>
           </div>
         </section>
+
+        <EntryPoints :graph="data.planning_graph" />
       </div>
       <section class="board-panel overview-preview">
         <h2 tabindex="-1">
