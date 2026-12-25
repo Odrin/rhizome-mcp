@@ -461,11 +461,18 @@ func TestIntegrationBoardServe(t *testing.T) {
 		t.Fatalf("board api status = %d, want %d", apiResponse.StatusCode, http.StatusOK)
 	}
 	var payload struct {
+		ProjectID    string `json:"project_id"`
 		GeneratedAt  string `json:"generated_at"`
 		StatusCounts []struct {
 			EffectiveStatus string `json:"effective_status"`
 			Count           int    `json:"count"`
 		} `json:"status_counts"`
+		ReviewRequests []struct {
+			ID              string `json:"id"`
+			TargetEventID   int64  `json:"target_event_id"`
+			TargetFreshness string `json:"target_freshness"`
+			ReviewClaimable bool   `json:"review_claimable"`
+		} `json:"review_requests"`
 	}
 	if err := json.Unmarshal(apiBody, &payload); err != nil {
 		t.Fatalf("decode board api response: %v\nbody: %s", err, apiBody)
@@ -475,6 +482,69 @@ func TestIntegrationBoardServe(t *testing.T) {
 	}
 	if payload.StatusCounts == nil {
 		t.Fatalf("board api payload missing status counts: %s", apiBody)
+	}
+
+	dbPath := mustProjectDatabasePath(t, env)
+	projectDB, err := sqlite.Open(context.Background(), dbPath, sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open project db for project_id check: %v", err)
+	}
+	var wantProjectID string
+	if err := projectDB.Read(context.Background(), func(ctx context.Context, query sqlite.Queryer) error {
+		return query.QueryRowContext(ctx, `SELECT id FROM projects LIMIT 1`).Scan(&wantProjectID)
+	}); err != nil {
+		_ = projectDB.Close(context.Background())
+		t.Fatalf("read projects.id: %v", err)
+	}
+	if closeErr := projectDB.Close(context.Background()); closeErr != nil {
+		t.Fatalf("close project db: %v", closeErr)
+	}
+	if payload.ProjectID != wantProjectID {
+		t.Fatalf("board api project_id = %q, want %q", payload.ProjectID, wantProjectID)
+	}
+
+	issueAPIRsp, err := client.Get(strings.TrimSuffix(endpoint, "/") + "/api/issues/" + openIssue.DisplayID)
+	if err != nil {
+		t.Fatalf("get issue detail api: %v", err)
+	}
+	issueAPIBody, err := io.ReadAll(issueAPIRsp.Body)
+	issueAPIRsp.Body.Close()
+	if err != nil {
+		t.Fatalf("read issue detail api body: %v", err)
+	}
+	if issueAPIRsp.StatusCode != http.StatusOK {
+		t.Fatalf("issue detail api status = %d, want %d", issueAPIRsp.StatusCode, http.StatusOK)
+	}
+	var detailPayload struct {
+		ProjectID     string `json:"project_id"`
+		PromptContext *struct {
+			IsClaimable     bool    `json:"is_claimable"`
+			IsBlocked       bool    `json:"is_blocked"`
+			ResumeAttemptID *string `json:"resume_attempt_id"`
+		} `json:"prompt_context"`
+	}
+	if err := json.Unmarshal(issueAPIBody, &detailPayload); err != nil {
+		t.Fatalf("decode issue detail api: %v\nbody: %s", err, issueAPIBody)
+	}
+	if detailPayload.ProjectID != wantProjectID {
+		t.Fatalf("issue detail project_id = %q, want %q", detailPayload.ProjectID, wantProjectID)
+	}
+	if detailPayload.PromptContext == nil || detailPayload.PromptContext.IsClaimable || detailPayload.PromptContext.IsBlocked || detailPayload.PromptContext.ResumeAttemptID != nil {
+		t.Fatalf("open issue prompt_context = %+v, want non-claimable unblocked nil resume", detailPayload.PromptContext)
+	}
+	detailETag := issueAPIRsp.Header.Get("ETag")
+	condReq, err := http.NewRequest(http.MethodGet, strings.TrimSuffix(endpoint, "/")+"/api/issues/"+openIssue.DisplayID, nil)
+	if err != nil {
+		t.Fatalf("construct conditional issue request: %v", err)
+	}
+	condReq.Header.Set("If-None-Match", detailETag)
+	condResp, err := client.Do(condReq)
+	if err != nil {
+		t.Fatalf("conditional issue request: %v", err)
+	}
+	condResp.Body.Close()
+	if condResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional issue detail status = %d, want 304", condResp.StatusCode)
 	}
 
 	postRequest, err := http.NewRequest(http.MethodPost, endpoint, nil)

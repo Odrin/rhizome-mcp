@@ -32,7 +32,25 @@ All routes are GET/HEAD only. Any other HTTP method returns 405 Method Not Allow
 - **`GET /api/issues/{id}`** — JSON issue detail (supports ETag / If-None-Match). The bare `/api/issues` path reaches the same handler but has no issue to resolve and returns 404.
 - Anything else — 404 Not Found
 
-Board CLI JSON and `/api/board` share a response shape. Review requests may include `"issue_display_id":"ISSUE-42"` and `"issue_title":"Example"` when known, including for issues outside the planning graph. `planning_graph.truncation_reason` is optional and, when known, is `"node_limit"` or `"entry_point_limit"`. Unknown values are omitted. `/api/search` results may include `"issue_display_id":"ISSUE-42"` alongside the existing `issue_id`; results without an owner, including stale indexed references to a missing issue, omit both. CLI, MCP, and served HTML search retain the indexed `issue_id` for stale references. The issue-detail API preserves its existing capitalized domain keys (such as `Issue`, `Graph`, and `Gates`) and adds a top-level `"effective_status":"ready"`, computed by the server. Internal lookup maps and live status bookkeeping are not serialized.
+Board CLI JSON and `/api/board` share a response shape. Both responses and `/api/issues/{id}` (along with their inline `<template id="board-bootstrap">` seeds) add a top-level `"project_id"` containing the canonical project ULID read directly from the `projects` table inside the same SQLite read snapshot; it is never derived from paths, URLs, browser storage, or session references.
+
+On `review_requests[]`, existing fields (`id`, `issue_id`, `issue_display_id`, `issue_title`, `status`, `target_issue_version`, `created_at`) are preserved and extended with:
+
+- **`target_event_id`** — the frozen review request's target event position (never the latest project event).
+- **`target_freshness`** — `"fresh"`, `"stale"`, or `"unknown"`, computed with the same event-aware SQLite staleness rules as `ListReviewRequests` (batched over retained requests with zero per-row reads; never inferred from version equality).
+- **`review_claimable`** — `true` only when the request is `open`, `target_freshness` is `"fresh"`, and the owning issue is claimable for review (unarchived `task`/`bug`, `status = 'review'`, no active lease, and zero unresolved blockers). Missing or unknown state degrades to `"unknown"` and `false`.
+
+`planning_graph.truncation_reason` is optional and, when known, is `"node_limit"` or `"entry_point_limit"`. Unknown values are omitted. `/api/search` results may include `"issue_display_id":"ISSUE-42"` alongside the existing `issue_id`; results without an owner, including stale indexed references to a missing issue, omit both. CLI, MCP, and served HTML search retain the indexed `issue_id` for stale references.
+
+The issue-detail API preserves its existing capitalized domain keys (such as `Issue`, `Graph`, `OpenReview`, and `Gates`) and adds:
+
+- **`effective_status`** — computed by the server (e.g. `"ready"`).
+- **`prompt_context`** — a read-only eligibility object `{is_claimable, is_blocked, review, resume_attempt_id}` computed inside the same SQLite read snapshot:
+  - `is_claimable` and `is_blocked` reflect the current issue projection with active leases and unresolved blockers at the snapshot clock.
+  - `review` is `null` or the owning issue's current open review request in the same snake_case shape as `review_requests[]`, loaded independently of the bounded 20-item activity slice.
+  - `resume_attempt_id` is non-null only when the issue is claimable `ready` work with no active lease, the latest ended attempt (treating un-swept expired active attempts as ended at `lease_expires_at`) has `kind = 'work'` and `status = 'interrupted'`, and at least one checkpoint note belongs to that exact attempt (checked by existence only).
+
+**Redaction and client decoding:** `prompt_context` and board review additions never include lease tokens, token hashes, comparison values, or checkpoint/attempt note bodies. All additive fields participate in both the board's semantic ETag and the issue-detail ETag bytes, so changes to project identity, freshness, claimability, frozen target event, or resumable attempt yield a new validator. Browser decoders validate canonical ULIDs and require positive safe integers for prompt target version/event fields; missing, older, malformed, or hostile prompt metadata degrades safely without breaking page rendering or enabling unsupported actions. The standalone offline HTML snapshot (`board --output`) is unchanged. Internal lookup maps and live status bookkeeping are not serialized.
 
 If the underlying board service is unavailable, all routes return 503 Service Unavailable with body `service unavailable` (omitting the body for `HEAD` requests).
 

@@ -297,8 +297,20 @@ func TestBoardSnapshotRepositoryGetBoardParityWithComposedServiceAndSingleConnec
 		t.Fatalf("snapshot BoardService.GetBoard() error = %v", err)
 	}
 
-	if !reflect.DeepEqual(snapshotResult, composedResult) {
-		t.Fatalf("snapshot GetBoard mismatch with composed GetBoard:\nsnapshot = %#v\ncomposed = %#v", snapshotResult, composedResult)
+	if snapshotResult.ProjectID != sqliteTestProjectID {
+		t.Fatalf("snapshot ProjectID = %q, want %q", snapshotResult.ProjectID, sqliteTestProjectID)
+	}
+	if len(snapshotResult.ReviewRequests) != 1 || snapshotResult.ReviewStates[snapshotResult.ReviewRequests[0].ID] != (domain.BoardReviewState{
+		TargetFreshness: domain.ReviewTargetFreshnessFresh,
+		ReviewClaimable: true,
+	}) {
+		t.Fatalf("snapshot ReviewStates = %#v, want fresh claimable review", snapshotResult.ReviewStates)
+	}
+	snapshotComparable := snapshotResult
+	snapshotComparable.ProjectID = ""
+	snapshotComparable.ReviewStates = nil
+	if !reflect.DeepEqual(snapshotComparable, composedResult) {
+		t.Fatalf("snapshot GetBoard mismatch with composed GetBoard:\nsnapshot = %#v\ncomposed = %#v", snapshotComparable, composedResult)
 	}
 	if len(snapshotResult.AttemptGates) != 2 {
 		t.Fatalf("len(AttemptGates) = %d, want 2", len(snapshotResult.AttemptGates))
@@ -331,8 +343,11 @@ func TestBoardSnapshotRepositoryGetBoardParityWithComposedServiceAndSingleConnec
 	if err != nil {
 		t.Fatalf("GetBoard(MaxOpenConns=1) error = %v", err)
 	}
-	if !reflect.DeepEqual(singleConnResult, composedResult) {
-		t.Fatalf("single-conn GetBoard mismatch: got %#v, want %#v", singleConnResult, composedResult)
+	singleConnComparable := singleConnResult
+	singleConnComparable.ProjectID = ""
+	singleConnComparable.ReviewStates = nil
+	if !reflect.DeepEqual(singleConnComparable, composedResult) {
+		t.Fatalf("single-conn GetBoard mismatch: got %#v, want %#v", singleConnComparable, composedResult)
 	}
 }
 
@@ -616,8 +631,24 @@ func TestBoardSnapshotRepositoryGetIssueDetailParityAndArchivedSupport(t *testin
 		if err != nil {
 			t.Fatalf("snapshot GetIssueDetail(%s) error = %v", id, err)
 		}
-		if !reflect.DeepEqual(snapshot, composed) {
-			t.Fatalf("snapshot GetIssueDetail(%s) mismatch:\nsnapshot = %#v\ncomposed = %#v", id, snapshot, composed)
+		if snapshot.ProjectID != sqliteTestProjectID {
+			t.Fatalf("snapshot GetIssueDetail(%s) ProjectID = %q, want %q", id, snapshot.ProjectID, sqliteTestProjectID)
+		}
+		if snapshot.PromptContext == nil {
+			t.Fatalf("snapshot GetIssueDetail(%s) PromptContext = nil, want populated", id)
+		}
+		if id == target.ID || id == target.DisplayID {
+			if snapshot.PromptContext.IsClaimable || !snapshot.PromptContext.IsBlocked || snapshot.PromptContext.Review == nil || snapshot.PromptContext.Review.ReviewClaimable {
+				t.Fatalf("snapshot GetIssueDetail(%s) PromptContext = %#v, want blocked+leased non-claimable with review", id, snapshot.PromptContext)
+			}
+		} else if snapshot.PromptContext.IsClaimable || snapshot.PromptContext.Review != nil || snapshot.PromptContext.ResumeAttemptID != nil {
+			t.Fatalf("archived snapshot GetIssueDetail(%s) PromptContext = %#v, want non-claimable nil review/resume", id, snapshot.PromptContext)
+		}
+		snapshotComparable := snapshot
+		snapshotComparable.ProjectID = ""
+		snapshotComparable.PromptContext = nil
+		if !reflect.DeepEqual(snapshotComparable, composed) {
+			t.Fatalf("snapshot GetIssueDetail(%s) mismatch:\nsnapshot = %#v\ncomposed = %#v", id, snapshotComparable, composed)
 		}
 	}
 

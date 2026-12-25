@@ -8,7 +8,40 @@ type GraphDTO = Row & {
   summary: Row & { node_count: number; edge_count: number; entry_point_count: number; blocking_node_count: number };
   truncated: boolean;
 };
+export type ReviewTargetFreshness = 'fresh' | 'stale' | 'unknown';
+export type BoardReviewDTO = Row & {
+  id: string;
+  issue_id: string;
+  issue_display_id?: string;
+  issue_title?: string;
+  status: string;
+  target_issue_version: number;
+  target_event_id?: number;
+  target_freshness?: ReviewTargetFreshness;
+  review_claimable?: boolean;
+  created_at: string;
+};
+export type PromptReviewDTO = {
+  id: string;
+  issue_id: string;
+  issue_display_id?: string;
+  issue_title?: string;
+  status: string;
+  target_issue_version: number;
+  target_event_id: number;
+  target_freshness: ReviewTargetFreshness;
+  review_claimable: boolean;
+  created_at?: string;
+};
+export type PromptContextDTO = {
+  is_claimable: boolean;
+  is_blocked: boolean;
+  review: PromptReviewDTO | null;
+  resume_attempt_id: string | null;
+};
+
 export type BoardDTO = RecordValue & {
+  project_id?: string;
   generated_at: string;
   status_counts: (Row & { effective_status: string; count: number })[];
   active_attempts: (Row & {
@@ -24,15 +57,15 @@ export type BoardDTO = RecordValue & {
     kind: string; display_value: string;
   })[];
   blocked_issues: Row[];
-  review_requests: (Row & {
-    id: string; issue_id: string; status: string; target_issue_version: number; created_at: string;
-  })[];
+  review_requests: BoardReviewDTO[];
   planning_graph: GraphDTO & { retained_node_count: number };
   truncation: Row & {
     blocked_issues: boolean; active_attempts: boolean; active_reservations: boolean; review_requests: boolean;
   };
 };
 export type IssueDTO = RecordValue & {
+  project_id?: string;
+  prompt_context?: PromptContextDTO;
   Issue: Row & { ID: string; DisplayID: string; Title: string; Labels: Row[] };
   RootIssueProjection: Row | null;
   Graph: GraphDTO & { warnings: string[] };
@@ -229,8 +262,73 @@ function activity(value: unknown): void {
     list(evidence, 'ArtifactIDs', string);
   }
 }
+const CANONICAL_ULID_RE = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+
+export function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+function isPlainObject(value: unknown): value is Row {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+function optionalCanonicalULID(value: unknown): string | undefined {
+  return typeof value === 'string' && CANONICAL_ULID_RE.test(value) ? value : undefined;
+}
+function parseFreshness(value: unknown): ReviewTargetFreshness {
+  if (value === 'fresh' || value === 'stale' || value === 'unknown') return value;
+  return 'unknown';
+}
+function decodePromptContext(value: unknown, expectedIssueId: string): PromptContextDTO | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const knownEligibility = typeof value.is_claimable === 'boolean' && typeof value.is_blocked === 'boolean';
+  const isBlocked = value.is_blocked === true;
+  const isClaimable = knownEligibility ? ((value.is_claimable as boolean) && !isBlocked) : false;
+  let decodedReview: PromptReviewDTO | null = null;
+  if (isPlainObject(value.review)) {
+    const r = value.review;
+    if (
+      typeof r.id === 'string' && r.id.trim() !== '' &&
+      r.issue_id === expectedIssueId &&
+      typeof r.status === 'string' && r.status.trim() !== '' &&
+      isPositiveSafeInteger(r.target_issue_version) &&
+      isPositiveSafeInteger(r.target_event_id)
+    ) {
+      const targetFreshness = parseFreshness(r.target_freshness);
+      const reviewClaimable =
+        r.review_claimable === true &&
+        r.status === 'open' &&
+        targetFreshness === 'fresh' &&
+        isClaimable;
+      decodedReview = {
+        id: r.id,
+        issue_id: r.issue_id,
+        ...(typeof r.issue_display_id === 'string' && r.issue_display_id.trim() !== '' ? { issue_display_id: r.issue_display_id } : {}),
+        ...(typeof r.issue_title === 'string' ? { issue_title: r.issue_title } : {}),
+        status: r.status,
+        target_issue_version: r.target_issue_version,
+        target_event_id: r.target_event_id,
+        target_freshness: targetFreshness,
+        review_claimable: reviewClaimable,
+        ...(typeof r.created_at === 'string' ? { created_at: r.created_at } : {}),
+      };
+    }
+  }
+  const resumeAttemptId = isClaimable && !isBlocked ? (optionalCanonicalULID(value.resume_attempt_id) ?? null) : null;
+  return {
+    is_claimable: isClaimable,
+    is_blocked: isBlocked,
+    review: decodedReview,
+    resume_attempt_id: resumeAttemptId,
+  };
+}
+
 export function decodeBoard(value: unknown): BoardDTO {
   const row = object(structuredClone(value));
+  const projectId = optionalCanonicalULID(row.project_id);
+  if (projectId !== undefined) {
+    row.project_id = projectId;
+  } else {
+    delete row.project_id;
+  }
   string(row.generated_at);
   list(row, 'status_counts', value => {
     const item = object(value);
@@ -263,6 +361,19 @@ export function decodeBoard(value: unknown): BoardDTO {
     fields(item, 'status created_at', string);
     fields(item, 'target_issue_version', number);
     nullable(item, 'issue_display_id issue_title', true);
+    if (isPositiveSafeInteger(item.target_event_id)) {
+      item.target_event_id = item.target_event_id;
+    } else {
+      delete item.target_event_id;
+    }
+    const targetFreshness = parseFreshness(item.target_freshness);
+    item.target_freshness = targetFreshness;
+    item.review_claimable =
+      item.review_claimable === true &&
+      item.status === 'open' &&
+      targetFreshness === 'fresh' &&
+      isPositiveSafeInteger(item.target_issue_version) &&
+      isPositiveSafeInteger(item.target_event_id);
   });
   row.planning_graph = graph(row.planning_graph, false);
   fields(object(row.truncation), 'blocked_issues active_attempts active_reservations review_requests', boolean);
@@ -270,7 +381,19 @@ export function decodeBoard(value: unknown): BoardDTO {
 }
 export function decodeIssue(value: unknown): IssueDTO {
   const row = object(structuredClone(value));
-  issue(row.Issue);
+  const projectId = optionalCanonicalULID(row.project_id);
+  if (projectId !== undefined) {
+    row.project_id = projectId;
+  } else {
+    delete row.project_id;
+  }
+  const issueRow = issue(row.Issue);
+  const promptContext = decodePromptContext(row.prompt_context, string(issueRow.ID));
+  if (promptContext !== undefined) {
+    row.prompt_context = promptContext;
+  } else {
+    delete row.prompt_context;
+  }
   optionalObject(row, 'RootIssueProjection', value => { issue(value, true); });
   row.Graph = graph(row.Graph, true);
   const history = object(row.Activity);

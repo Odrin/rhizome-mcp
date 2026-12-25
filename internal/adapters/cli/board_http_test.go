@@ -2778,15 +2778,48 @@ func TestBoardBootstrapExport(t *testing.T) {
 		t.Skip("browser fixture export not requested")
 	}
 	hostile := `inert </template><script>sentinel</script> & text`
-	issue := domain.Issue{ID: "issue-1", DisplayID: "ISSUE-1", Title: hostile, Status: domain.StatusReady}
-	projection := domain.IssueProjection{Issue: issue}
+	projectID := "01ARZ3NDEKTSV4RRFFQ69G5FA0"
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	reviewID := "01ARZ3NDEKTSV4RRFFQ69G5FA2"
+	targetID := "01ARZ3NDEKTSV4RRFFQ69G5FA3"
+	resumeID := "01ARZ3NDEKTSV4RRFFQ69G5FA4"
+	now := time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC)
+	issue := domain.Issue{ID: issueID, DisplayID: "ISSUE-1", Title: hostile, Status: domain.StatusReview, Version: 2}
+	projection := domain.IssueProjection{Issue: issue, EffectiveStatus: domain.EffectiveStatusReview, IsClaimable: true}
+	req := domain.ReviewRequest{
+		ID: reviewID, IssueID: issueID, TargetID: targetID, Status: domain.ReviewRequestStatusOpen,
+		TargetIssueVersion: 2, TargetEventID: 12, Version: 1, CreatedAt: now,
+	}
 	board := boardResultFixture()
+	board.ProjectID = projectID
 	board.PlanningGraph.Nodes = []domain.IssueProjection{projection}
 	board.BlockedIssues = []domain.IssueProjection{projection}
-	board.ActiveAttempts = []domain.ActiveAttemptSummary{{AttemptID: "attempt-1", IssueID: "issue-1", IssueDisplayID: "ISSUE-1", IssueTitle: hostile}}
-	board.ActiveReservations = []domain.Reservation{{ID: "reservation-1", IssueID: "issue-1", AttemptID: "attempt-1", DisplayValue: "src"}}
-	detail := domain.IssueDetail{Issue: issue, Graph: domain.GraphResult{Nodes: []domain.IssueProjection{projection}}, Reservations: []domain.ReservationSummary{{ID: "reservation-1", IssueID: "issue-1", AttemptID: "attempt-1", DisplayValue: "src"}}}
-	service := &stubBoardService{board: board, detail: detail, searchPage: domain.SearchPage{Results: []domain.SearchResult{{EntityType: domain.SearchEntityTypeIssue, EntityID: "issue-1", Title: hostile, Snippet: hostile}}}}
+	board.ActiveAttempts = []domain.ActiveAttemptSummary{{AttemptID: resumeID, IssueID: issueID, IssueDisplayID: "ISSUE-1", IssueTitle: hostile}}
+	board.ActiveReservations = []domain.Reservation{{ID: "reservation-1", IssueID: issueID, AttemptID: resumeID, DisplayValue: "src"}}
+	board.ReviewRequests = []domain.ReviewRequest{req}
+	board.ReviewStates = map[string]domain.BoardReviewState{
+		reviewID: {TargetFreshness: domain.ReviewTargetFreshnessFresh, ReviewClaimable: true},
+	}
+	detail := domain.IssueDetail{
+		ProjectID: projectID,
+		PromptContext: &domain.IssuePromptContext{
+			IsClaimable: true,
+			IsBlocked:   false,
+			Review: &domain.IssuePromptReview{
+				Request:         req,
+				IssueDisplayID:  "ISSUE-1",
+				IssueTitle:      hostile,
+				TargetFreshness: domain.ReviewTargetFreshnessFresh,
+				ReviewClaimable: true,
+			},
+			ResumeAttemptID: &resumeID,
+		},
+		Issue:        issue,
+		OpenReview:   &req,
+		Graph:        domain.GraphResult{Nodes: []domain.IssueProjection{projection}},
+		Reservations: []domain.ReservationSummary{{ID: "reservation-1", IssueID: issueID, AttemptID: resumeID, DisplayValue: "src"}},
+	}
+	service := &stubBoardService{board: board, detail: detail, searchPage: domain.SearchPage{Results: []domain.SearchResult{{EntityType: domain.SearchEntityTypeIssue, EntityID: issueID, Title: hostile, Snippet: hostile}}}}
 	handler := NewBoardHTTPHandler(service)
 	for name, route := range map[string]string{"board": "/", "issue": "/issues/ISSUE-1", "search": "/search?q=sentinel"} {
 		rec := httptest.NewRecorder()
@@ -2796,6 +2829,215 @@ func TestBoardBootstrapExport(t *testing.T) {
 		}
 		if err := os.WriteFile(filepath.Join(dir, name+".html"), rec.Body.Bytes(), 0600); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestBoardPromptContractETagAndRedaction(t *testing.T) {
+	projectID := "01ARZ3NDEKTSV4RRFFQ69G5FA0"
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	reviewID := "01ARZ3NDEKTSV4RRFFQ69G5FA2"
+	targetID := "01ARZ3NDEKTSV4RRFFQ69G5FA3"
+	resumeID := "01ARZ3NDEKTSV4RRFFQ69G5FA4"
+	now := time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC)
+
+	makeFixtures := func() (domain.BoardResult, domain.IssueDetail) {
+		req := domain.ReviewRequest{
+			ID: reviewID, IssueID: issueID, TargetID: targetID, Status: domain.ReviewRequestStatusOpen,
+			TargetIssueVersion: 3, TargetEventID: 17, Version: 1, CreatedAt: now,
+		}
+		board := boardResultFixture()
+		board.ProjectID = projectID
+		board.IssueDisplayIDs = map[string]string{issueID: "ISSUE-7"}
+		board.IssueTitles = map[string]string{issueID: "Prompt contract"}
+		board.ReviewRequests = []domain.ReviewRequest{req}
+		board.ReviewStates = map[string]domain.BoardReviewState{
+			reviewID: {TargetFreshness: domain.ReviewTargetFreshnessFresh, ReviewClaimable: true},
+		}
+		detail := domain.IssueDetail{
+			ProjectID: projectID,
+			Issue:     domain.Issue{ID: issueID, DisplayID: "ISSUE-7", Title: "Prompt contract", Status: domain.StatusReview, Version: 3},
+			OpenReview: &req,
+			PromptContext: &domain.IssuePromptContext{
+				IsClaimable: true,
+				IsBlocked:   false,
+				Review: &domain.IssuePromptReview{
+					Request:         req,
+					IssueDisplayID:  "ISSUE-7",
+					IssueTitle:      "Prompt contract",
+					TargetFreshness: domain.ReviewTargetFreshnessFresh,
+					ReviewClaimable: true,
+				},
+				ResumeAttemptID: &resumeID,
+			},
+		}
+		return board, detail
+	}
+
+	board, detail := makeFixtures()
+	service := &stubBoardService{board: board, detail: detail}
+	handler := NewBoardHTTPHandler(service)
+
+	extractSeed := func(t *testing.T, body string) map[string]any {
+		t.Helper()
+		const startTag = `<template id="board-bootstrap">`
+		const endTag = `</template>`
+		start := strings.Index(body, startTag)
+		if start < 0 {
+			t.Fatalf("missing bootstrap template in HTML")
+		}
+		rest := body[start+len(startTag):]
+		end := strings.Index(rest, endTag)
+		if end < 0 {
+			t.Fatalf("unterminated bootstrap template")
+		}
+		var env struct {
+			Data map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(html.UnescapeString(rest[:end])), &env); err != nil {
+			t.Fatalf("decode bootstrap seed: %v", err)
+		}
+		return env.Data
+	}
+
+	// Board seed vs API, GET vs HEAD, 304 when unchanged.
+	pageRec := httptest.NewRecorder()
+	handler.ServeHTTP(pageRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	apiRec := httptest.NewRecorder()
+	handler.ServeHTTP(apiRec, httptest.NewRequest(http.MethodGet, "/api/board", nil))
+	headRec := httptest.NewRecorder()
+	handler.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, "/api/board", nil))
+	if pageRec.Code != 200 || apiRec.Code != 200 || headRec.Code != 200 {
+		t.Fatalf("unexpected status codes: page=%d api=%d head=%d", pageRec.Code, apiRec.Code, headRec.Code)
+	}
+	if headRec.Body.Len() != 0 || headRec.Header().Get("Content-Length") != apiRec.Header().Get("Content-Length") {
+		t.Fatalf("HEAD /api/board mismatch: len=%d CL=%s vs GET CL=%s", headRec.Body.Len(), headRec.Header().Get("Content-Length"), apiRec.Header().Get("Content-Length"))
+	}
+	etag := apiRec.Header().Get("ETag")
+	if etag == "" || etag != pageRec.Header().Get("ETag") || etag != headRec.Header().Get("ETag") {
+		t.Fatalf("board ETag mismatch: api=%q page=%q head=%q", etag, pageRec.Header().Get("ETag"), headRec.Header().Get("ETag"))
+	}
+	notModReq := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	notModReq.Header.Set("If-None-Match", etag)
+	notModRec := httptest.NewRecorder()
+	handler.ServeHTTP(notModRec, notModReq)
+	if notModRec.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET /api/board status = %d, want 304", notModRec.Code)
+	}
+	var apiBoard map[string]any
+	if err := json.Unmarshal(apiRec.Body.Bytes(), &apiBoard); err != nil {
+		t.Fatal(err)
+	}
+	seedBoard := extractSeed(t, pageRec.Body.String())
+	if !reflect.DeepEqual(seedBoard, apiBoard) {
+		t.Fatalf("board seed != /api/board:\nseed=%#v\napi=%#v", seedBoard, apiBoard)
+	}
+	if apiBoard["project_id"] != projectID {
+		t.Fatalf("board project_id = %#v, want %q", apiBoard["project_id"], projectID)
+	}
+	for _, forbidden := range []string{"lease_token", "lease_token_hash", "comparison_value", "checkpoint_content"} {
+		if strings.Contains(apiRec.Body.String(), forbidden) {
+			t.Fatalf("/api/board leaked forbidden field %q", forbidden)
+		}
+	}
+
+	// Board ETag changes when project_id, freshness, claimability, or target_event_id changes.
+	mutatedETag := func(mutate func(*domain.BoardResult)) string {
+		b, _ := makeFixtures()
+		mutate(&b)
+		return semanticBoardETag(b)
+	}
+	for name, mutate := range map[string]func(*domain.BoardResult){
+		"project_id":       func(b *domain.BoardResult) { b.ProjectID = "01ARZ3NDEKTSV4RRFFQ69G5FA9" },
+		"target_freshness": func(b *domain.BoardResult) { b.ReviewStates[reviewID] = domain.BoardReviewState{TargetFreshness: domain.ReviewTargetFreshnessStale, ReviewClaimable: false} },
+		"review_claimable": func(b *domain.BoardResult) { b.ReviewStates[reviewID] = domain.BoardReviewState{TargetFreshness: domain.ReviewTargetFreshnessFresh, ReviewClaimable: false} },
+		"target_event_id":  func(b *domain.BoardResult) { b.ReviewRequests[0].TargetEventID = 99 },
+	} {
+		if got := mutatedETag(mutate); got == etag {
+			t.Fatalf("semanticBoardETag unchanged after mutating %s", name)
+		}
+	}
+
+	// Missing review state defaults to unknown and false.
+	missingStateBoard, _ := makeFixtures()
+	missingStateBoard.ReviewStates = nil
+	missingDTO := boardResponseFromDomain(missingStateBoard)
+	if missingDTO.ReviewRequests[0].TargetFreshness != "unknown" || missingDTO.ReviewRequests[0].ReviewClaimable {
+		t.Fatalf("missing ReviewStates produced %+v, want unknown/false", missingDTO.ReviewRequests[0])
+	}
+
+	// Issue detail seed vs API, GET vs HEAD, 304, legacy PascalCase OpenReview preserved.
+	detailPageRec := httptest.NewRecorder()
+	handler.ServeHTTP(detailPageRec, httptest.NewRequest(http.MethodGet, "/issues/ISSUE-7", nil))
+	detailAPIRec := httptest.NewRecorder()
+	handler.ServeHTTP(detailAPIRec, httptest.NewRequest(http.MethodGet, "/api/issues/ISSUE-7", nil))
+	detailHeadRec := httptest.NewRecorder()
+	handler.ServeHTTP(detailHeadRec, httptest.NewRequest(http.MethodHead, "/api/issues/ISSUE-7", nil))
+	if detailPageRec.Code != 200 || detailAPIRec.Code != 200 || detailHeadRec.Code != 200 {
+		t.Fatalf("detail status codes: page=%d api=%d head=%d", detailPageRec.Code, detailAPIRec.Code, detailHeadRec.Code)
+	}
+	if detailHeadRec.Body.Len() != 0 || detailHeadRec.Header().Get("Content-Length") != detailAPIRec.Header().Get("Content-Length") {
+		t.Fatalf("HEAD /api/issues/ISSUE-7 mismatch")
+	}
+	detailETag := detailAPIRec.Header().Get("ETag")
+	detailCondReq := httptest.NewRequest(http.MethodGet, "/api/issues/ISSUE-7", nil)
+	detailCondReq.Header.Set("If-None-Match", detailETag)
+	detailCondRec := httptest.NewRecorder()
+	handler.ServeHTTP(detailCondRec, detailCondReq)
+	if detailCondRec.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET /api/issues/ISSUE-7 status = %d, want 304", detailCondRec.Code)
+	}
+	var apiDetail map[string]any
+	if err := json.Unmarshal(detailAPIRec.Body.Bytes(), &apiDetail); err != nil {
+		t.Fatal(err)
+	}
+	seedDetail := extractSeed(t, detailPageRec.Body.String())
+	if !reflect.DeepEqual(seedDetail, apiDetail) {
+		t.Fatalf("detail seed != /api/issues/ISSUE-7")
+	}
+	if apiDetail["project_id"] != projectID || apiDetail["OpenReview"] == nil || apiDetail["prompt_context"] == nil {
+		t.Fatalf("detail missing expected fields: %#v", apiDetail)
+	}
+	pc := apiDetail["prompt_context"].(map[string]any)
+	rev := pc["review"].(map[string]any)
+	if rev["target_event_id"] != float64(17) || rev["target_freshness"] != "fresh" || rev["review_claimable"] != true || pc["resume_attempt_id"] != resumeID {
+		t.Fatalf("unexpected prompt_context: %#v", pc)
+	}
+	for _, forbidden := range []string{"lease_token", "lease_token_hash", "comparison_value", "checkpoint_content"} {
+		if strings.Contains(detailAPIRec.Body.String(), forbidden) {
+			t.Fatalf("/api/issues/ISSUE-7 leaked forbidden field %q", forbidden)
+		}
+	}
+
+	// Detail ETag changes when prompt context fields mutate individually.
+	for name, mutate := range map[string]func(*domain.IssueDetail){
+		"project_id":        func(d *domain.IssueDetail) { d.ProjectID = "01ARZ3NDEKTSV4RRFFQ69G5FA9" },
+		"is_claimable":      func(d *domain.IssueDetail) { d.PromptContext.IsClaimable = false },
+		"is_blocked":        func(d *domain.IssueDetail) { d.PromptContext.IsBlocked = true },
+		"target_freshness":  func(d *domain.IssueDetail) { d.PromptContext.Review.TargetFreshness = domain.ReviewTargetFreshnessStale },
+		"review_claimable":  func(d *domain.IssueDetail) { d.PromptContext.Review.ReviewClaimable = false },
+		"target_event_id":   func(d *domain.IssueDetail) { d.PromptContext.Review.Request.TargetEventID = 42 },
+		"resume_attempt_id": func(d *domain.IssueDetail) { d.PromptContext.ResumeAttemptID = nil },
+	} {
+		_, d := makeFixtures()
+		mutate(&d)
+		_, nextETag, err := issueDetailJSON(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nextETag == detailETag {
+			t.Fatalf("issueDetailJSON ETag unchanged after mutating %s", name)
+		}
+	}
+
+	// Offline static HTML export remains unchanged (no scripts, no prompt_context, no bootstrap seed).
+	staticHTML, err := renderBoardHTML(board)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"<script", "board-bootstrap", "prompt_context"} {
+		if strings.Contains(staticHTML, forbidden) {
+			t.Fatalf("offline static board HTML unexpectedly contains %q", forbidden)
 		}
 	}
 }

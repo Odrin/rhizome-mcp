@@ -564,6 +564,7 @@ func searchResponseFromDomain(page domain.SearchPage) SearchResponse {
 // BoardResponse is a stable CLI projection of the board's aggregate status
 // summary.
 type BoardResponse struct {
+	ProjectID          string               `json:"project_id,omitempty"`
 	GeneratedAt        time.Time            `json:"generated_at"`
 	StatusCounts       []BoardStatusCount   `json:"status_counts"`
 	ActiveAttempts     []BoardActiveAttempt `json:"active_attempts"`
@@ -657,7 +658,33 @@ type BoardReviewRequest struct {
 	IssueID            string    `json:"issue_id"`
 	Status             string    `json:"status"`
 	TargetIssueVersion int64     `json:"target_issue_version"`
+	TargetEventID      int64     `json:"target_event_id"`
+	TargetFreshness    string    `json:"target_freshness"`
+	ReviewClaimable    bool      `json:"review_claimable"`
 	CreatedAt          time.Time `json:"created_at"`
+}
+
+func boardReviewRequestFromDomain(item domain.ReviewRequest, displayID, title string, state domain.BoardReviewState, hasState bool) BoardReviewRequest {
+	freshness := domain.ReviewTargetFreshnessUnknown
+	claimable := false
+	if hasState && state.TargetFreshness.Valid() {
+		freshness = state.TargetFreshness
+		claimable = state.ReviewClaimable &&
+			item.Status == domain.ReviewRequestStatusOpen &&
+			freshness == domain.ReviewTargetFreshnessFresh
+	}
+	return BoardReviewRequest{
+		ID:                 item.ID,
+		IssueID:            item.IssueID,
+		IssueDisplayID:     displayID,
+		IssueTitle:         title,
+		Status:             string(item.Status),
+		TargetIssueVersion: item.TargetIssueVersion,
+		TargetEventID:      item.TargetEventID,
+		TargetFreshness:    string(freshness),
+		ReviewClaimable:    claimable,
+		CreatedAt:          item.CreatedAt.UTC(),
+	}
 }
 
 // BoardGraph is a stable CLI projection of the board's planning graph.
@@ -708,16 +735,15 @@ func boardResponseFromDomain(result domain.BoardResult) BoardResponse {
 	}
 	reviews := make([]BoardReviewRequest, len(result.ReviewRequests))
 	for index, item := range result.ReviewRequests {
-		reviews[index] = BoardReviewRequest{
-			ID: item.ID, IssueID: item.IssueID, IssueDisplayID: issueDisplayIDs[item.IssueID], IssueTitle: result.IssueTitles[item.IssueID], Status: string(item.Status),
-			TargetIssueVersion: item.TargetIssueVersion, CreatedAt: item.CreatedAt.UTC(),
-		}
+		state, hasState := result.ReviewStates[item.ID]
+		reviews[index] = boardReviewRequestFromDomain(item, issueDisplayIDs[item.IssueID], result.IssueTitles[item.IssueID], state, hasState)
 	}
 	nodes := make([]IssueSummary, len(result.PlanningGraph.Nodes))
 	for index, item := range result.PlanningGraph.Nodes {
 		nodes[index] = issueFromDomainProjection(item)
 	}
 	return BoardResponse{
+		ProjectID:          result.ProjectID,
 		GeneratedAt:        result.GeneratedAt.UTC(),
 		StatusCounts:       counts,
 		ActiveAttempts:     attempts,

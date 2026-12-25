@@ -104,3 +104,123 @@ test('shipped binary serves Vue bootstrap shell on all routes', async ({ binary,
     await fixture.close();
   }
 });
+
+test('decodes additive prompt metadata safely across old, partial, hostile, and unsafe values', async ({ page, html }) => {
+  await page.setContent(html.board!);
+  const result = await page.evaluate((pages) => {
+    const api = (window as any).RhizomeBoard;
+    const seed = (text: string) => {
+      const doc = new DOMParser().parseFromString(text, 'text/html');
+      return JSON.parse((doc.querySelector('#board-bootstrap') as HTMLTemplateElement).content.textContent!);
+    };
+    const board = seed(pages.board!);
+    const issue = seed(pages.issue!);
+    const okBoard = api.decodeBootstrap(board).data;
+    const okIssue = api.decodeBootstrap(issue).data;
+
+    // 1. Valid Go-exported fields round trip intact.
+    if (okBoard.project_id !== '01ARZ3NDEKTSV4RRFFQ69G5FA0') return 'bad-board-project-id';
+    if (okBoard.review_requests[0].target_event_id !== 12) return 'bad-board-event-id';
+    if (okBoard.review_requests[0].target_freshness !== 'fresh') return 'bad-board-freshness';
+    if (okBoard.review_requests[0].review_claimable !== true) return 'bad-board-claimable';
+    if (okIssue.project_id !== '01ARZ3NDEKTSV4RRFFQ69G5FA0') return 'bad-issue-project-id';
+    if (okIssue.prompt_context?.review?.target_event_id !== 12) return 'bad-issue-review';
+    if (okIssue.prompt_context?.resume_attempt_id !== '01ARZ3NDEKTSV4RRFFQ69G5FA4') return 'bad-resume-id';
+
+    // 2. Old payloads without additive fields still decode safely.
+    const oldBoard = structuredClone(board);
+    delete oldBoard.data.project_id;
+    delete oldBoard.data.review_requests[0].target_event_id;
+    delete oldBoard.data.review_requests[0].target_freshness;
+    delete oldBoard.data.review_requests[0].review_claimable;
+    const decodedOldBoard = api.decodeBootstrap(oldBoard).data;
+    if (decodedOldBoard.project_id !== undefined) return 'old-board-project-id';
+    if (decodedOldBoard.review_requests[0].target_freshness !== 'unknown') return 'old-board-freshness';
+    if (decodedOldBoard.review_requests[0].review_claimable !== false) return 'old-board-claimable';
+
+    const oldIssue = structuredClone(issue);
+    delete oldIssue.data.project_id;
+    delete oldIssue.data.prompt_context;
+    const decodedOldIssue = api.decodeBootstrap(oldIssue).data;
+    if (decodedOldIssue.project_id !== undefined || decodedOldIssue.prompt_context !== undefined) return 'old-issue';
+
+    // 3. Hostile / malformed metadata degrades without throwing.
+    const hostileBoard = structuredClone(board);
+    hostileBoard.data.project_id = '/tmp/proj';
+    hostileBoard.data.review_requests[0].target_freshness = '<img src=x>';
+    hostileBoard.data.review_requests[0].review_claimable = 'yes';
+    const decodedHostileBoard = api.decodeBootstrap(hostileBoard).data;
+    if (decodedHostileBoard.project_id !== undefined) return 'hostile-board-proj';
+    if (decodedHostileBoard.review_requests[0].target_freshness !== 'unknown') return 'hostile-board-fresh';
+    if (decodedHostileBoard.review_requests[0].review_claimable !== false) return 'hostile-board-claim';
+
+    const hostileIssue = structuredClone(issue);
+    hostileIssue.data.project_id = '<script>x</script>';
+    hostileIssue.data.prompt_context.review.issue_id = '01ARZ3NDEKTSV4RRFFQ69G5FA9';
+    hostileIssue.data.prompt_context.resume_attempt_id = 'not-a-ulid';
+    const decodedHostileIssue = api.decodeBootstrap(hostileIssue).data;
+    if (decodedHostileIssue.project_id !== undefined) return 'hostile-issue-proj';
+    if (decodedHostileIssue.prompt_context?.review !== null) return 'hostile-issue-mismatch';
+    if (decodedHostileIssue.prompt_context?.resume_attempt_id !== null) return 'hostile-issue-resume';
+
+    // 4. Malformed prompt_context object degrades safely.
+    const badPC = structuredClone(issue);
+    badPC.data.prompt_context = 'bad';
+    if (api.decodeBootstrap(badPC).data.prompt_context !== undefined) return 'bad-pc-string';
+
+    // 5. Partial eligibility disables work and preserves is_blocked=true.
+    const partialPC = structuredClone(issue);
+    partialPC.data.prompt_context.is_blocked = true;
+    partialPC.data.prompt_context.is_claimable = 'maybe';
+    const decodedPartial = api.decodeBootstrap(partialPC).data;
+    if (decodedPartial.prompt_context?.is_blocked !== true || decodedPartial.prompt_context?.is_claimable !== false || decodedPartial.prompt_context?.resume_attempt_id !== null) {
+      return 'partial-pc';
+    }
+
+    // 6. Unsafe numeric values disable prompt actions.
+    for (const unsafe of [0, -1, 1.5, 9007199254740992]) {
+      const b = structuredClone(board);
+      b.data.review_requests[0].target_event_id = unsafe;
+      const db = api.decodeBootstrap(b).data;
+      if (db.review_requests[0].review_claimable !== false || db.review_requests[0].target_event_id !== undefined) return `unsafe-board-ev-${unsafe}`;
+
+      const bv = structuredClone(board);
+      bv.data.review_requests[0].target_issue_version = unsafe;
+      if (api.decodeBootstrap(bv).data.review_requests[0].review_claimable !== false) return `unsafe-board-ver-${unsafe}`;
+
+      const i1 = structuredClone(issue);
+      i1.data.prompt_context.review.target_event_id = unsafe;
+      if (api.decodeBootstrap(i1).data.prompt_context?.review !== null) return `unsafe-issue-ev-${unsafe}`;
+
+      const i2 = structuredClone(issue);
+      i2.data.prompt_context.review.target_issue_version = unsafe;
+      if (api.decodeBootstrap(i2).data.prompt_context?.review !== null) return `unsafe-issue-ver-${unsafe}`;
+    }
+
+    return 'ok';
+  }, html);
+  expect(result).toBe('ok');
+});
+
+test('shipped routes make no extra page requests for prompt metadata', async ({ binary, page }) => {
+  const fixture = await BoardFixture.create(binary, 'seeded');
+  try {
+    for (const route of ['/', '/issues/ISSUE-2']) {
+      const requests: string[] = [];
+      const listener = (req: { url: () => string }) => {
+        const u = new URL(req.url());
+        requests.push(u.pathname);
+      };
+      page.on('request', listener);
+      await page.goto(fixture.url + route);
+      await expect(page.locator('main[data-board-main]')).toBeVisible();
+      page.off('request', listener);
+      const apiPath = route === '/' ? '/api/board' : '/api/issues/ISSUE-2';
+      const allowed = new Set([route, apiPath, '/api/events', '/favicon.ico']);
+      expect(requests.filter(p => !allowed.has(p))).toEqual([]);
+      expect(requests.filter(p => p === apiPath).length).toBeLessThanOrEqual(1);
+    }
+  } finally {
+    await fixture.close();
+  }
+});

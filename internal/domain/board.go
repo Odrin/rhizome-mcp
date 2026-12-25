@@ -60,6 +60,33 @@ type AttemptGateProgress struct {
 	Gates          WorkContextGateSummary `json:"gates"`
 }
 
+// ReviewTargetFreshness describes whether a frozen review target still matches
+// the reviewed issue's current state.
+type ReviewTargetFreshness string
+
+const (
+	ReviewTargetFreshnessFresh   ReviewTargetFreshness = "fresh"
+	ReviewTargetFreshnessStale   ReviewTargetFreshness = "stale"
+	ReviewTargetFreshnessUnknown ReviewTargetFreshness = "unknown"
+)
+
+// Valid reports whether f is a supported review target freshness value.
+func (f ReviewTargetFreshness) Valid() bool {
+	switch f {
+	case ReviewTargetFreshnessFresh, ReviewTargetFreshnessStale, ReviewTargetFreshnessUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// BoardReviewState holds computed freshness and claimability for one review
+// request projected on the board.
+type BoardReviewState struct {
+	TargetFreshness ReviewTargetFreshness `json:"target_freshness"`
+	ReviewClaimable bool                  `json:"review_claimable"`
+}
+
 // BoardResult is the bounded read-only project status board aggregate: issue
 // counts by effective status, currently leased attempts, active resource
 // reservations, blocked issues, open review requests, and the planning
@@ -75,17 +102,19 @@ type AttemptGateProgress struct {
 // MaxBoardCollectionLimit. Each flag means "first MaxBoardCollectionLimit
 // shown; more exist", not a total.
 type BoardResult struct {
-	GeneratedAt        time.Time              `json:"generated_at"`
-	StatusCounts       []EffectiveStatusCount `json:"status_counts"`
-	ActiveAttempts     []ActiveAttemptSummary `json:"active_attempts"`
-	AttemptGates       []AttemptGateProgress  `json:"attempt_gates"`
-	ActiveReservations []Reservation          `json:"active_reservations"`
-	BlockedIssues      []IssueProjection      `json:"blocked_issues"`
-	ReviewRequests     []ReviewRequest        `json:"review_requests"`
-	PlanningGraph      GraphResult            `json:"planning_graph"`
-	Truncation         BoardTruncation        `json:"truncation"`
-	IssueDisplayIDs    map[string]string      `json:"-"`
-	IssueTitles        map[string]string      `json:"-"`
+	ProjectID          string                      `json:"project_id,omitempty"`
+	GeneratedAt        time.Time                   `json:"generated_at"`
+	StatusCounts       []EffectiveStatusCount      `json:"status_counts"`
+	ActiveAttempts     []ActiveAttemptSummary      `json:"active_attempts"`
+	AttemptGates       []AttemptGateProgress       `json:"attempt_gates"`
+	ActiveReservations []Reservation               `json:"active_reservations"`
+	BlockedIssues      []IssueProjection           `json:"blocked_issues"`
+	ReviewRequests     []ReviewRequest             `json:"review_requests"`
+	ReviewStates       map[string]BoardReviewState `json:"review_states,omitempty"`
+	PlanningGraph      GraphResult                 `json:"planning_graph"`
+	Truncation         BoardTruncation             `json:"truncation"`
+	IssueDisplayIDs    map[string]string           `json:"-"`
+	IssueTitles        map[string]string           `json:"-"`
 }
 
 // FilterReservationsByActiveAttempts drops any reservation whose owning

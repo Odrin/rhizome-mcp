@@ -389,7 +389,14 @@ func TestIssueDetailServiceWithSnapshotLoaderDelegatesToSingleSnapshot(t *testin
 	localNow := time.Date(2026, 8, 25, 13, 0, 0, 0, time.FixedZone("UTC+2", 2*3600))
 	expectedNow := localNow.UTC()
 
+	resumeID := "01ARZ3NDEKTSV4RRFFQ69G5FB2"
 	want := domain.IssueDetail{
+		ProjectID: "01ARZ3NDEKTSV4RRFFQ69G5FB0",
+		PromptContext: &domain.IssuePromptContext{
+			IsClaimable:     true,
+			IsBlocked:       false,
+			ResumeAttemptID: &resumeID,
+		},
 		Issue: domain.Issue{ID: "01ARZ3NDEKTSV4RRFFQ69G5FB1", SequenceNo: 42, Title: "Archived detail", Status: domain.StatusDone},
 	}
 	loader := &stubIssueDetailSnapshotLoader{detail: want}
