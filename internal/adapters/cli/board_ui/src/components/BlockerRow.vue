@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import IssueLink from "./IssueLink.vue";
+import StatusLabel from "./StatusLabel.vue";
 
 export interface IncomingBlocker {
   id: string;
@@ -16,6 +17,7 @@ const props = defineProps<{
   blockedReason?: string | null;
   unresolvedBlockerCount: number;
   incomingBlockers?: readonly IncomingBlocker[];
+  graphTruncated?: boolean;
 }>();
 
 const manualReason = computed(() => {
@@ -23,23 +25,67 @@ const manualReason = computed(() => {
     typeof props.blockedReason === "string" ? props.blockedReason.trim() : "";
   return value || null;
 });
+
+const unresolvedCount = computed(() =>
+  Number.isFinite(props.unresolvedBlockerCount) &&
+  props.unresolvedBlockerCount > 0
+    ? Math.floor(props.unresolvedBlockerCount)
+    : 0,
+);
+
+const visibleBlockers = computed(() => {
+  const seen = new Set<string>();
+  const list: IncomingBlocker[] = [];
+  for (const src of props.incomingBlockers ?? []) {
+    if (!src.id || seen.has(src.id)) continue;
+    seen.add(src.id);
+    list.push(src);
+  }
+  return list;
+});
+
+const missingBlockerCount = computed(() =>
+  Math.max(0, unresolvedCount.value - visibleBlockers.value.length),
+);
+
+function dependencyNoun(count: number): string {
+  return count === 1 ? "unresolved dependency" : "unresolved dependencies";
+}
+
+const partialHint = computed(() => {
+  if (missingBlockerCount.value === 0) return null;
+  const noun = dependencyNoun(missingBlockerCount.value);
+  const verb = missingBlockerCount.value === 1 ? "is" : "are";
+  if (visibleBlockers.value.length > 0) {
+    return props.graphTruncated
+      ? `Partial graph snapshot: ${missingBlockerCount.value} additional ${noun} ${verb} outside the retained planning graph.`
+      : `Partial graph data: ${missingBlockerCount.value} additional ${noun} ${verb} not in this snapshot.`;
+  }
+  return props.graphTruncated
+    ? `Partial graph snapshot: ${missingBlockerCount.value} ${noun} ${verb} outside the retained planning graph.`
+    : `Partial graph data: ${missingBlockerCount.value} ${noun} ${verb} not in this snapshot.`;
+});
 </script>
 
 <template>
-  <li class="blocker-row" :data-issue-id="id">
+  <li
+    class="blocker-row"
+    :data-issue-id="id"
+    :data-effective-status="effectiveStatus"
+  >
     <div class="blocker-header">
       <IssueLink :display-id="displayId" :id="id" />
-
       <span class="blocker-title">{{ title }}</span>
+      <StatusLabel :status="effectiveStatus" class="blocker-status" />
     </div>
     <div class="blocker-reasons">
       <p v-if="manualReason" class="reason-manual">
         {{ manualReason }}
       </p>
-      <p v-if="unresolvedBlockerCount > 0" class="reason-dep">
+      <p v-if="unresolvedCount > 0" class="reason-dep">
         Blocked by&#32;
-        <template v-if="incomingBlockers?.length">
-          <template v-for="(src, idx) in incomingBlockers" :key="src.id">
+        <template v-if="visibleBlockers.length">
+          <template v-for="(src, idx) in visibleBlockers" :key="src.id">
             <template v-if="idx > 0">, </template>
             <IssueLink :display-id="src.displayId" :id="src.id" /><template
               v-if="src.title"
@@ -47,21 +93,26 @@ const manualReason = computed(() => {
               · {{ src.title }}</template
             >
           </template>
+          <template v-if="missingBlockerCount > 0"
+            >, plus {{ missingBlockerCount }} more
+            {{ dependencyNoun(missingBlockerCount) }}</template
+          >
         </template>
         <template v-else
-          >{{ unresolvedBlockerCount }} unresolved dependencies</template
+          >{{ unresolvedCount }}
+          {{ dependencyNoun(unresolvedCount) }}</template
         >
       </p>
-      <p
-        v-if="!manualReason && unresolvedBlockerCount === 0"
-        class="reason-none"
-      >
+      <p v-if="partialHint" class="reason-partial">
+        {{ partialHint }}
+      </p>
+      <p v-if="!manualReason && unresolvedCount === 0" class="reason-none">
         Marked blocked without an explicit reason or visible dependency count.
       </p>
     </div>
     <div class="blocker-tags">
       <span v-if="manualReason" class="tag blocked">Manual</span
-      ><span v-if="unresolvedBlockerCount" class="tag ready">Dependency</span
+      ><span v-if="unresolvedCount > 0" class="tag ready">Dependency</span
       ><slot name="actions" />
     </div>
   </li>
@@ -82,10 +133,18 @@ const manualReason = computed(() => {
 }
 .blocker-header {
   grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2) var(--s3);
+}
+.blocker-status {
+  font: var(--small);
 }
 .blocker-tags {
   align-self: center;
   display: flex;
+  flex-wrap: wrap;
   gap: var(--s2);
   justify-content: flex-end;
 }
@@ -101,12 +160,6 @@ const manualReason = computed(() => {
 }
 .tag.ready {
   color: var(--ready);
-}
-.blocker-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--s2) var(--s3);
 }
 .blocker-title {
   color: var(--ink);
@@ -126,7 +179,18 @@ const manualReason = computed(() => {
 .reason-dep {
   color: var(--ink);
 }
+.reason-partial {
+  color: var(--muted);
+}
 .reason-none {
   color: var(--muted);
+}
+@media (max-width: 600px) {
+  .blocker-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .blocker-tags {
+    justify-content: flex-start;
+  }
 }
 </style>

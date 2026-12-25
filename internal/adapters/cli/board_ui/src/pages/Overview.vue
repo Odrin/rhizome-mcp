@@ -88,23 +88,51 @@ const indexed = computed(() => {
     }
   }
 
-  const nodeLabelById = new Map<string, string>();
-  const nodeTitleById = new Map<string, string>();
+  const nodeMetaById = new Map<
+    string,
+    {
+      displayId: string;
+      title: string;
+      sequenceNo: number;
+      isResolved: boolean;
+    }
+  >();
   for (const node of props.data.planning_graph.nodes) {
     const id = String(node.id ?? "");
+    if (!id) continue;
     const displayId =
       typeof node.display_id === "string" && node.display_id.trim()
         ? node.display_id.trim()
         : id;
-    if (id) {
-      nodeLabelById.set(id, displayId);
-      nodeTitleById.set(id, String(node.title ?? ""));
-    }
+    const title = typeof node.title === "string" ? node.title : "";
+    const sequenceNo =
+      typeof node.sequence_no === "number" && Number.isFinite(node.sequence_no)
+        ? node.sequence_no
+        : Number.POSITIVE_INFINITY;
+    const isResolved =
+      node.status === "done" ||
+      node.status === "cancelled" ||
+      node.effective_status === "done" ||
+      node.effective_status === "cancelled" ||
+      (node.archived_at !== null && node.archived_at !== undefined);
+    nodeMetaById.set(id, { displayId, title, sequenceNo, isResolved });
   }
 
   const incomingBlockersByIssue = new Map<string, IncomingBlocker[]>();
+  const seenSourcesByIssue = new Map<string, Set<string>>();
   for (const edge of props.data.planning_graph.edges) {
     if (edge.type !== "blocks") continue;
+    if (edge.source_issue_id === edge.target_issue_id) continue;
+    const meta = nodeMetaById.get(edge.source_issue_id);
+    if (meta?.isResolved) continue;
+    let seen = seenSourcesByIssue.get(edge.target_issue_id);
+    if (!seen) {
+      seen = new Set<string>();
+      seenSourcesByIssue.set(edge.target_issue_id, seen);
+    }
+    if (seen.has(edge.source_issue_id)) continue;
+    seen.add(edge.source_issue_id);
+
     let list = incomingBlockersByIssue.get(edge.target_issue_id);
     if (!list) {
       list = [];
@@ -112,9 +140,18 @@ const indexed = computed(() => {
     }
     list.push({
       id: edge.source_issue_id,
-      displayId:
-        nodeLabelById.get(edge.source_issue_id) ?? edge.source_issue_id,
-      title: nodeTitleById.get(edge.source_issue_id),
+      displayId: meta?.displayId ?? edge.source_issue_id,
+      title: meta?.title || undefined,
+    });
+  }
+  for (const list of incomingBlockersByIssue.values()) {
+    list.sort((a, b) => {
+      const seqA = nodeMetaById.get(a.id)?.sequenceNo ?? Number.POSITIVE_INFINITY;
+      const seqB = nodeMetaById.get(b.id)?.sequenceNo ?? Number.POSITIVE_INFINITY;
+      if (seqA !== seqB) return seqA - seqB;
+      const byDisplay = a.displayId.localeCompare(b.displayId);
+      if (byDisplay !== 0) return byDisplay;
+      return a.id.localeCompare(b.id);
     });
   }
 
@@ -357,6 +394,7 @@ watch(
                 :incoming-blockers="
                   indexed.incomingBlockersByIssue.get(String(issue.id)) ?? []
                 "
+                :graph-truncated="data.planning_graph.truncated"
               />
             </ul>
             <div
