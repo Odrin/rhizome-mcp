@@ -11,6 +11,7 @@ import {
 import GraphCanvas from "../components/GraphCanvas.vue";
 import StatusCounts from "../components/StatusCounts.vue";
 import AttemptRow from "../components/AttemptRow.vue";
+import ResourceLookup from "../components/ResourceLookup.vue";
 import SessionSummary from "../components/SessionSummary.vue";
 import BlockerRow, { type IncomingBlocker } from "../components/BlockerRow.vue";
 import ReviewRow from "../components/ReviewRow.vue";
@@ -388,6 +389,29 @@ watch(
                 noun="active reservations"
               />
             </div>
+          </div>
+        </section>
+
+        <section class="board-panel">
+          <h2 tabindex="-1">
+            Resource lookup
+            <small>{{
+              countLabel(
+                data.active_reservations.length,
+                data.truncation.active_reservations,
+              )
+            }}</small
+            ><slot name="header-actions" panel="resources" />
+          </h2>
+          <div class="board-panel-body">
+            <ResourceLookup
+              :reservations="data.active_reservations"
+              :attempts="data.active_attempts"
+              :now-ms="leaseClock.calibratedNowMs.value"
+              :connection-status="status"
+              :reservations-truncated="data.truncation.active_reservations"
+              :attempts-truncated="data.truncation.active_attempts"
+            />
           </div>
         </section>
 
