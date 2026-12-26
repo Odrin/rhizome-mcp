@@ -34,6 +34,21 @@ test("status counts open filtered issue registry including done/cancelled with d
     await app.locator('[data-status="done"] a').click();
     await expect(page).toHaveURL(/\/#issues\?effective_status=done$/);
     await expect(app.locator("[data-registry-list] .registry-row")).toHaveCount(1);
+    const selectStyles = await app.locator(".registry-filters select").evaluateAll((els) =>
+      els.map((el) => {
+        const cs = getComputedStyle(el);
+        return { appearance: cs.appearance, paddingRight: Number.parseFloat(cs.paddingRight) };
+      }),
+    );
+    expect(selectStyles.length).toBeGreaterThan(0);
+    for (const style of selectStyles) {
+      expect(style.appearance).toBe("none");
+      expect(style.paddingRight).toBeGreaterThanOrEqual(24);
+    }
+    const listPanelBorderTop = await app
+      .locator("[data-registry-list]")
+      .evaluate((el) => getComputedStyle(el.closest(".board-panel-body")!).borderTopWidth);
+    expect(listPanelBorderTop).toBe("0px");
     await expect(app.locator("[data-registry-list]")).toContainText("ISSUE-2");
     await expect(app.locator("[data-registry-list]")).not.toContainText("ISSUE-4");
 

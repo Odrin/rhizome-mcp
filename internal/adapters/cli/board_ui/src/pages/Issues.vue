@@ -566,15 +566,18 @@ onUnmounted(() => {
 .filter-field select,
 .filter-field input[type="text"] {
   min-height: 32px;
-  padding: 4px 8px;
+  padding: 4px 10px;
   border: 1px solid var(--line);
   border-radius: var(--control);
-  background: var(--canvas);
+  background-color: var(--canvas);
   color: var(--ink);
   font: var(--small);
   min-width: 0;
   width: 100%;
   box-sizing: border-box;
+}
+.filter-field select {
+  padding-right: 30px;
 }
 .filter-labels {
   grid-column: span 2;

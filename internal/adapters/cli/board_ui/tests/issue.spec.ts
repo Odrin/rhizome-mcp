@@ -17,6 +17,13 @@ test("seeded ISSUE-2 opens without false stale, updates only its JSON resource, 
     await page.goto(`${fixture.url}/issues/ISSUE-2`);
     await expect(app.getByRole("heading", { name: "Add payment provider abstraction" })).toBeVisible();
     await expect(app.locator(".connection")).toHaveText("Live");
+    await expect(
+      app.locator('nav[aria-label="Main navigation"] a[aria-current="page"]'),
+    ).toHaveCount(0);
+    const panelHeadingBorder = await app
+      .locator(".activity-panel > h2")
+      .evaluate((el) => getComputedStyle(el).borderBottomWidth);
+    expect(panelHeadingBorder).toBe("0px");
     const activityPanel = app.locator(".activity-panel");
     const activityRows = activityPanel.locator(".activity-row");
     await expect(activityRows).not.toHaveCount(0);
@@ -153,6 +160,48 @@ test("back-to-search marker appears only for matching same-tab search navigation
     await back.click();
     await expect(page).toHaveURL(/\/search\?q=payment/);
     await expect(app.locator("[data-board-search-results] li")).toHaveCount(2);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("issue detail separates prose headings from borders and preceding lists", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "empty");
+  const app = page.locator("#board-app");
+  try {
+    await fixture.call("create_issue", {
+      type: "task",
+      title: "Prose spacing check",
+      description: "Overview line\n\n- Bullet one",
+      acceptance_criteria: "All checks pass",
+      status: "ready",
+    });
+    await page.goto(`${fixture.url}/issues/ISSUE-1`);
+    await expect(app.getByRole("heading", { name: "Description" })).toBeVisible();
+    await expect(
+      app.locator('nav[aria-label="Main navigation"] a[aria-current="page"]'),
+    ).toHaveCount(0);
+
+    const headings = await app.locator(".prose h2").evaluateAll((els) =>
+      els.map((el) => {
+        const cs = getComputedStyle(el);
+        return {
+          text: el.textContent?.trim(),
+          marginTop: Number.parseFloat(cs.marginTop),
+          marginBottom: Number.parseFloat(cs.marginBottom),
+          borderBottomWidth: cs.borderBottomWidth,
+        };
+      }),
+    );
+    expect(headings).toHaveLength(2);
+    expect(headings[0]!.marginBottom).toBeGreaterThanOrEqual(12);
+    expect(headings[0]!.borderBottomWidth).toBe("1px");
+    expect(headings[1]!.marginTop).toBeGreaterThanOrEqual(20);
+    expect(headings[1]!.marginBottom).toBeGreaterThanOrEqual(12);
+    expect(headings[1]!.borderBottomWidth).toBe("1px");
   } finally {
     await fixture.close();
   }

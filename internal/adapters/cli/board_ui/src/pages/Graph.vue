@@ -402,6 +402,10 @@ const lastSyncUTC = computed(() =>
   padding: var(--s4) var(--s5);
   cursor: pointer;
   font-weight: 600;
+  color: var(--ink);
+}
+.mermaid-card summary:hover {
+  color: var(--accent);
 }
 .mermaid-card pre {
   margin: 0;

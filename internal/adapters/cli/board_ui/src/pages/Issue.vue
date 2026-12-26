@@ -718,12 +718,19 @@ function setExpanded(key: string, event: Event) {
 }
 .prose h2 {
   padding: 0 0 var(--s2);
+  margin: 0 0 var(--s3);
+  border-bottom: 1px solid var(--line);
 }
-.prose p + h2 {
+.prose > :not(h2) + h2 {
   margin-top: var(--s6);
 }
 .prose ul {
+  margin: var(--s2) 0 0;
   padding-left: var(--s5);
+}
+.prose p + p,
+.prose ul + p {
+  margin-top: var(--s3);
 }
 .dependency-list {
   list-style: none;

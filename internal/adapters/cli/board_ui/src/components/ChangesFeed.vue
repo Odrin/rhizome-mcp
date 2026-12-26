@@ -556,10 +556,13 @@ onUnmounted(() => {
   padding: 4px 10px;
   border: 1px solid var(--line);
   border-radius: var(--control);
-  background: var(--panel);
+  background-color: var(--panel);
   color: var(--ink);
   font: var(--small);
   font-weight: 500;
+}
+.changes-select {
+  padding-right: 30px;
 }
 .changes-btn {
   cursor: pointer;

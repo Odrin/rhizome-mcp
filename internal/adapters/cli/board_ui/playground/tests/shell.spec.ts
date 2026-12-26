@@ -153,13 +153,16 @@ test("examples show their prescribed states and active navigation", async ({
     ["overview", "Overview"],
     ["search", "Search"],
     ["graph", "Graph"],
-    ["issue", "Overview"],
   ]) {
     await page.goto(`/playground/?example=shell&variant=${variant}`);
     await expect(
       page.getByRole("link", { name: link, exact: true }),
     ).toHaveAttribute("aria-current", "page");
   }
+  await page.goto("/playground/?example=shell&variant=issue");
+  await expect(
+    page.locator('nav[aria-label="Main navigation"] a[aria-current="page"]'),
+  ).toHaveCount(0);
   await page.getByRole("link", { name: "Overview", exact: true }).focus();
   expect(
     await page

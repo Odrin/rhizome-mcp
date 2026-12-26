@@ -680,7 +680,7 @@ watch(
   min-width: 0;
 }
 .overview-preview {
-  align-self: stretch;
+  align-self: start;
 }
 .preview-body {
   padding: 0;

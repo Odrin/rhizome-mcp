@@ -37,11 +37,13 @@ onUnmounted(() => window.removeEventListener("hashchange", sync));
 const active = computed(() =>
   props.page === "search"
     ? "search"
-    : props.page === "board" && isIssuesHash(hash.value)
-      ? "issues"
-      : props.page === "board" && isGraphHash(hash.value)
-        ? "graph"
-        : "overview",
+    : props.page === "issue"
+      ? "issue"
+      : props.page === "board" && isIssuesHash(hash.value)
+        ? "issues"
+        : props.page === "board" && isGraphHash(hash.value)
+          ? "graph"
+          : "overview",
 );
 </script>
 <template>

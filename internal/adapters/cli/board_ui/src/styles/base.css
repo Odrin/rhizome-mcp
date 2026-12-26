@@ -16,6 +16,33 @@ body:has(> #board-app:not([hidden])) {
 .themes * {
   box-sizing: border-box;
 }
+/* Reset Go fallback board.css rules inside the mounted Vue application. */
+.rhizome-board h2 {
+  margin: 0;
+  border-bottom: 0;
+  padding: 0;
+}
+.rhizome-board details summary {
+  margin-top: 0;
+}
+.rhizome-board footer {
+  margin-top: 0;
+}
+.rhizome-board select {
+  appearance: none;
+  -webkit-appearance: none;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position:
+    calc(100% - 15px) 50%,
+    calc(100% - 10px) 50%;
+  background-size:
+    5px 5px,
+    5px 5px;
+  background-repeat: no-repeat;
+  cursor: pointer;
+}
 .rhizome-board a {
   color: var(--accent);
   text-decoration: none;
@@ -169,6 +196,9 @@ body:has(> #board-app:not([hidden])) {
   border-top: 1px solid var(--line);
   padding: var(--s4) var(--s5);
   overflow-wrap: anywhere;
+}
+.board-panel > .board-panel-body:first-child {
+  border-top: 0;
 }
 .status-label {
   display: inline-flex;
