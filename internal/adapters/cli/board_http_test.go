@@ -3242,3 +3242,209 @@ func TestBoardIssueListAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestBoardHTTPReviewFreshnessLifecycle(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	source := clock.NewFakeClock(now)
+	dbPath := filepath.Join(t.TempDir(), "board-review-freshness.db")
+	db, err := sqlite.Open(ctx, dbPath, sqlite.Options{})
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close(ctx) })
+	if _, err := migrations.Migrate(ctx, db, source); err != nil {
+		t.Fatalf("migrations.Migrate: %v", err)
+	}
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO projects(id, next_issue_number, created_at, updated_at) VALUES (?, 1, ?, ?)`,
+			"01ARZ3NDEKTSV4RRFFQ69G5FAV", sqlite.FormatStorageTime(now), sqlite.FormatStorageTime(now))
+		return err
+	}); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+
+	generator, err := ids.NewGenerator(source, rand.Reader)
+	if err != nil {
+		t.Fatalf("ids.NewGenerator: %v", err)
+	}
+	issueRepo, err := sqlite.NewIssueRepository(db)
+	if err != nil {
+		t.Fatalf("NewIssueRepository: %v", err)
+	}
+	commentRepo, err := sqlite.NewCommentRepository(db)
+	if err != nil {
+		t.Fatalf("NewCommentRepository: %v", err)
+	}
+	reviewRepo, err := sqlite.NewReviewRepository(db)
+	if err != nil {
+		t.Fatalf("NewReviewRepository: %v", err)
+	}
+	snapshotRepo, err := sqlite.NewBoardSnapshotRepository(db)
+	if err != nil {
+		t.Fatalf("NewBoardSnapshotRepository: %v", err)
+	}
+
+	issueService, err := application.NewIssueService(issueRepo, source, generator)
+	if err != nil {
+		t.Fatalf("NewIssueService: %v", err)
+	}
+	commentService, err := application.NewCommentService(commentRepo, source, generator)
+	if err != nil {
+		t.Fatalf("NewCommentService: %v", err)
+	}
+	reviewService, err := application.NewReviewService(reviewRepo, issueRepo, source, generator)
+	if err != nil {
+		t.Fatalf("NewReviewService: %v", err)
+	}
+	boardService, err := application.NewBoardService(snapshotRepo, snapshotRepo, source)
+	if err != nil {
+		t.Fatalf("NewBoardService: %v", err)
+	}
+	handler := NewBoardHTTPHandler(stubBoardServiceWithBoardService{boardService: boardService})
+
+	latestEventID := func() int64 {
+		t.Helper()
+		var eventID int64
+		if err := db.Read(ctx, func(ctx context.Context, tx sqlite.Queryer) error {
+			return tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM issue_events`).Scan(&eventID)
+		}); err != nil {
+			t.Fatalf("read latest event id: %v", err)
+		}
+		return eventID
+	}
+
+	fetchBoard := func() (BoardResponse, string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/board", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/board status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp BoardResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal /api/board: %v", err)
+		}
+		return resp, rec.Header().Get("ETag")
+	}
+
+	issue, err := issueService.CreateIssue(ctx, domain.CreateIssueInput{
+		Type:     domain.TypeTask,
+		Title:    "Review target freshness lifecycle",
+		Status:   domain.StatusReview,
+		Priority: domain.PriorityMedium,
+	})
+	if err != nil {
+		t.Fatalf("CreateIssue: %v", err)
+	}
+
+	created, err := reviewService.CreateReviewRequest(ctx, application.CreateReviewRequestInput{
+		IssueID:            issue.ID,
+		TargetIssueVersion: issue.Issue.Version,
+		TargetEventID:      latestEventID(),
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewRequest: %v", err)
+	}
+
+	// 1. Fresh open review request.
+	b1, e1 := fetchBoard()
+	if len(b1.ReviewRequests) != 1 || b1.ReviewRequests[0].TargetFreshness != "fresh" || !b1.ReviewRequests[0].ReviewClaimable {
+		t.Fatalf("step 1 fresh review = %+v", b1.ReviewRequests)
+	}
+
+	// 2. Priority-only update bumps issue version without invalidating freshness.
+	updated, err := issueService.UpdateIssue(ctx, domain.UpdateIssueInput{
+		IssueID:         issue.ID,
+		ExpectedVersion: issue.Issue.Version,
+		Changes: domain.IssuePatch{
+			Priority: domain.OptionalValue[domain.Priority]{Set: true, Value: domain.PriorityHigh},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateIssue(priority): %v", err)
+	}
+	if updated.Issue.Version <= issue.Issue.Version {
+		t.Fatalf("expected version bump on priority update: %d -> %d", issue.Issue.Version, updated.Issue.Version)
+	}
+	b2, e2 := fetchBoard()
+	if len(b2.ReviewRequests) != 1 || b2.ReviewRequests[0].TargetFreshness != "fresh" || !b2.ReviewRequests[0].ReviewClaimable {
+		t.Fatalf("step 2 priority-only update unexpectedly marked stale: %+v", b2.ReviewRequests)
+	}
+	if e2 != e1 {
+		// Note: planning_graph node priority changed, so e2 may differ; freshness must stay fresh.
+		_ = e2
+	}
+
+	// 3. Adding a comment leaves issue version unchanged but turns target_freshness stale.
+	if _, err := commentService.AddComment(ctx, domain.AddCommentInput{
+		IssueID: issue.ID,
+		Content: "Substantive review note without version bump",
+	}); err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+	afterComment, err := issueService.GetIssue(ctx, issue.ID)
+	if err != nil {
+		t.Fatalf("GetIssue: %v", err)
+	}
+	if afterComment.Version != updated.Issue.Version {
+		t.Fatalf("comment unexpectedly changed version: %d -> %d", updated.Issue.Version, afterComment.Version)
+	}
+	b3, e3 := fetchBoard()
+	if len(b3.ReviewRequests) != 1 || b3.ReviewRequests[0].TargetFreshness != "stale" || b3.ReviewRequests[0].ReviewClaimable {
+		t.Fatalf("step 3 stale-at-equal-version review = %+v", b3.ReviewRequests)
+	}
+	if e3 == e2 {
+		t.Fatalf("ETag unchanged after review turned stale: %q", e3)
+	}
+
+	// 4. Replacing the stale request hides the superseded one and shows the fresh successor.
+	replaced, err := reviewService.ReplaceReviewRequest(ctx, application.ReplaceReviewRequestInput{
+		PredecessorRequestID:       created.Request.ID,
+		PredecessorExpectedVersion: created.Request.Version,
+		TargetIssueVersion:         afterComment.Version,
+		TargetEventID:              latestEventID(),
+		IdempotencyKey:             "replace-freshness-test",
+	})
+	if err != nil {
+		t.Fatalf("ReplaceReviewRequest: %v", err)
+	}
+	b4, e4 := fetchBoard()
+	if len(b4.ReviewRequests) != 1 || b4.ReviewRequests[0].ID != replaced.Successor.ID || b4.ReviewRequests[0].TargetFreshness != "fresh" || !b4.ReviewRequests[0].ReviewClaimable {
+		t.Fatalf("step 4 replaced review = %+v, want successor %s fresh", b4.ReviewRequests, replaced.Successor.ID)
+	}
+	if e4 == e3 {
+		t.Fatalf("ETag unchanged after replacing review: %q", e4)
+	}
+
+	// 5. Cancelling/closing the request removes it from open review_requests[].
+	if _, err := reviewService.CancelReviewRequest(ctx, application.ReviewMutationInput{
+		RequestID:       replaced.Successor.ID,
+		ExpectedVersion: replaced.Successor.Version,
+	}); err != nil {
+		t.Fatalf("CancelReviewRequest: %v", err)
+	}
+	b5, e5 := fetchBoard()
+	if len(b5.ReviewRequests) != 0 {
+		t.Fatalf("step 5 closed review still listed: %+v", b5.ReviewRequests)
+	}
+	if e5 == e4 {
+		t.Fatalf("ETag unchanged after closing review: %q", e5)
+	}
+}
+
+type stubBoardServiceWithBoardService struct {
+	boardService *application.BoardService
+}
+
+func (s stubBoardServiceWithBoardService) GetBoard(ctx context.Context) (domain.BoardResult, error) {
+	return s.boardService.GetBoard(ctx)
+}
+
+func (s stubBoardServiceWithBoardService) GetIssueDetail(context.Context, string) (domain.IssueDetail, error) {
+	return domain.IssueDetail{}, domain.NewError(domain.CodeIssueNotFound, "not implemented", false)
+}
+
+func (s stubBoardServiceWithBoardService) Search(context.Context, domain.SearchInput) (domain.SearchPage, error) {
+	return domain.SearchPage{}, nil
+}

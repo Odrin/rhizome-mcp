@@ -51,6 +51,7 @@ const leaseClock = useLeaseClock({
 });
 
 const attemptsView = ref<"attempt" | "session">("attempt");
+const reviewsSort = ref<"oldest" | "newest">("oldest");
 const expandedAttempts = ref<Record<string, boolean>>({});
 const expandedReviews = ref<Record<string, boolean>>({});
 const focusedAttemptId = ref<string | null>(null);
@@ -193,6 +194,21 @@ const indexed = computed(() => {
     incomingBlockersByIssue,
   };
 });
+
+const sortedReviews = computed(() =>
+  [...props.data.review_requests].sort((a, b) => {
+    const aMs = Date.parse(a.created_at);
+    const bMs = Date.parse(b.created_at);
+    const aKey = Number.isFinite(aMs) ? aMs : Number.POSITIVE_INFINITY;
+    const bKey = Number.isFinite(bMs) ? bMs : Number.POSITIVE_INFINITY;
+    if (aKey !== bKey) {
+      return reviewsSort.value === "oldest" ? aKey - bKey : bKey - aKey;
+    }
+    return reviewsSort.value === "oldest"
+      ? a.id.localeCompare(b.id)
+      : b.id.localeCompare(a.id);
+  }),
+);
 
 const reviewPromptsById = computed(() => {
   const map = new Map<string, OverviewReviewPromptSelection>();
@@ -525,7 +541,30 @@ watch(
                 data.truncation.review_requests,
               )
             }}</small
-            ><slot name="header-actions" panel="reviews" />
+            ><div
+              v-if="data.review_requests.length"
+              class="view-toggle"
+              role="group"
+              aria-label="Review requests order"
+            >
+              <button
+                type="button"
+                class="view-toggle-btn"
+                :aria-pressed="reviewsSort === 'oldest'"
+                @click="reviewsSort = 'oldest'"
+              >
+                Oldest first
+              </button>
+              <button
+                type="button"
+                class="view-toggle-btn"
+                :aria-pressed="reviewsSort === 'newest'"
+                @click="reviewsSort = 'newest'"
+              >
+                Newest first
+              </button>
+            </div>
+            <slot name="header-actions" panel="reviews" />
           </h2>
           <div class="board-panel-body panel-flush">
             <div v-if="!data.review_requests.length" class="panel-pad">
@@ -533,7 +572,7 @@ watch(
             </div>
             <ul v-else class="row-list">
               <ReviewRow
-                v-for="review in data.review_requests"
+                v-for="review in sortedReviews"
                 :key="review.id"
                 :review="review"
                 :snapshot-at="data.generated_at"
@@ -556,6 +595,9 @@ watch(
                 :limit="100"
                 noun="review requests"
               />
+              <p v-if="reviewsSort === 'oldest'">
+                Oldest-first ordering applies to the displayed bounded window.
+              </p>
             </div>
           </div>
         </section>

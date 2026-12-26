@@ -47,6 +47,33 @@ const issueTitle = computed(() =>
 );
 
 const createdUTC = computed(() => formatUTC(props.review.created_at));
+const freshness = computed<"fresh" | "stale" | "unknown">(() => {
+  const value = props.review.target_freshness;
+  if (value === "fresh" || value === "stale" || value === "unknown") {
+    return value;
+  }
+  return "unknown";
+});
+const freshnessLabel = computed(() => {
+  if (freshness.value === "fresh") return "Fresh";
+  if (freshness.value === "stale") return "Stale target";
+  return "Freshness unknown";
+});
+const freshnessDetail = computed(() => {
+  if (freshness.value === "fresh") {
+    return "Fresh — frozen target matches current issue state";
+  }
+  if (freshness.value === "stale") {
+    return "Stale — issue changed after frozen target";
+  }
+  return "Unknown — server did not report target freshness";
+});
+const hasTargetEvent = computed(
+  () =>
+    typeof props.review.target_event_id === "number" &&
+    Number.isFinite(props.review.target_event_id) &&
+    props.review.target_event_id > 0,
+);
 const age = computed(() => {
   const seconds = Math.max(
     0,
@@ -65,16 +92,27 @@ const age = computed(() => {
 </script>
 
 <template>
-  <li class="review-row" :data-review-id="review.id">
+  <li
+    class="review-row"
+    :data-review-id="review.id"
+    :data-freshness="freshness"
+  >
     <div class="review-main">
       <div class="review-issue">
         <IssueLink :display-id="displayId" :id="review.issue_id" />
         <span class="review-title">{{ issueTitle }}</span>
       </div>
       <div class="review-meta">
+        <span
+          class="freshness-badge"
+          :class="`freshness-${freshness}`"
+          :data-review-freshness="freshness"
+        >
+          {{ freshnessLabel }}
+        </span>
         <span>v{{ review.target_issue_version }}</span>
         <span aria-hidden="true">·</span>
-        <span>{{ age }}</span>
+        <span :title="createdUTC">{{ age }}</span>
       </div>
       <div
         v-if="promptAction || promptUnavailableReason"
@@ -115,8 +153,14 @@ const age = computed(() => {
         <dd class="mono break-all">{{ review.issue_id }}</dd>
         <dt>Status</dt>
         <dd>{{ review.status }}</dd>
+        <dt>Target freshness</dt>
+        <dd>{{ freshnessDetail }}</dd>
         <dt>Target version</dt>
-        <dd>{{ review.target_issue_version }}</dd>
+        <dd>v{{ review.target_issue_version }}</dd>
+        <template v-if="hasTargetEvent">
+          <dt>Target event</dt>
+          <dd class="mono">#{{ review.target_event_id }}</dd>
+        </template>
         <dt>Created</dt>
         <dd class="mono">{{ createdUTC }}</dd>
       </dl>
@@ -133,6 +177,9 @@ const age = computed(() => {
 }
 .review-row:first-child {
   border-top: 0;
+}
+.review-row[data-freshness="stale"] {
+  background: color-mix(in srgb, var(--blocked) 5%, transparent);
 }
 .review-main {
   display: flex;
@@ -155,8 +202,36 @@ const age = computed(() => {
 .review-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--s1);
+  align-items: center;
+  gap: var(--s1) var(--s2);
   font: var(--small);
+  color: var(--muted);
+}
+.freshness-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--subtle);
+  color: var(--muted);
+  font: var(--small);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.freshness-badge.freshness-fresh {
+  border-color: color-mix(in srgb, var(--done) 45%, var(--line));
+  background: color-mix(in srgb, var(--done) 10%, var(--panel));
+  color: var(--done);
+}
+.freshness-badge.freshness-stale {
+  border-color: color-mix(in srgb, var(--blocked) 55%, var(--line));
+  background: color-mix(in srgb, var(--blocked) 12%, var(--panel));
+  color: var(--blocked);
+}
+.freshness-badge.freshness-unknown {
+  border-color: var(--line);
+  background: var(--subtle);
   color: var(--muted);
 }
 .review-prompt-action {

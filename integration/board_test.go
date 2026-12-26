@@ -1884,3 +1884,156 @@ func TestIntegrationBoardRejectsPlaygroundAndKeepsDistClean(t *testing.T) {
 		}
 	}
 }
+
+func TestIntegrationBoardServeReviewFreshness(t *testing.T) {
+	t.Parallel()
+	env := newIntegrationEnvironment(t)
+	session := env.connect(t)
+
+	reviewIssue := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Integration review freshness", "status": "review",
+	})
+
+	getIssue := func() (int64, error) {
+		res := callIntegrationTool(t, session, "get_issue", map[string]any{"issue_id": reviewIssue.DisplayID})
+		var decoded struct {
+			Version int64 `json:"version"`
+		}
+		decodeIntegrationResult(t, res, &decoded)
+		if res.IsError {
+			return 0, fmt.Errorf("get_issue error: %#v", res)
+		}
+		return decoded.Version, nil
+	}
+
+	getLatestEvent := func() int64 {
+		res := callIntegrationTool(t, session, "get_project", map[string]any{})
+		var decoded struct {
+			LatestEventID int64 `json:"latest_event_id"`
+		}
+		decodeIntegrationResult(t, res, &decoded)
+		if res.IsError {
+			t.Fatalf("get_project error: %#v", res)
+		}
+		return decoded.LatestEventID
+	}
+
+	v1, err := getIssue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	createRes := callIntegrationTool(t, session, "create_review_request", map[string]any{
+		"issue_id":             reviewIssue.DisplayID,
+		"target_issue_version": v1,
+		"target_event_id":      getLatestEvent(),
+	})
+	var req1 struct {
+		ID      string `json:"id"`
+		Version int64  `json:"version"`
+	}
+	decodeIntegrationResult(t, createRes, &req1)
+	if createRes.IsError || req1.ID == "" {
+		t.Fatalf("create_review_request failed: %#v", createRes)
+	}
+
+	server := launchIntegrationBoardServer(t, env, "127.0.0.1:0")
+	t.Cleanup(func() { stopIntegrationBoardServer(t, server) })
+	endpoint := strings.TrimSuffix(server.waitForEndpoint(t), "/")
+	client := &http.Client{Timeout: integrationTimeout}
+
+	type apiReview struct {
+		ID              string `json:"id"`
+		TargetFreshness string `json:"target_freshness"`
+		ReviewClaimable bool   `json:"review_claimable"`
+		TargetEventID   int64  `json:"target_event_id"`
+	}
+	fetchReviews := func() ([]apiReview, string) {
+		t.Helper()
+		resp, err := client.Get(endpoint + "/api/board")
+		if err != nil {
+			t.Fatalf("GET /api/board: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("GET /api/board status = %d, body = %s", resp.StatusCode, body)
+		}
+		var payload struct {
+			ReviewRequests []apiReview `json:"review_requests"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode /api/board: %v", err)
+		}
+		return payload.ReviewRequests, resp.Header.Get("ETag")
+	}
+
+	r1, e1 := fetchReviews()
+	if len(r1) != 1 || r1[0].ID != req1.ID || r1[0].TargetFreshness != "fresh" || !r1[0].ReviewClaimable {
+		t.Fatalf("initial /api/board reviews = %+v", r1)
+	}
+
+	// Adding a comment keeps issue version unchanged but invalidates review freshness.
+	commentRes := callIntegrationTool(t, session, "add_comment", map[string]any{
+		"issue_id": reviewIssue.DisplayID,
+		"content":  "Comment changing issue state at equal version",
+	})
+	if commentRes.IsError {
+		t.Fatalf("add_comment failed: %#v", commentRes)
+	}
+	vAfterComment, err := getIssue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vAfterComment != v1 {
+		t.Fatalf("issue version changed after comment: %d -> %d", v1, vAfterComment)
+	}
+	r2, e2 := fetchReviews()
+	if len(r2) != 1 || r2[0].TargetFreshness != "stale" || r2[0].ReviewClaimable {
+		t.Fatalf("post-comment /api/board reviews = %+v, want stale/unclaimable", r2)
+	}
+	if e2 == e1 {
+		t.Fatalf("ETag unchanged after stale transition: %q", e2)
+	}
+
+	// Replace stale request with fresh successor.
+	replaceRes := callIntegrationTool(t, session, "replace_review_request", map[string]any{
+		"predecessor_request_id":       req1.ID,
+		"predecessor_expected_version": req1.Version,
+		"target_issue_version":         vAfterComment,
+		"target_event_id":              getLatestEvent(),
+		"idempotency_key":              "integration-review-freshness-replace",
+	})
+	var replaced struct {
+		Successor struct {
+			ID      string `json:"id"`
+			Version int64  `json:"version"`
+		} `json:"successor"`
+	}
+	decodeIntegrationResult(t, replaceRes, &replaced)
+	if replaceRes.IsError || replaced.Successor.ID == "" {
+		t.Fatalf("replace_review_request failed: %#v", replaceRes)
+	}
+	r3, e3 := fetchReviews()
+	if len(r3) != 1 || r3[0].ID != replaced.Successor.ID || r3[0].TargetFreshness != "fresh" || !r3[0].ReviewClaimable {
+		t.Fatalf("post-replace /api/board reviews = %+v, want successor %s fresh", r3, replaced.Successor.ID)
+	}
+	if e3 == e2 {
+		t.Fatalf("ETag unchanged after replace: %q", e3)
+	}
+
+	// Cancel successor removes it from open review_requests.
+	cancelRes := callIntegrationTool(t, session, "cancel_review_request", map[string]any{
+		"review_request_id": replaced.Successor.ID,
+		"expected_version":  replaced.Successor.Version,
+	})
+	if cancelRes.IsError {
+		t.Fatalf("cancel_review_request failed: %#v", cancelRes)
+	}
+	r4, e4 := fetchReviews()
+	if len(r4) != 0 {
+		t.Fatalf("post-cancel /api/board reviews = %+v, want empty", r4)
+	}
+	if e4 == e3 {
+		t.Fatalf("ETag unchanged after cancel: %q", e4)
+	}
+}

@@ -41,6 +41,8 @@ On `review_requests[]`, existing fields (`id`, `issue_id`, `issue_display_id`, `
 - **`target_freshness`** — `"fresh"`, `"stale"`, or `"unknown"`, computed with the same event-aware SQLite staleness rules as `ListReviewRequests` (batched over retained requests with zero per-row reads; never inferred from version equality).
 - **`review_claimable`** — `true` only when the request is `open`, `target_freshness` is `"fresh"`, and the owning issue is claimable for review (unarchived `task`/`bug`, `status = 'review'`, no active lease, and zero unresolved blockers). Missing or unknown state degrades to `"unknown"` and `false`.
 
+The browser overview orders open review requests oldest-first by default (with a newest-first toggle, scoped to the displayed bounded window when truncated) and renders explicit `Fresh`, `Stale target`, and `Freshness unknown` indicators alongside target version, frozen target event (when expanded), and age using zero client version heuristics and zero per-review requests. Replaced (`superseded`) and closed requests leave the open `review_requests[]` projection.
+
 `planning_graph.truncation_reason` is optional and, when known, is `"node_limit"` or `"entry_point_limit"`. Unknown values are omitted. `/api/search` results may include `"issue_display_id":"ISSUE-42"` alongside the existing `issue_id`; results without an owner, including stale indexed references to a missing issue, omit both. CLI, MCP, and served HTML search retain the indexed `issue_id` for stale references.
 
 The issue-detail API preserves its existing capitalized domain keys (such as `Issue`, `Graph`, `OpenReview`, and `Gates`) and adds:
