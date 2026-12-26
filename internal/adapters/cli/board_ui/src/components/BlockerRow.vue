@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import type { PromptDescriptor } from "../prompts/types";
+import CopyPromptButton from "./CopyPromptButton.vue";
 import IssueLink from "./IssueLink.vue";
 import StatusLabel from "./StatusLabel.vue";
 
@@ -9,16 +11,28 @@ export interface IncomingBlocker {
   title?: string;
 }
 
-const props = defineProps<{
-  id: string;
-  displayId?: string | null;
-  title: string;
-  effectiveStatus: string;
-  blockedReason?: string | null;
-  unresolvedBlockerCount: number;
-  incomingBlockers?: readonly IncomingBlocker[];
-  graphTruncated?: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    id: string;
+    displayId?: string | null;
+    title: string;
+    effectiveStatus: string;
+    blockedReason?: string | null;
+    unresolvedBlockerCount: number;
+    incomingBlockers?: readonly IncomingBlocker[];
+    graphTruncated?: boolean;
+    promptAction?: PromptDescriptor | null;
+    promptUnavailableReason?: string | null;
+  }>(),
+  {
+    displayId: null,
+    blockedReason: null,
+    incomingBlockers: undefined,
+    graphTruncated: false,
+    promptAction: null,
+    promptUnavailableReason: null,
+  },
+);
 
 const manualReason = computed(() => {
   const value =
@@ -113,6 +127,11 @@ const partialHint = computed(() => {
     <div class="blocker-tags">
       <span v-if="manualReason" class="tag blocked">Manual</span
       ><span v-if="unresolvedCount > 0" class="tag ready">Dependency</span
+      ><CopyPromptButton v-if="promptAction" :descriptors="[promptAction]" /><span
+        v-else-if="promptUnavailableReason"
+        class="blocker-prompt-note"
+        data-blocker-prompt-reason
+        >{{ promptUnavailableReason }}</span
       ><slot name="actions" />
     </div>
   </li>
@@ -145,8 +164,13 @@ const partialHint = computed(() => {
   align-self: center;
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--s2);
   justify-content: flex-end;
+}
+.blocker-prompt-note {
+  font: var(--small);
+  color: var(--muted);
 }
 .tag {
   font: var(--small);

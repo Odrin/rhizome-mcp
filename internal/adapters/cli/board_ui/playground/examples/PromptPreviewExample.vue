@@ -4,11 +4,14 @@ import CopyPromptButton from "../../src/components/CopyPromptButton.vue";
 import type { PromptDescriptor } from "../../src/prompts/types";
 import {
   ALTERNATE_DESCRIPTOR,
+  BLOCKER_ANALYSIS_DESCRIPTOR,
   CONTEXT_DESCRIPTOR_A,
   CONTEXT_DESCRIPTOR_B,
   DISABLED_PROMPT_DESCRIPTOR,
+  GATE_ANALYSIS_DESCRIPTOR,
   IMPLEMENTATION_DESCRIPTOR,
   LONG_PROMPT_DESCRIPTOR,
+  RESUME_DESCRIPTOR,
   REVIEW_DESCRIPTOR,
 } from "../fixtures/prompts";
 
@@ -26,6 +29,16 @@ const descriptors = computed<readonly PromptDescriptor[]>(() => {
       return [IMPLEMENTATION_DESCRIPTOR, CONTEXT_DESCRIPTOR_A];
     case "review":
       return [REVIEW_DESCRIPTOR, CONTEXT_DESCRIPTOR_A];
+    case "resume":
+      return [RESUME_DESCRIPTOR, IMPLEMENTATION_DESCRIPTOR, CONTEXT_DESCRIPTOR_A];
+    case "analysis":
+      return [
+        BLOCKER_ANALYSIS_DESCRIPTOR,
+        GATE_ANALYSIS_DESCRIPTOR,
+        CONTEXT_DESCRIPTOR_A,
+      ];
+    case "gate-analysis":
+      return [GATE_ANALYSIS_DESCRIPTOR, CONTEXT_DESCRIPTOR_A];
     case "alternatives":
     case "narrow":
       return [CONTEXT_DESCRIPTOR_A, ALTERNATE_DESCRIPTOR];

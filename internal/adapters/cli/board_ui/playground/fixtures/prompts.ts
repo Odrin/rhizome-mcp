@@ -7,6 +7,7 @@ export const PROMPT_ISSUE_ID_B = "01ARZ3NDEKTSV4RRFFQ69G5FA2";
 export const PROMPT_DISPLAY_ID_A = "ISSUE-42";
 export const PROMPT_DISPLAY_ID_B = "ISSUE-99";
 export const PROMPT_REVIEW_REQUEST_ID = "01ARZ3NDEKTSV4RRFFQ69G5FA3";
+export const PROMPT_PREVIOUS_ATTEMPT_ID = "01ARZ3NDEKTSV4RRFFQ69G5FA4";
 export const PROMPT_TARGET_ISSUE_VERSION = 3;
 export const PROMPT_TARGET_EVENT_ID = 42;
 
@@ -41,7 +42,39 @@ const builtReview = buildPrompt({
   targetEventId: PROMPT_TARGET_EVENT_ID,
 });
 
-if (!builtA || !builtB || !builtImpl || !builtReview) {
+const builtResume = buildPrompt({
+  kind: "resume",
+  projectId: PROMPT_PROJECT_ID,
+  issueId: PROMPT_ISSUE_ID_A,
+  displayId: PROMPT_DISPLAY_ID_A,
+  previousAttemptId: PROMPT_PREVIOUS_ATTEMPT_ID,
+});
+
+const builtBlockerAnalysis = buildPrompt({
+  kind: "analysis",
+  mode: "blockers",
+  projectId: PROMPT_PROJECT_ID,
+  issueId: PROMPT_ISSUE_ID_A,
+  displayId: PROMPT_DISPLAY_ID_A,
+});
+
+const builtGateAnalysis = buildPrompt({
+  kind: "analysis",
+  mode: "gates",
+  projectId: PROMPT_PROJECT_ID,
+  issueId: PROMPT_ISSUE_ID_A,
+  displayId: PROMPT_DISPLAY_ID_A,
+});
+
+if (
+  !builtA ||
+  !builtB ||
+  !builtImpl ||
+  !builtReview ||
+  !builtResume ||
+  !builtBlockerAnalysis ||
+  !builtGateAnalysis
+) {
   throw new Error("Invalid prompt playground fixtures");
 }
 
@@ -49,6 +82,9 @@ export const CONTEXT_DESCRIPTOR_A: PromptDescriptor = builtA;
 export const CONTEXT_DESCRIPTOR_B: PromptDescriptor = builtB;
 export const IMPLEMENTATION_DESCRIPTOR: PromptDescriptor = builtImpl;
 export const REVIEW_DESCRIPTOR: PromptDescriptor = builtReview;
+export const RESUME_DESCRIPTOR: PromptDescriptor = builtResume;
+export const BLOCKER_ANALYSIS_DESCRIPTOR: PromptDescriptor = builtBlockerAnalysis;
+export const GATE_ANALYSIS_DESCRIPTOR: PromptDescriptor = builtGateAnalysis;
 
 export const ALTERNATE_DESCRIPTOR: PromptDescriptor = {
   kind: "context-short",

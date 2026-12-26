@@ -235,18 +235,26 @@ test("served overview and issue detail expose exact implementation/review prompt
     await page.goBack();
     await expect(page).toHaveURL(`${fixture.url}/`);
 
-    // 2. Detail states: dependency-blocked Ready, review without request, claimed, archived.
-    for (const [id, wantSubstr] of [
-      ["ISSUE-2", "Blocked"],
-      ["ISSUE-4", "No open review request"],
-      ["ISSUE-6", "active attempt"],
-      ["ISSUE-9", "Archived"],
+    // 2. Detail states: dependency-blocked Ready (analysis primary, context in More),
+    //    review without request, claimed, archived.
+    for (const [id, wantSubstr, wantPrimary] of [
+      ["ISSUE-2", "Blocked", "Copy analysis prompt"],
+      ["ISSUE-4", "No open review request", "Copy context prompt"],
+      ["ISSUE-6", "active attempt", "Copy context prompt"],
+      ["ISSUE-9", "Archived", "Copy context prompt"],
     ] as const) {
       await page.goto(`${fixture.url}/issues/${id}`);
       await expect(app.locator(".connection")).toHaveText("Live");
       await expect(app.getByRole("button", { name: "Copy implementation prompt" })).toHaveCount(0);
       await expect(app.getByRole("button", { name: "Copy review prompt" })).toHaveCount(0);
-      await expect(app.getByRole("button", { name: "Copy context prompt" })).toBeVisible();
+      await expect(app.getByRole("button", { name: wantPrimary })).toBeVisible();
+      if (wantPrimary !== "Copy context prompt") {
+        await app.getByRole("button", { name: "More actions" }).click();
+        await expect(
+          page.locator("[data-prompt-menu]").getByRole("menuitem", { name: "Copy context prompt" }),
+        ).toBeVisible();
+        await page.keyboard.press("Escape");
+      }
       await expect(app.locator("[data-prompt-unavailable-reason]")).toContainText(wantSubstr);
     }
 

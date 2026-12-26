@@ -1,5 +1,7 @@
+import { buildAnalysisPrompt } from "./analysis";
 import { buildContextPrompt } from "./context";
 import { buildImplementationPrompt } from "./implementation";
+import { buildResumePrompt } from "./resume";
 import { buildReviewPrompt } from "./review";
 import type { BuiltPrompt, PromptTarget } from "./types";
 
@@ -21,6 +23,10 @@ export function buildPrompt(
       return buildImplementationPrompt(target);
     case "review":
       return buildReviewPrompt(target);
+    case "resume":
+      return buildResumePrompt(target);
+    case "analysis":
+      return buildAnalysisPrompt(target);
     default:
       return assertNever(target);
   }

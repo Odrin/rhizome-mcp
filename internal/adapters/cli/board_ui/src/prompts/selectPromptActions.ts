@@ -79,6 +79,93 @@ export function selectOverviewReviewPromptAction(
   return { descriptor: built, unavailableReason: null };
 }
 
+export interface OverviewBlockerPromptSelection {
+  readonly descriptor: PromptDescriptor | null;
+  readonly unavailableReason: string | null;
+}
+
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isOverviewRowBlocked(issue: BoardDTO["blocked_issues"][number]): boolean {
+  const effectiveStatus = String(issue.effective_status ?? "").trim().toLowerCase();
+  const storedStatus = String(issue.status ?? "").trim().toLowerCase();
+  return (
+    issue.is_blocked === true ||
+    effectiveStatus === "blocked" ||
+    storedStatus === "blocked" ||
+    hasNonEmptyString(issue.blocked_reason) ||
+    Number(issue.unresolved_blocker_count ?? 0) > 0
+  );
+}
+
+export function selectOverviewBlockerPromptAction(
+  board: BoardDTO,
+  issue: BoardDTO["blocked_issues"][number],
+  status: LiveResourceStatus,
+): OverviewBlockerPromptSelection {
+  if (!isActionableLiveStatus(status)) {
+    return {
+      descriptor: null,
+      unavailableReason:
+        status === "unavailable"
+          ? "Board data is unavailable."
+          : "Board data may be stale; wait for live sync.",
+    };
+  }
+  if (!isCanonicalUlid(board.project_id)) {
+    return {
+      descriptor: null,
+      unavailableReason: "Project identity is unavailable.",
+    };
+  }
+  if (hasNonEmptyString(issue.archived_at)) {
+    return {
+      descriptor: null,
+      unavailableReason: "Issue is archived.",
+    };
+  }
+  if (!isOverviewRowBlocked(issue)) {
+    return {
+      descriptor: null,
+      unavailableReason: "Issue is not marked blocked.",
+    };
+  }
+  const built = buildPrompt({
+    kind: "analysis",
+    mode: "blockers",
+    projectId: board.project_id,
+    issueId: String(issue.id ?? ""),
+    displayId: String(issue.display_id ?? ""),
+  });
+  if (!built) {
+    return {
+      descriptor: null,
+      unavailableReason: "Incomplete issue identity.",
+    };
+  }
+  return { descriptor: built, unavailableReason: null };
+}
+
+function isIssueBlocked(dto: IssueDTO): boolean {
+  const effectiveStatus = String(dto.effective_status ?? "").trim().toLowerCase();
+  const storedStatus = String(dto.Issue?.Status ?? "").trim().toLowerCase();
+  const root = dto.RootIssueProjection as Record<string, unknown> | null;
+  return (
+    dto.prompt_context?.is_blocked === true ||
+    effectiveStatus === "blocked" ||
+    storedStatus === "blocked" ||
+    hasNonEmptyString(dto.Issue?.BlockedReason) ||
+    root?.IsBlocked === true ||
+    Number(root?.UnresolvedBlockerCount ?? 0) > 0
+  );
+}
+
+function hasUnmetGates(dto: IssueDTO): boolean {
+  return Array.isArray(dto.Gates?.unmet) && dto.Gates.unmet.length > 0;
+}
+
 export interface IssuePromptSelection {
   readonly descriptors: readonly PromptDescriptor[];
   readonly unavailableReason: string | null;
@@ -156,62 +243,126 @@ export function selectIssuePromptActions(
       copyIssueLink,
     };
   }
-  if (issueType === "epic") {
+  const isExecutable = issueType === "task" || issueType === "bug";
+  const pc = dto.prompt_context;
+  const blocked = isIssueBlocked(dto);
+  const unmetGates = hasUnmetGates(dto);
+  const blockerAnalysisPrompt = blocked
+    ? buildPrompt({
+        kind: "analysis",
+        mode: "blockers",
+        projectId,
+        issueId,
+        displayId,
+      })
+    : null;
+  const gateAnalysisPrompt = unmetGates
+    ? buildPrompt({
+        kind: "analysis",
+        mode: "gates",
+        projectId,
+        issueId,
+        displayId,
+      })
+    : null;
+
+  if (effectiveStatus === "done" || effectiveStatus === "cancelled") {
     return {
       descriptors: [contextPrompt],
+      unavailableReason: "Closed issue — only read-only context is available.",
+      copyIssueId,
+      copyIssueLink,
+    };
+  }
+
+  if (issueType === "epic") {
+    const descriptors: PromptDescriptor[] = [];
+    if (blockerAnalysisPrompt) descriptors.push(blockerAnalysisPrompt);
+    if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
+    descriptors.push(contextPrompt);
+    return {
+      descriptors,
       unavailableReason: "Epics are not directly claimable as implementation or review work.",
       copyIssueId,
       copyIssueLink,
     };
   }
 
-  const isExecutable = issueType === "task" || issueType === "bug";
-  const pc = dto.prompt_context;
-
   if (effectiveStatus === "ready") {
-    if (isExecutable && pc?.is_claimable === true && pc?.is_blocked === false) {
+    if (
+      isExecutable &&
+      !blocked &&
+      pc?.is_claimable === true &&
+      pc?.is_blocked === false
+    ) {
       const implPrompt = buildPrompt({
         kind: "implementation",
         projectId,
         issueId,
         displayId,
       });
+      const resumeAttemptId = isCanonicalUlid(pc.resume_attempt_id)
+        ? pc.resume_attempt_id
+        : null;
+      const resumePrompt = resumeAttemptId
+        ? buildPrompt({
+            kind: "resume",
+            projectId,
+            issueId,
+            displayId,
+            previousAttemptId: resumeAttemptId,
+          })
+        : null;
       if (implPrompt) {
+        const descriptors: PromptDescriptor[] = [];
+        if (resumePrompt) descriptors.push(resumePrompt);
+        descriptors.push(implPrompt);
+        if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
+        descriptors.push(contextPrompt);
         return {
-          descriptors: [implPrompt, contextPrompt],
+          descriptors,
           unavailableReason: null,
           copyIssueId,
           copyIssueLink,
         };
       }
     }
+    const descriptors: PromptDescriptor[] = [];
+    if (blockerAnalysisPrompt) descriptors.push(blockerAnalysisPrompt);
+    if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
+    descriptors.push(contextPrompt);
     return {
-      descriptors: [contextPrompt],
-      unavailableReason:
-        pc?.is_blocked === true
-          ? "Blocked by unresolved dependencies; implementation prompt unavailable."
-          : "Issue is not currently claimable; only read-only context is available.",
+      descriptors,
+      unavailableReason: blocked
+        ? "Blocked by unresolved dependencies; implementation prompt unavailable."
+        : "Issue is not currently claimable; only read-only context is available.",
       copyIssueId,
       copyIssueLink,
     };
   }
 
   if (effectiveStatus === "review") {
-    if (!isExecutable || pc?.is_claimable !== true || pc?.is_blocked !== false) {
+    if (!isExecutable || blocked || pc?.is_claimable !== true || pc?.is_blocked !== false) {
+      const descriptors: PromptDescriptor[] = [];
+      if (blockerAnalysisPrompt) descriptors.push(blockerAnalysisPrompt);
+      if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
+      descriptors.push(contextPrompt);
       return {
-        descriptors: [contextPrompt],
-        unavailableReason:
-          pc?.is_blocked === true
-            ? "Blocked by unresolved dependencies; review prompt unavailable."
-            : "Review issue is not currently claimable.",
+        descriptors,
+        unavailableReason: blocked
+          ? "Blocked by unresolved dependencies; review prompt unavailable."
+          : "Review issue is not currently claimable.",
         copyIssueId,
         copyIssueLink,
       };
     }
     const rev = pc.review;
     if (!rev) {
+      const descriptors: PromptDescriptor[] = [];
+      if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
+      descriptors.push(contextPrompt);
       return {
-        descriptors: [contextPrompt],
+        descriptors,
         unavailableReason: "No open review request for this issue.",
         copyIssueId,
         copyIssueLink,
@@ -221,40 +372,55 @@ export function selectIssuePromptActions(
       rev.issue_id !== issueId ||
       (rev.issue_display_id !== undefined && rev.issue_display_id !== displayId)
     ) {
+      const descriptors: PromptDescriptor[] = [];
+      if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
+      descriptors.push(contextPrompt);
       return {
-        descriptors: [contextPrompt],
+        descriptors,
         unavailableReason: "Review target identity does not match this issue.",
         copyIssueId,
         copyIssueLink,
       };
     }
     if (rev.status !== "open") {
+      const descriptors: PromptDescriptor[] = [];
+      if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
+      descriptors.push(contextPrompt);
       return {
-        descriptors: [contextPrompt],
+        descriptors,
         unavailableReason: "Review request is not open.",
         copyIssueId,
         copyIssueLink,
       };
     }
     if (rev.target_freshness === "stale") {
+      const descriptors: PromptDescriptor[] = [];
+      if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
+      descriptors.push(contextPrompt);
       return {
-        descriptors: [contextPrompt],
+        descriptors,
         unavailableReason: "Review target is stale.",
         copyIssueId,
         copyIssueLink,
       };
     }
     if (rev.target_freshness !== "fresh") {
+      const descriptors: PromptDescriptor[] = [];
+      if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
+      descriptors.push(contextPrompt);
       return {
-        descriptors: [contextPrompt],
+        descriptors,
         unavailableReason: "Review target freshness is unknown.",
         copyIssueId,
         copyIssueLink,
       };
     }
     if (rev.review_claimable !== true) {
+      const descriptors: PromptDescriptor[] = [];
+      if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
+      descriptors.push(contextPrompt);
       return {
-        descriptors: [contextPrompt],
+        descriptors,
         unavailableReason: "Review request is not claimable.",
         copyIssueId,
         copyIssueLink,
@@ -270,15 +436,21 @@ export function selectIssuePromptActions(
       targetEventId: rev.target_event_id,
     });
     if (reviewPrompt) {
+      const descriptors: PromptDescriptor[] = [reviewPrompt];
+      if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
+      descriptors.push(contextPrompt);
       return {
-        descriptors: [reviewPrompt, contextPrompt],
+        descriptors,
         unavailableReason: null,
         copyIssueId,
         copyIssueLink,
       };
     }
+    const descriptors: PromptDescriptor[] = [];
+    if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
+    descriptors.push(contextPrompt);
     return {
-      descriptors: [contextPrompt],
+      descriptors,
       unavailableReason: "Incomplete review target metadata.",
       copyIssueId,
       copyIssueLink,
@@ -290,11 +462,13 @@ export function selectIssuePromptActions(
     reason = "An active attempt is in progress.";
   } else if (effectiveStatus === "blocked") {
     reason = "Issue is blocked.";
-  } else if (effectiveStatus === "done" || effectiveStatus === "cancelled") {
-    reason = "Closed issue — only read-only context is available.";
   }
+  const descriptors: PromptDescriptor[] = [];
+  if (blockerAnalysisPrompt) descriptors.push(blockerAnalysisPrompt);
+  if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
+  descriptors.push(contextPrompt);
   return {
-    descriptors: [contextPrompt],
+    descriptors,
     unavailableReason: reason,
     copyIssueId,
     copyIssueLink,

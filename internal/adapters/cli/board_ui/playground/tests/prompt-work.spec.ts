@@ -281,7 +281,7 @@ test("selectPromptActions yields identical overview/detail review text and never
   ]);
   expect(readySel.descriptors[0]?.text).toBe(EXPECTED_IMPLEMENTATION_PROMPT);
 
-  // Dependency-blocked Ready suppresses implementation.
+  // Dependency-blocked Ready suppresses implementation and offers read-only blocker analysis.
   const blockedReady = selectIssuePromptActions(
     makeIssue({
       prompt_context: {
@@ -293,7 +293,11 @@ test("selectPromptActions yields identical overview/detail review text and never
     }),
     "live",
   );
-  expect(blockedReady.descriptors.map((d) => d.kind)).toEqual(["context"]);
+  expect(blockedReady.descriptors.map((d) => d.kind)).toEqual([
+    "analysis",
+    "context",
+  ]);
+  expect(blockedReady.descriptors[0]?.label).toBe("Copy analysis prompt");
   expect(blockedReady.unavailableReason).toContain("Blocked");
 
   // Epic, archived, missing project, stale live status, unavailable status.

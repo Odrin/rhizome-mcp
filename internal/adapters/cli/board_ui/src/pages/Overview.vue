@@ -5,7 +5,9 @@ import type { LiveResourceStatus } from "../composables/useLiveResource";
 import { useLeaseClock } from "../composables/useLeaseClock";
 import { normalizeBoardGraph, selectPreviewGraph } from "../graph/layout";
 import {
+  selectOverviewBlockerPromptAction,
   selectOverviewReviewPromptAction,
+  type OverviewBlockerPromptSelection,
   type OverviewReviewPromptSelection,
 } from "../prompts/selectPromptActions";
 import GraphCanvas from "../components/GraphCanvas.vue";
@@ -209,6 +211,17 @@ const sortedReviews = computed(() =>
       : b.id.localeCompare(a.id);
   }),
 );
+
+const blockerPromptsById = computed(() => {
+  const map = new Map<string, OverviewBlockerPromptSelection>();
+  for (const issue of props.data.blocked_issues) {
+    map.set(
+      String(issue.id),
+      selectOverviewBlockerPromptAction(props.data, issue, props.status),
+    );
+  }
+  return map;
+});
 
 const reviewPromptsById = computed(() => {
   const map = new Map<string, OverviewReviewPromptSelection>();
@@ -509,6 +522,13 @@ watch(
                   indexed.incomingBlockersByIssue.get(String(issue.id)) ?? []
                 "
                 :graph-truncated="data.planning_graph.truncated"
+                :prompt-action="
+                  blockerPromptsById.get(String(issue.id))?.descriptor ?? null
+                "
+                :prompt-unavailable-reason="
+                  blockerPromptsById.get(String(issue.id))?.unavailableReason ??
+                  null
+                "
               />
             </ul>
             <div
