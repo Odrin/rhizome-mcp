@@ -635,7 +635,7 @@ func TestRenderScopedBoardHTMLRedactionAndEscaping(t *testing.T) {
 			t.Fatalf("scoped HTML missing %q:\n%s", want, out)
 		}
 	}
-	for _, forbidden := range []string{"<script>", "<svg onload=", "/issues/", "http://", "https://"} {
+	for _, forbidden := range []string{"<script>", "<svg onload=", "/issues/", "http://", "https://", "\r"} {
 		if strings.Contains(out, forbidden) {
 			t.Fatalf("scoped HTML leaked unsafe/network string %q:\n%s", forbidden, out)
 		}

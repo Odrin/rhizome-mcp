@@ -151,11 +151,17 @@ func boardGraphNodeSVGWithLink(node domain.IssueProjection, x, y int, linkable b
 	return fmt.Sprintf(`<a href="%s" aria-label="%s">%s</a>`, boardIssuePath(node.ID, displayID), html.EscapeString(displayID), content)
 }
 
+var boardSVGLabelReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+
+func sanitizeBoardSVGLabel(text string) string {
+	return strings.TrimSpace(boardSVGLabelReplacer.Replace(text))
+}
+
 func boardGraphNodeLabel(node domain.IssueProjection) string {
 	if node.DisplayID != "" {
-		return node.DisplayID
+		return sanitizeBoardSVGLabel(node.DisplayID)
 	}
-	return node.ID
+	return sanitizeBoardSVGLabel(node.ID)
 }
 
 func boardIssueLink(identifier, display string) string {
@@ -247,7 +253,7 @@ func boardGraphStatus(status domain.EffectiveStatus) (string, string) {
 }
 
 func truncateBoardGraphLabel(text string, maxRunes int) string {
-	runes := []rune(strings.TrimSpace(text))
+	runes := []rune(sanitizeBoardSVGLabel(text))
 	if len(runes) <= maxRunes {
 		return string(runes)
 	}
