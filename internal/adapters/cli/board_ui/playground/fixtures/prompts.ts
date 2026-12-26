@@ -66,6 +66,13 @@ const builtGateAnalysis = buildPrompt({
   displayId: PROMPT_DISPLAY_ID_A,
 });
 
+const builtOrchestration = buildPrompt({
+  kind: "orchestration",
+  projectId: PROMPT_PROJECT_ID,
+  issueId: PROMPT_ISSUE_ID_A,
+  displayId: PROMPT_DISPLAY_ID_A,
+});
+
 if (
   !builtA ||
   !builtB ||
@@ -73,7 +80,8 @@ if (
   !builtReview ||
   !builtResume ||
   !builtBlockerAnalysis ||
-  !builtGateAnalysis
+  !builtGateAnalysis ||
+  !builtOrchestration
 ) {
   throw new Error("Invalid prompt playground fixtures");
 }
@@ -85,6 +93,7 @@ export const REVIEW_DESCRIPTOR: PromptDescriptor = builtReview;
 export const RESUME_DESCRIPTOR: PromptDescriptor = builtResume;
 export const BLOCKER_ANALYSIS_DESCRIPTOR: PromptDescriptor = builtBlockerAnalysis;
 export const GATE_ANALYSIS_DESCRIPTOR: PromptDescriptor = builtGateAnalysis;
+export const ORCHESTRATION_DESCRIPTOR: PromptDescriptor = builtOrchestration;
 
 export const ALTERNATE_DESCRIPTOR: PromptDescriptor = {
   kind: "context-short",

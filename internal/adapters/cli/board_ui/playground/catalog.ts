@@ -181,6 +181,7 @@ export const catalog: readonly CatalogItem[] = [
       "resume",
       "analysis",
       "gate-analysis",
+      "orchestration",
       "alternatives",
       "long",
       "changing",

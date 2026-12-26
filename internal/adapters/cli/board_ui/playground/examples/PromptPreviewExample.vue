@@ -11,6 +11,7 @@ import {
   GATE_ANALYSIS_DESCRIPTOR,
   IMPLEMENTATION_DESCRIPTOR,
   LONG_PROMPT_DESCRIPTOR,
+  ORCHESTRATION_DESCRIPTOR,
   RESUME_DESCRIPTOR,
   REVIEW_DESCRIPTOR,
 } from "../fixtures/prompts";
@@ -39,6 +40,8 @@ const descriptors = computed<readonly PromptDescriptor[]>(() => {
       ];
     case "gate-analysis":
       return [GATE_ANALYSIS_DESCRIPTOR, CONTEXT_DESCRIPTOR_A];
+    case "orchestration":
+      return [ORCHESTRATION_DESCRIPTOR, CONTEXT_DESCRIPTOR_A];
     case "alternatives":
     case "narrow":
       return [CONTEXT_DESCRIPTOR_A, ALTERNATE_DESCRIPTOR];

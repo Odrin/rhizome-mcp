@@ -203,6 +203,14 @@ refreshes when a requirement is satisfied even if nothing else changed. The
 served board remains read-only: gate state is displayed, never mutated, from
 the browser.
 
+### Contextual agent prompts
+
+The served Vue board offers deterministic English prompts built strictly from validated IDs and live server eligibility:
+
+- **Available actions**: `Copy implementation prompt` (claimable `ready` task/bug), `Copy review prompt` (fresh open review targeting exact `target_issue_version` and `target_event_id`), `Copy resume prompt` (primary ahead of implementation only when the server provides a validated `resume_attempt_id`), `Copy analysis prompt` (read-only blocker analysis on blocked detail and overview blocker rows), `Copy gate analysis prompt` (read-only gate analysis when unmet requirements exist, including active work without granting takeover), `Copy orchestration prompt` (live unarchived/unblocked `open` or `ready` epic — never embeds child lists or titles), and `Copy context prompt` (read-only fallback). Standalone `Copy issue ID` and `Copy issue link` remain available on issue detail.
+- **Preview and copy**: Hovering or focusing a prompt button shows the exact text that will be copied. Activating the button writes that exact text to the clipboard; when clipboard access is denied, a manual copy dialog opens with the same text pre-selected. Alternative actions live in the `More actions` menu.
+- **Read-only limits and verification**: Prompts never trigger browser-side MCP mutations, never include lease tokens, token hashes, checkpoint contents, blocked reasons, gate text, or child titles, and are suppressed when the board snapshot is stale, unavailable, archived, or missing a canonical `project_id`. Always verify the returned `project_id`, `issue_id`, `display_id`, and live state inside MCP before acting.
+
 ## 8. Process lifetime and stdout contract
 
 The served board is an independent process started by `rhizome-mcp board --serve` and is unrelated to any MCP session context. It holds no session state and terminates cleanly on interrupt (SIGINT/SIGTERM).

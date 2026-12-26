@@ -18,7 +18,8 @@ export type PromptKind =
   | "implementation"
   | "review"
   | "resume"
-  | "analysis";
+  | "analysis"
+  | "orchestration";
 
 export type AnalysisMode = "blockers" | "gates";
 
@@ -53,12 +54,17 @@ export interface AnalysisPromptTarget extends PromptTargetBase {
   readonly mode: AnalysisMode;
 }
 
+export interface OrchestrationPromptTarget extends PromptTargetBase {
+  readonly kind: "orchestration";
+}
+
 export type PromptTarget =
   | ContextPromptTarget
   | ImplementationPromptTarget
   | ReviewPromptTarget
   | ResumePromptTarget
-  | AnalysisPromptTarget;
+  | AnalysisPromptTarget
+  | OrchestrationPromptTarget;
 
 export interface BuiltPrompt {
   readonly kind: PromptKind;

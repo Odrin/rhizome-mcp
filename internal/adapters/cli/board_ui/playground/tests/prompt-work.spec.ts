@@ -300,11 +300,11 @@ test("selectPromptActions yields identical overview/detail review text and never
   expect(blockedReady.descriptors[0]?.label).toBe("Copy analysis prompt");
   expect(blockedReady.unavailableReason).toContain("Blocked");
 
-  // Epic, archived, missing project, stale live status, unavailable status.
+  // Ready epic offers orchestration (never implementation), archived/missing project/stale/unavailable degrade safely.
   expect(
     selectIssuePromptActions(makeIssue({ Issue: { Type: "epic" } }), "live")
       .descriptors.map((d) => d.kind),
-  ).toEqual(["context"]);
+  ).toEqual(["orchestration", "context"]);
   expect(
     selectIssuePromptActions(
       makeIssue({ Issue: { ArchivedAt: "2026-12-25T10:00:00Z" } }),

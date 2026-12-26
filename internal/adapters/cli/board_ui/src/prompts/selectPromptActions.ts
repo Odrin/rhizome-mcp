@@ -276,13 +276,38 @@ export function selectIssuePromptActions(
   }
 
   if (issueType === "epic") {
+    const canOrchestrate =
+      !blocked && (effectiveStatus === "open" || effectiveStatus === "ready");
+    if (canOrchestrate) {
+      const orchestrationPrompt = buildPrompt({
+        kind: "orchestration",
+        projectId,
+        issueId,
+        displayId,
+      });
+      if (orchestrationPrompt) {
+        const descriptors: PromptDescriptor[] = [orchestrationPrompt];
+        if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
+        descriptors.push(contextPrompt);
+        return {
+          descriptors,
+          unavailableReason: null,
+          copyIssueId,
+          copyIssueLink,
+        };
+      }
+    }
     const descriptors: PromptDescriptor[] = [];
     if (blockerAnalysisPrompt) descriptors.push(blockerAnalysisPrompt);
     if (gateAnalysisPrompt) descriptors.push(gateAnalysisPrompt);
     descriptors.push(contextPrompt);
     return {
       descriptors,
-      unavailableReason: "Epics are not directly claimable as implementation or review work.",
+      unavailableReason: blocked
+        ? "Epic is blocked; orchestration prompt unavailable."
+        : effectiveStatus === "in_progress"
+          ? "An active attempt is in progress; orchestration prompt unavailable."
+          : "Epics are not directly claimable as implementation or review work.",
       copyIssueId,
       copyIssueLink,
     };
