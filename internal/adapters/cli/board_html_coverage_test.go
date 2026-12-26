@@ -584,3 +584,78 @@ func TestRenderIssueDetailHTMLCoverage(t *testing.T) {
 		}
 	})
 }
+
+func TestRenderScopedBoardHTMLRedactionAndEscaping(t *testing.T) {
+	fixedAt := time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
+	board := domain.BoardResult{
+		GeneratedAt: fixedAt,
+		StatusCounts: []domain.EffectiveStatusCount{
+			{EffectiveStatus: domain.EffectiveStatusReady, Count: 1},
+		},
+		PlanningGraph: domain.GraphResult{
+			Nodes: []domain.IssueProjection{
+				{
+					Issue: domain.Issue{
+						ID:        "01ARZ3NDEKTSV4RRFFQ69G5FA1",
+						DisplayID: "ISSUE-1\"\r\n<script>alert(1)</script>",
+						Title:     "Hostile \"quoted\" \r\n <svg onload=alert(2)> title",
+						Type:      domain.TypeEpic,
+						Status:    domain.StatusReady,
+					},
+					EffectiveStatus: domain.EffectiveStatusReady,
+				},
+			},
+			Edges:   []domain.GraphEdge{},
+			Summary: domain.GraphSummary{NodeCount: 1},
+		},
+	}
+	scope := boardExportScope{
+		Kind:                  "epic",
+		RootID:                "01ARZ3NDEKTSV4RRFFQ69G5FA1",
+		RootDisplayID:         "ISSUE-1",
+		IncludedCount:         1,
+		Truncated:             true,
+		CrossBoundaryIncoming: 2,
+		CrossBoundaryOutgoing: 3,
+		Included: []boardScopeIssue{
+			{ID: "01ARZ3NDEKTSV4RRFFQ69G5FA1", DisplayID: "ISSUE-1", Type: "epic", EffectiveStatus: "ready", Title: "Scoped"},
+		},
+	}
+
+	out, err := renderScopedBoardHTML(board, scope)
+	if err != nil {
+		t.Fatalf("renderScopedBoardHTML: %v", err)
+	}
+	for _, want := range []string{
+		"Scoped offline export (epic: ISSUE-1)",
+		"Cross-boundary edges omitted for redaction: 2 incoming, 3 outgoing.",
+		"Scoped snapshot is truncated",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("scoped HTML missing %q:\n%s", want, out)
+		}
+	}
+	for _, forbidden := range []string{"<script>", "<svg onload=", "/issues/", "http://", "https://"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("scoped HTML leaked unsafe/network string %q:\n%s", forbidden, out)
+		}
+	}
+	preStart := strings.Index(out, "<pre>")
+	preEnd := strings.Index(out, "</pre>")
+	if preStart < 0 || preEnd <= preStart {
+		t.Fatalf("scoped HTML missing Mermaid <pre> block:\n%s", out)
+	}
+	mermaidBlock := out[preStart:preEnd]
+	if strings.Contains(mermaidBlock, "\r") {
+		t.Fatalf("Mermaid block leaked raw carriage return:\n%q", mermaidBlock)
+	}
+
+	// Default unscoped renderBoardHTML must contain zero scope notice markup.
+	defaultOut, err := renderBoardHTML(board)
+	if err != nil {
+		t.Fatalf("renderBoardHTML: %v", err)
+	}
+	if strings.Contains(defaultOut, "scope-notice") || strings.Contains(defaultOut, "Scoped offline export") {
+		t.Fatalf("default unscoped HTML unexpectedly contained scope notice: %s", defaultOut)
+	}
+}

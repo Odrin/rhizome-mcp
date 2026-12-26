@@ -15,7 +15,12 @@
 {{template "themeControls" .}}
 </header>
 <main>
-{{template "boardStatusCountsSection" .}}
+{{if .ScopeBanner}}<section class="scope-notice">
+<p><strong>{{.ScopeBanner}}</strong></p>
+{{if .ScopeCrossBoundaryNote}}<p>{{.ScopeCrossBoundaryNote}}</p>{{end}}
+{{if .ScopeTruncatedNote}}<p>{{.ScopeTruncatedNote}}</p>{{end}}
+</section>
+{{end}}{{template "boardStatusCountsSection" .}}
 {{template "boardActiveAttemptsSection" .}}
 {{template "boardBlockedIssuesSection" .}}
 {{template "boardReviewRequestsSection" .}}

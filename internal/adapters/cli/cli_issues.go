@@ -256,6 +256,13 @@ func (c *CLI) runBoard(ctx context.Context, args []string) error {
 	output := fs.String("output", "", "write a fully self-contained HTML status board to this path")
 	serve := fs.Bool("serve", false, "serve the board over loopback HTTP")
 	httpAddress := fs.String("http-address", "127.0.0.1:0", "loopback HTTP address for served board mode")
+	epicFlag := fs.String("epic", "", "scope export to an unarchived epic and its descendants")
+	rootFlag := fs.String("root", "", "scope export to a graph fragment rooted at this issue")
+	depth := newOptionalIntValue()
+	maxNodes := newOptionalIntValue()
+	fs.Var(depth, "depth", "graph traversal depth (requires --root)")
+	fs.Var(maxNodes, "max-nodes", "maximum number of nodes (requires --root)")
+	preview := fs.Bool("preview", false, "print included issues and scope summary without writing full board output (requires --epic or --root)")
 	positionals, err := c.parseFlags(fs, args)
 	if err != nil {
 		return err
@@ -266,8 +273,32 @@ func (c *CLI) runBoard(ctx context.Context, args []string) error {
 	if *format != "table" && *format != "json" {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
 	}
+	epicID := strings.TrimSpace(*epicFlag)
+	rootID := strings.TrimSpace(*rootFlag)
+	hasScope := epicID != "" || rootID != ""
 	if *serve && *output != "" {
 		return NewUsageError("--serve and --output are mutually exclusive")
+	}
+	if *serve && (hasScope || depth.set || maxNodes.set || *preview) {
+		return NewUsageError("--serve cannot be combined with --epic, --root, --depth, --max-nodes, or --preview")
+	}
+	if epicID != "" && rootID != "" {
+		return NewUsageError("--epic and --root are mutually exclusive")
+	}
+	if (depth.set || maxNodes.set) && rootID == "" {
+		return NewUsageError("--depth and --max-nodes require --root")
+	}
+	if depth.set && *depth.value < 0 {
+		return NewUsageError("--depth must be zero or greater")
+	}
+	if maxNodes.set && (*maxNodes.value < 1 || *maxNodes.value > 500) {
+		return NewUsageError("--max-nodes must be between 1 and 500")
+	}
+	if *preview && !hasScope {
+		return NewUsageError("--preview requires --epic or --root")
+	}
+	if *preview && *output != "" {
+		return NewUsageError("--preview and --output are mutually exclusive")
 	}
 	if *serve {
 		if _, err := projectruntime.ValidateLoopbackAddress(*httpAddress); err != nil {
@@ -291,23 +322,380 @@ func (c *CLI) runBoard(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if *format == "json" {
-		if err := writeJSON(c.stdoutWriter(), boardResponseFromDomain(result)); err != nil {
+	if !hasScope {
+		if *format == "json" {
+			if err := writeJSON(c.stdoutWriter(), boardResponseFromDomain(result)); err != nil {
+				return err
+			}
+		} else if err := c.writeBoardTable(result); err != nil {
 			return err
 		}
-	} else if err := c.writeBoardTable(result); err != nil {
+		if *output != "" {
+			html, err := renderBoardHTML(result)
+			if err != nil {
+				return fmt.Errorf("render board HTML: %w", err)
+			}
+			if err := os.WriteFile(*output, []byte(html), 0o644); err != nil {
+				return fmt.Errorf("write board HTML: %w", err)
+			}
+		}
+		return nil
+	}
+
+	opts := boardScopeOptions{
+		EpicID: epicID,
+		RootID: rootID,
+	}
+	if depth.set {
+		v := *depth.value
+		opts.Depth = &v
+	}
+	if maxNodes.set {
+		v := *maxNodes.value
+		opts.MaxNodes = &v
+	}
+	scopedBoard, scope, err := c.buildScopedBoardSnapshot(ctx, result, opts)
+	if err != nil {
+		return err
+	}
+	if *preview {
+		if *format == "json" {
+			if err := writeJSON(c.stdoutWriter(), scope); err != nil {
+				return err
+			}
+		} else if err := c.writeBoardScopePreviewTable(scope); err != nil {
+			return err
+		}
+	} else if *format == "json" {
+		if err := writeJSON(c.stdoutWriter(), boardResponseFromDomain(scopedBoard)); err != nil {
+			return err
+		}
+	} else if err := c.writeBoardTable(scopedBoard); err != nil {
 		return err
 	}
 	if *output != "" {
-		html, err := renderBoardHTML(result)
+		html, err := renderScopedBoardHTML(scopedBoard, scope)
 		if err != nil {
-			return fmt.Errorf("render board HTML: %w", err)
+			return fmt.Errorf("render scoped board HTML: %w", err)
 		}
 		if err := os.WriteFile(*output, []byte(html), 0o644); err != nil {
-			return fmt.Errorf("write board HTML: %w", err)
+			return fmt.Errorf("write scoped board HTML: %w", err)
 		}
 	}
 	return nil
+}
+
+type boardScopeOptions struct {
+	EpicID   string
+	RootID   string
+	Depth    *int
+	MaxNodes *int
+}
+
+type boardScopeIssue struct {
+	ID              string `json:"id"`
+	DisplayID       string `json:"display_id"`
+	Type            string `json:"type"`
+	EffectiveStatus string `json:"effective_status"`
+	Title           string `json:"title"`
+}
+
+type boardExportScope struct {
+	Kind                  string            `json:"scope_kind"`
+	RootID                string            `json:"root_id"`
+	RootDisplayID         string            `json:"root_display_id"`
+	IncludedCount         int               `json:"included_count"`
+	Truncated             bool              `json:"truncated"`
+	CrossBoundaryIncoming int               `json:"cross_boundary_incoming"`
+	CrossBoundaryOutgoing int               `json:"cross_boundary_outgoing"`
+	Included              []boardScopeIssue `json:"included"`
+}
+
+func (c *CLI) buildScopedBoardSnapshot(ctx context.Context, base domain.BoardResult, opts boardScopeOptions) (domain.BoardResult, boardExportScope, error) {
+	if c.services.IssueService == nil || c.services.GraphService == nil {
+		return domain.BoardResult{}, boardExportScope{}, fmt.Errorf("issue and graph services are required for scoped export")
+	}
+	targetRef := opts.EpicID
+	scopeKind := "epic"
+	if opts.RootID != "" {
+		targetRef = opts.RootID
+		scopeKind = "graph"
+	}
+	rootIssue, err := c.services.IssueService.GetIssue(ctx, targetRef)
+	if err != nil {
+		return domain.BoardResult{}, boardExportScope{}, err
+	}
+	if rootIssue.ArchivedAt != nil {
+		return domain.BoardResult{}, boardExportScope{}, NewUsageError(fmt.Sprintf("cannot export archived issue %s", targetRef))
+	}
+	if scopeKind == "epic" && rootIssue.Type != domain.TypeEpic {
+		return domain.BoardResult{}, boardExportScope{}, NewUsageError(fmt.Sprintf("--epic target %s is %s, expected epic", rootIssue.DisplayID, rootIssue.Type))
+	}
+
+	const maxScopedNodes = 500
+	var (
+		retainedNodes []domain.IssueProjection
+		candidateEdges []domain.GraphEdge
+		truncated     bool
+		truncReason   *string
+	)
+	if scopeKind == "epic" {
+		rootProj, err := c.services.IssueService.GetIssueProjection(ctx, rootIssue.ID)
+		if err != nil {
+			return domain.BoardResult{}, boardExportScope{}, err
+		}
+		retainedNodes = append(retainedNodes, rootProj)
+		cursor := ""
+		for len(retainedNodes) < maxScopedNodes {
+			parentID := rootIssue.ID
+			page, err := c.services.IssueService.ListIssues(ctx, domain.ListIssuesInput{
+				ParentIssueID:   &parentID,
+				IncludeArchived: false,
+				Limit:           100,
+				Cursor:          cursor,
+			})
+			if err != nil {
+				return domain.BoardResult{}, boardExportScope{}, err
+			}
+			for _, item := range page.Items {
+				if len(retainedNodes) >= maxScopedNodes {
+					truncated = true
+					break
+				}
+				retainedNodes = append(retainedNodes, item)
+			}
+			if !page.HasMore || page.NextCursor == nil || *page.NextCursor == "" || truncated {
+				if page.HasMore {
+					truncated = true
+				}
+				break
+			}
+			cursor = *page.NextCursor
+		}
+		includeHierarchy := true
+		includeTerminal := true
+		limit := maxScopedNodes
+		graph, err := c.services.GraphService.GetIssueGraph(ctx, domain.GetIssueGraphInput{
+			RootIssueID:      rootIssue.ID,
+			MaxNodes:         &limit,
+			IncludeHierarchy: &includeHierarchy,
+			IncludeTerminal:  &includeTerminal,
+		})
+		if err != nil {
+			return domain.BoardResult{}, boardExportScope{}, err
+		}
+		candidateEdges = append(candidateEdges, graph.Edges...)
+		candidateEdges = append(candidateEdges, base.PlanningGraph.Edges...)
+		if graph.Truncated {
+			truncated = true
+		}
+	} else {
+		includeHierarchy := true
+		includeTerminal := true
+		input := domain.GetIssueGraphInput{
+			RootIssueID:      rootIssue.ID,
+			Depth:            opts.Depth,
+			MaxNodes:         opts.MaxNodes,
+			IncludeHierarchy: &includeHierarchy,
+			IncludeTerminal:  &includeTerminal,
+		}
+		graph, err := c.services.GraphService.GetIssueGraph(ctx, input)
+		if err != nil {
+			return domain.BoardResult{}, boardExportScope{}, err
+		}
+		retainedNodes = graph.Nodes
+		candidateEdges = append(candidateEdges, graph.Edges...)
+		candidateEdges = append(candidateEdges, base.PlanningGraph.Edges...)
+		truncated = graph.Truncated
+		truncReason = copyOptionalString(graph.TruncationReason)
+	}
+
+	inScope := make(map[string]struct{}, len(retainedNodes))
+	included := make([]boardScopeIssue, 0, len(retainedNodes))
+	statusTotals := make(map[domain.EffectiveStatus]int64)
+	displayIDs := make(map[string]string, len(retainedNodes))
+	titles := make(map[string]string, len(retainedNodes))
+
+	dedupNodes := make([]domain.IssueProjection, 0, len(retainedNodes))
+	for _, node := range retainedNodes {
+		if node.ArchivedAt != nil {
+			continue
+		}
+		if _, exists := inScope[node.ID]; exists {
+			continue
+		}
+		inScope[node.ID] = struct{}{}
+		dedupNodes = append(dedupNodes, node)
+		displayID := node.DisplayID
+		if displayID == "" {
+			displayID = node.ID
+		}
+		displayIDs[node.ID] = displayID
+		titles[node.ID] = node.Title
+		statusTotals[node.EffectiveStatus]++
+		included = append(included, boardScopeIssue{
+			ID:              node.ID,
+			DisplayID:       displayID,
+			Type:            string(node.Type),
+			EffectiveStatus: string(node.EffectiveStatus),
+			Title:           node.Title,
+		})
+	}
+
+	type edgeKey struct {
+		src, dst, typ string
+	}
+	seenEdges := make(map[edgeKey]struct{})
+	intraEdges := make([]domain.GraphEdge, 0)
+	incomingCross := 0
+	outgoingCross := 0
+	for _, edge := range candidateEdges {
+		key := edgeKey{edge.SourceIssueID, edge.TargetIssueID, edge.Type}
+		if _, exists := seenEdges[key]; exists {
+			continue
+		}
+		seenEdges[key] = struct{}{}
+		_, srcIn := inScope[edge.SourceIssueID]
+		_, dstIn := inScope[edge.TargetIssueID]
+		if srcIn && dstIn {
+			intraEdges = append(intraEdges, edge)
+		} else if srcIn && !dstIn {
+			outgoingCross++
+		} else if !srcIn && dstIn {
+			incomingCross++
+		}
+	}
+
+	// Recompute aggregate counts strictly over retained in-scope issues.
+	statusOrder := []domain.EffectiveStatus{
+		domain.EffectiveStatusOpen,
+		domain.EffectiveStatusReady,
+		domain.EffectiveStatusInProgress,
+		domain.EffectiveStatusBlocked,
+		domain.EffectiveStatusReview,
+		domain.EffectiveStatusDone,
+		domain.EffectiveStatusCancelled,
+	}
+	scopedCounts := make([]domain.EffectiveStatusCount, 0, len(statusOrder))
+	for _, st := range statusOrder {
+		scopedCounts = append(scopedCounts, domain.EffectiveStatusCount{
+			EffectiveStatus: st,
+			Count:           statusTotals[st],
+		})
+	}
+
+	// Redact every side collection strictly to in-scope issue IDs.
+	scopedAttempts := make([]domain.ActiveAttemptSummary, 0)
+	allowedAttempts := make(map[string]struct{})
+	for _, att := range base.ActiveAttempts {
+		if _, ok := inScope[att.IssueID]; ok {
+			scopedAttempts = append(scopedAttempts, att)
+			allowedAttempts[att.AttemptID] = struct{}{}
+		}
+	}
+	scopedGates := make([]domain.AttemptGateProgress, 0)
+	for _, g := range base.AttemptGates {
+		if _, ok := allowedAttempts[g.AttemptID]; ok {
+			scopedGates = append(scopedGates, g)
+		}
+	}
+	scopedReservations := make([]domain.Reservation, 0)
+	for _, res := range base.ActiveReservations {
+		if _, ok := inScope[res.IssueID]; ok {
+			scopedReservations = append(scopedReservations, res)
+		}
+	}
+	scopedBlocked := make([]domain.IssueProjection, 0)
+	for _, iss := range base.BlockedIssues {
+		if _, ok := inScope[iss.ID]; ok {
+			scopedBlocked = append(scopedBlocked, iss)
+		}
+	}
+	scopedReviews := make([]domain.ReviewRequest, 0)
+	scopedReviewStates := make(map[string]domain.BoardReviewState)
+	for _, rev := range base.ReviewRequests {
+		if _, ok := inScope[rev.IssueID]; ok {
+			scopedReviews = append(scopedReviews, rev)
+			if st, exists := base.ReviewStates[rev.ID]; exists {
+				scopedReviewStates[rev.ID] = st
+			}
+		}
+	}
+	entryPoints := make([]string, 0)
+	for _, id := range base.PlanningGraph.EntryPoints {
+		if _, ok := inScope[id]; ok {
+			entryPoints = append(entryPoints, id)
+		}
+	}
+	blockingNodes := make([]string, 0)
+	seenBlocking := make(map[string]struct{})
+	for _, edge := range intraEdges {
+		if edge.Type == string(domain.RelationTypeBlocks) {
+			if _, exists := seenBlocking[edge.SourceIssueID]; !exists {
+				seenBlocking[edge.SourceIssueID] = struct{}{}
+				blockingNodes = append(blockingNodes, edge.SourceIssueID)
+			}
+		}
+	}
+
+	scopedBoard := domain.BoardResult{
+		ProjectID:          base.ProjectID,
+		GeneratedAt:        base.GeneratedAt,
+		StatusCounts:       scopedCounts,
+		ActiveAttempts:     scopedAttempts,
+		AttemptGates:       scopedGates,
+		ActiveReservations: scopedReservations,
+		BlockedIssues:      scopedBlocked,
+		ReviewRequests:     scopedReviews,
+		ReviewStates:       scopedReviewStates,
+		IssueDisplayIDs:    displayIDs,
+		IssueTitles:        titles,
+		PlanningGraph: domain.GraphResult{
+			RootIssueID:      copyOptionalString(&rootIssue.ID),
+			Nodes:            dedupNodes,
+			Edges:            intraEdges,
+			EntryPoints:      entryPoints,
+			BlockingNodes:    blockingNodes,
+			Truncated:        truncated,
+			TruncationReason: truncReason,
+			Summary: domain.GraphSummary{
+				NodeCount:         len(dedupNodes),
+				EdgeCount:         len(intraEdges),
+				EntryPointCount:   len(entryPoints),
+				BlockingNodeCount: len(blockingNodes),
+			},
+		},
+		Truncation: domain.BoardTruncation{},
+	}
+
+	scope := boardExportScope{
+		Kind:                  scopeKind,
+		RootID:                rootIssue.ID,
+		RootDisplayID:         rootIssue.DisplayID,
+		IncludedCount:         len(included),
+		Truncated:             truncated,
+		CrossBoundaryIncoming: incomingCross,
+		CrossBoundaryOutgoing: outgoingCross,
+		Included:              included,
+	}
+	return scopedBoard, scope, nil
+}
+
+func (c *CLI) writeBoardScopePreviewTable(scope boardExportScope) error {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("scope\t%s\n", scope.Kind))
+	b.WriteString(fmt.Sprintf("root\t%s\n", scope.RootDisplayID))
+	b.WriteString(fmt.Sprintf("included_count\t%d\n", scope.IncludedCount))
+	b.WriteString(fmt.Sprintf("truncated\t%t\n", scope.Truncated))
+	b.WriteString(fmt.Sprintf("cross_boundary_incoming\t%d\n", scope.CrossBoundaryIncoming))
+	b.WriteString(fmt.Sprintf("cross_boundary_outgoing\t%d\n", scope.CrossBoundaryOutgoing))
+	b.WriteString("\nincluded_issues\n")
+	b.WriteString("display_id\ttype\teffective_status\ttitle\n")
+	for _, item := range scope.Included {
+		b.WriteString(fmt.Sprintf("%s\t%s\t%s\t%s\n", item.DisplayID, item.Type, item.EffectiveStatus, escapeTableValue(item.Title)))
+	}
+	_, err := fmt.Fprint(c.stdoutWriter(), b.String())
+	return err
 }
 
 func (c *CLI) writeIssueListTable(page domain.IssueList) error {
@@ -843,6 +1231,7 @@ func mermaidNodeID(node domain.IssueProjection, index int) string {
 func escapeMermaidValue(value string) string {
 	value = strings.ReplaceAll(value, "\\", "\\\\")
 	value = strings.ReplaceAll(value, "\"", "\\\"")
+	value = strings.ReplaceAll(value, "\r", " ")
 	value = strings.ReplaceAll(value, "\n", " ")
 	return value
 }

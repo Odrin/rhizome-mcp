@@ -26,6 +26,9 @@ type boardCommonViewModel struct {
 	ActiveReservationsTruncated bool
 	BlockedIssuesTruncated      bool
 	ReviewRequestsTruncated     bool
+	ScopeBanner                 string
+	ScopeCrossBoundaryNote      string
+	ScopeTruncatedNote          string
 }
 
 type boardStaticPageViewModel struct {
@@ -316,6 +319,30 @@ func newBoardStaticPageViewModel(result domain.BoardResult) boardStaticPageViewM
 	return boardStaticPageViewModel{
 		boardCommonViewModel: common,
 	}
+}
+
+func newScopedBoardStaticPageViewModel(result domain.BoardResult, scope boardExportScope) boardStaticPageViewModel {
+	vm := newBoardStaticPageViewModel(result)
+	vm.ScopeBanner = fmtScopeBanner(scope)
+	if scope.CrossBoundaryIncoming > 0 || scope.CrossBoundaryOutgoing > 0 {
+		vm.ScopeCrossBoundaryNote = fmtCrossBoundaryNote(scope)
+	}
+	if scope.Truncated {
+		vm.ScopeTruncatedNote = "Scoped snapshot is truncated to the export node budget; additional in-scope issues or edges may exist."
+	}
+	return vm
+}
+
+func fmtScopeBanner(scope boardExportScope) string {
+	root := scope.RootDisplayID
+	if root == "" {
+		root = scope.RootID
+	}
+	return "Scoped offline export (" + scope.Kind + ": " + root + ") — " + strconv.Itoa(len(scope.Included)) + " included issue(s). Counts below reflect only this scope."
+}
+
+func fmtCrossBoundaryNote(scope boardExportScope) string {
+	return "Cross-boundary edges omitted for redaction: " + strconv.Itoa(scope.CrossBoundaryIncoming) + " incoming, " + strconv.Itoa(scope.CrossBoundaryOutgoing) + " outgoing."
 }
 
 func newBoardServedPageViewModel(result domain.BoardResult, state servedBoardSearchState) boardServedPageViewModel {

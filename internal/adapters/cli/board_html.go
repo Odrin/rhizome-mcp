@@ -19,6 +19,11 @@ func renderBoardHTML(result domain.BoardResult) (string, error) {
 	return renderBoardTemplate("boardStaticPage", vm)
 }
 
+func renderScopedBoardHTML(result domain.BoardResult, scope boardExportScope) (string, error) {
+	vm := newScopedBoardStaticPageViewModel(result, scope)
+	return renderBoardTemplate("boardStaticPage", vm)
+}
+
 func renderServedBoardHTML(result domain.BoardResult) (string, error) {
 	return renderServedBoardHTMLWithSearchStateAndETag(result, servedBoardSearchState{}, "")
 }

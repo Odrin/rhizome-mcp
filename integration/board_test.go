@@ -2282,3 +2282,146 @@ func TestIntegrationBoardServeIssueHistory(t *testing.T) {
 		t.Fatalf("invalid cursor activity = %d, want 400", badCursorResp.StatusCode)
 	}
 }
+
+func TestIntegrationBoardScopedExport(t *testing.T) {
+	t.Parallel()
+	env := newIntegrationEnvironment(t)
+	session := env.connect(t)
+
+	epic := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "epic", "title": "Scoped Export Epic", "status": "open",
+	})
+	child := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Included <script>alert(1)</script> child", "parent_issue_id": epic.DisplayID, "status": "ready",
+	})
+	archivedChild := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "ARCHIVED_CHILD_SECRET", "parent_issue_id": epic.DisplayID, "status": "open",
+	})
+	if res := callIntegrationTool(t, session, "archive_issue", map[string]any{
+		"issue_id": archivedChild.DisplayID, "expected_version": 1,
+	}); res.IsError {
+		t.Fatalf("archive_issue archivedChild failed: %#v", res)
+	}
+	archivedTask := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "ARCHIVED_TASK_SECRET", "status": "open",
+	})
+	if res := callIntegrationTool(t, session, "archive_issue", map[string]any{
+		"issue_id": archivedTask.DisplayID, "expected_version": 1,
+	}); res.IsError {
+		t.Fatalf("archive_issue archivedTask failed: %#v", res)
+	}
+	archivedEpic := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "epic", "title": "ARCHIVED_EPIC_SECRET", "status": "open",
+	})
+	if res := callIntegrationTool(t, session, "archive_issue", map[string]any{
+		"issue_id": archivedEpic.DisplayID, "expected_version": 1,
+	}); res.IsError {
+		t.Fatalf("archive_issue archivedEpic failed: %#v", res)
+	}
+	unrelated := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "UNRELATED_SECRET_TITLE", "status": "ready",
+	})
+	unrelatedBlocked := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "UNRELATED_BLOCKED_TITLE", "status": "blocked", "blocked_reason": "UNRELATED_SECRET_REASON",
+	})
+	claimUnrelated := callIntegrationTool(t, session, "claim_issue", map[string]any{
+		"issue_id":      unrelated.DisplayID,
+		"lease_seconds": 600,
+		"resources":     []map[string]any{{"kind": "file", "path": "secret/unrelated_path.go"}},
+	})
+	if claimUnrelated.IsError {
+		t.Fatalf("claim unrelated failed: %#v", claimUnrelated)
+	}
+	if res := callIntegrationTool(t, session, "manage_issue_relation", map[string]any{
+		"action":          "add",
+		"source_issue_id": unrelated.DisplayID,
+		"target_issue_id": child.DisplayID,
+		"relation_type":   "blocks",
+	}); res.IsError {
+		t.Fatalf("manage_issue_relation failed: %#v", res)
+	}
+
+	// 1. Epic preview JSON.
+	previewJSON := runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--epic", epic.DisplayID, "--preview", "--format", "json")
+	var preview struct {
+		ScopeKind             string `json:"scope_kind"`
+		RootDisplayID         string `json:"root_display_id"`
+		IncludedCount         int    `json:"included_count"`
+		CrossBoundaryIncoming int    `json:"cross_boundary_incoming"`
+		Included              []struct {
+			DisplayID string `json:"display_id"`
+		} `json:"included"`
+	}
+	if err := json.Unmarshal(previewJSON, &preview); err != nil {
+		t.Fatalf("decode epic preview JSON: %v\n%s", err, previewJSON)
+	}
+	if preview.ScopeKind != "epic" || preview.RootDisplayID != epic.DisplayID || preview.IncludedCount != 2 || preview.CrossBoundaryIncoming < 1 {
+		t.Fatalf("unexpected epic preview: %+v", preview)
+	}
+	if strings.Contains(string(previewJSON), "UNRELATED_SECRET_TITLE") || strings.Contains(string(previewJSON), "ARCHIVED_CHILD_SECRET") {
+		t.Fatalf("preview leaked unrelated or archived title: %s", previewJSON)
+	}
+
+	// 2. Epic scoped offline HTML export omits unrelated secrets and escapes hostile title.
+	scopedPath := filepath.Join(t.TempDir(), "scoped.html")
+	runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--epic", epic.DisplayID, "--output", scopedPath)
+	scopedBytes, err := os.ReadFile(scopedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopedHTML := string(scopedBytes)
+	for _, want := range []string{"Scoped offline export (epic: " + epic.DisplayID + ")", "Cross-boundary edges omitted for redaction:", child.DisplayID} {
+		if !strings.Contains(scopedHTML, want) {
+			t.Fatalf("scoped HTML missing %q:\n%s", want, scopedHTML)
+		}
+	}
+	for _, forbidden := range []string{"UNRELATED_SECRET_TITLE", "UNRELATED_BLOCKED_TITLE", "UNRELATED_SECRET_REASON", "ARCHIVED_CHILD_SECRET", "secret/unrelated_path.go", unrelated.DisplayID, unrelatedBlocked.DisplayID, archivedChild.DisplayID, "<script>", "http://", "https://", "/issues/"} {
+		if strings.Contains(scopedHTML, forbidden) {
+			t.Fatalf("scoped HTML leaked %q:\n%s", forbidden, scopedHTML)
+		}
+	}
+
+	// 3. Root-scoped fragment with depth/max-nodes truncation works.
+	fragPreview := runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--root", epic.DisplayID, "--depth", "1", "--max-nodes", "1", "--preview", "--format", "table")
+	for _, want := range []string{"scope\tgraph", epic.DisplayID, "truncated\ttrue"} {
+		if !strings.Contains(string(fragPreview), want) {
+			t.Fatalf("root preview table missing %q:\n%s", want, fragPreview)
+		}
+	}
+	truncPath := filepath.Join(t.TempDir(), "truncated.html")
+	runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--root", epic.DisplayID, "--depth", "1", "--max-nodes", "1", "--output", truncPath)
+	truncBytes, err := os.ReadFile(truncPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(truncBytes), "Scoped snapshot is truncated") {
+		t.Fatalf("truncated HTML missing truncation notice:\n%s", truncBytes)
+	}
+
+	// 4. Default unscoped export remains untouched (no scope notice banner).
+	fullPath := filepath.Join(t.TempDir(), "full.html")
+	runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--output", fullPath)
+	fullBytes, err := os.ReadFile(fullPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(fullBytes), "Scoped offline export") || strings.Contains(string(fullBytes), "scope-notice") {
+		t.Fatalf("default unscoped HTML unexpectedly contained scope notice")
+	}
+
+	// 5. Invalid flag combinations and non-epic/unknown/archived targets fail clearly.
+	for _, badArgs := range [][]string{
+		{"board", "--epic", epic.DisplayID, "--root", child.DisplayID},
+		{"board", "--serve", "--epic", epic.DisplayID},
+		{"board", "--depth", "1"},
+		{"board", "--preview"},
+		{"board", "--epic", epic.DisplayID, "--preview", "--output", filepath.Join(t.TempDir(), "no.html")},
+		{"board", "--epic", child.DisplayID},
+		{"board", "--epic", archivedEpic.DisplayID},
+		{"board", "--root", archivedTask.DisplayID},
+		{"board", "--root", "ISSUE-99999"},
+	} {
+		args := append([]string{"--data-root", env.dataRoot}, badArgs...)
+		runIntegrationCommandExpectingFailure(t, env.repository, args...)
+	}
+}
