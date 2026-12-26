@@ -34,6 +34,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   (event: "update:hoverOpen", open: boolean): void;
+  (event: "dismissHover"): void;
   (event: "update:dialogOpen", open: boolean): void;
   (event: "contentPointerEnter"): void;
   (event: "contentPointerLeave"): void;
@@ -74,9 +75,8 @@ function handleDialogCloseAutoFocus(event: Event): void {
         data-prompt-hover-card
         @pointerenter="emit('contentPointerEnter')"
         @pointerleave="emit('contentPointerLeave')"
-        @escape-key-down="emit('update:hoverOpen', false)"
-        @pointer-down-outside="emit('update:hoverOpen', false)"
-        @interact-outside="emit('update:hoverOpen', false)"
+        @escape-key-down="emit('dismissHover')"
+        @pointer-down-outside="emit('dismissHover')"
       >
         <div class="prompt-hover-title">{{ title }}</div>
         <pre class="prompt-preview-pre" data-prompt-hover-text>{{ text }}</pre>

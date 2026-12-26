@@ -77,6 +77,7 @@ test("sorts active attempts by expiry, calibrates skew, warns at 2m, coalesces z
 
     await page.goto(fixture.url);
     await expect(app.locator(".connection")).toHaveText("Live");
+    await page.clock.pauseAt(await page.evaluate(() => Date.now()));
 
     // Deliver the custom snapshot via one real SSE-triggered update.
     deliverCustomSnapshot = true;
@@ -221,6 +222,7 @@ test("coalesces simultaneous zero crossings into one refresh and re-arms on rene
 
     await page.goto(fixture.url);
     await expect(app.locator(".connection")).toHaveText("Live");
+    await page.clock.pauseAt(await page.evaluate(() => Date.now()));
 
     deliverSimultaneous = true;
     await fixture.call("update_issue", {
@@ -313,6 +315,7 @@ test("pauses timer when hidden, marks stale leases uncertain without removal, an
 
     await page.goto(fixture.url);
     await expect(app.locator(".connection")).toHaveText("Live");
+    await page.clock.pauseAt(await page.evaluate(() => Date.now()));
 
     deliverShortLease = true;
     await fixture.call("update_issue", {

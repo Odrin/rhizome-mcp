@@ -121,6 +121,21 @@ function closeHover(): void {
   hoverOpen.value = false;
 }
 
+function onHoverOpenUpdate(nextOpen: boolean): void {
+  if (!nextOpen) {
+    if (
+      typeof document !== "undefined" &&
+      document.activeElement === primaryBtnRef.value
+    ) {
+      return;
+    }
+    hoverOpen.value = false;
+    clearHoverTimers();
+    return;
+  }
+  hoverOpen.value = true;
+}
+
 function scheduleClose(): void {
   clearCloseTimer();
   closeTimer = globalThis.setTimeout(() => {
@@ -327,7 +342,8 @@ onUnmounted(() => {
         :disabled="activePreview ? (!!activePreview.disabled || activePreview.text.length === 0) : true"
         :invoker="dialogInvoker"
         :copied="isCopied"
-        @update:hover-open="(v) => { hoverOpen = v; if (!v) clearHoverTimers(); }"
+        @update:hover-open="onHoverOpenUpdate"
+        @dismiss-hover="closeHover"
         @update:dialog-open="(v) => { dialogOpen = v; if (!v) previewDescriptor = null; }"
         @content-pointer-enter="onCardPointerEnter"
         @content-pointer-leave="onCardPointerLeave"
