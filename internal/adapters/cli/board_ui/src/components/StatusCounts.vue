@@ -189,24 +189,6 @@ const items = computed<StatusCountItem[]>(() => {
   .status-count-card:nth-child(3n + 1) {
     border: 0;
   }
-  .status-count-card :deep(.status-label) {
-    color: var(--muted);
-  }
-  .status-count-card :deep(.status-label.ready .icon) {
-    color: var(--ready);
-  }
-  .status-count-card :deep(.status-label.running .icon) {
-    color: var(--running);
-  }
-  .status-count-card :deep(.status-label.blocked .icon) {
-    color: var(--blocked);
-  }
-  .status-count-card :deep(.status-label.review .icon) {
-    color: var(--review);
-  }
-  .status-count-card :deep(.status-label.done .icon) {
-    color: var(--done);
-  }
   .status-count-value {
     font-size: 21px;
     line-height: 24px;

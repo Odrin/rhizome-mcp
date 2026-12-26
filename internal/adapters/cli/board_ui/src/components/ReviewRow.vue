@@ -282,4 +282,17 @@ const age = computed(() => {
   color: var(--ink);
   overflow-wrap: anywhere;
 }
+@media (max-width: 720px) {
+  .review-row {
+    position: relative;
+  }
+  .review-issue {
+    padding-right: 40px;
+  }
+  .row-toggle {
+    position: absolute;
+    top: var(--s3);
+    right: var(--s4);
+  }
+}
 </style>

@@ -884,4 +884,9 @@ watch(
     display: none;
   }
 }
+@media (max-width: 480px) {
+  .view-toggle {
+    margin-left: 0;
+  }
+}
 </style>

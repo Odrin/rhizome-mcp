@@ -31,6 +31,9 @@ test("seeded ISSUE-2 opens without false stale, updates only its JSON resource, 
     const activityPanel = app.locator(".activity-panel");
     const activityRows = activityPanel.locator(".activity-row");
     await expect(activityRows).not.toHaveCount(0);
+    await expect(activityPanel.locator(".activity-kind").first()).toBeVisible();
+    const activityText = await activityPanel.locator(".activity-list").innerText();
+    expect(activityText).not.toMatch(/\b(issue_created|attempt_started|decision_recorded|comment_added|reservation_reserved|relation_added)\b/);
     const panelBody = await activityPanel.locator(".board-panel-body").boundingBox();
     const row = await activityRows.first().boundingBox();
     expect(row!.x).toBeCloseTo(panelBody!.x, 1);

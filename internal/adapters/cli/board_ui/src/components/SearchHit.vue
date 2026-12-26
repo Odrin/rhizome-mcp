@@ -144,10 +144,10 @@ function handleOwnerClick(event: MouseEvent) {
           ><template v-else>{{ seg.text }}</template></template
         >
       </p>
-      <details>
-        <summary aria-label="Record details">⋯</summary>
-        <code>{{ hit.entity_id }}</code
-        ><span v-if="!ownerTarget"> · No owning issue</span>
+      <details class="hit-details">
+        <summary aria-label="Record details">Details</summary>
+        <code class="hit-record-id">{{ hit.entity_id }}</code>
+        <span v-if="!ownerTarget"> · No owning issue</span>
       </details>
     </div>
     <div v-if="ownerTarget" class="search-hit-owner" @click="handleOwnerClick">
@@ -183,19 +183,31 @@ function handleOwnerClick(event: MouseEvent) {
 .hit-icon {
   color: var(--accent);
 }
-.hit-content summary {
-  cursor: pointer;
-  color: var(--muted);
-}
 .search-hit-title {
   display: block;
   font-size: 15px;
   margin-top: var(--s1);
 }
-.hit-content details {
-  display: inline-block;
+.hit-details {
+  margin-top: var(--s2);
   font: var(--small);
   color: var(--muted);
+}
+.hit-details summary {
+  display: inline-block;
+  cursor: pointer;
+  color: var(--muted);
+  font: var(--small);
+}
+.hit-details summary:hover {
+  color: var(--accent);
+}
+.hit-record-id {
+  display: block;
+  margin-top: var(--s1);
+  font: var(--code);
+  color: var(--muted);
+  word-break: break-all;
 }
 .search-hit-title {
   font-weight: 600;

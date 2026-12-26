@@ -52,6 +52,13 @@ test("orders reviews oldest-first by default and updates server-evaluated freshn
     await expect(rows.nth(0).locator(".review-meta")).toContainText(`v${i1.version}`);
     await expect(rows.nth(0).locator(".review-meta")).toContainText(/ago$/);
 
+    // At 390px mobile, ReviewRow expand toggle sits pinned near the top-right corner.
+    await page.setViewportSize({ width: 390, height: 844 });
+    const rowBox = await rows.nth(0).boundingBox();
+    const toggleBox = await rows.nth(0).locator(".row-toggle").boundingBox();
+    expect(toggleBox!.y - rowBox!.y).toBeLessThan(28);
+    await page.setViewportSize({ width: 1280, height: 900 });
+
     // Toggle Newest first -> ISSUE-2 before ISSUE-1, then back to Oldest first.
     await app.getByRole("button", { name: "Newest first" }).click();
     await expect(rows.nth(0)).toContainText("ISSUE-2");

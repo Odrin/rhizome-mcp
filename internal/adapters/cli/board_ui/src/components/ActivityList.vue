@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import type { NormalizedActivityItem } from "../api/issue";
+import {
+  formatActivityEntityType,
+  type NormalizedActivityItem,
+} from "../api/issue";
 import EmptyState from "./EmptyState.vue";
 
 withDefaults(
@@ -31,7 +34,12 @@ const emit = defineEmits<{
     />
     <ul v-else class="activity-items">
       <li v-for="item in items" :key="item.key" class="activity-row">
-        <div class="activity-summary">{{ item.summary }}</div>
+        <div class="activity-main">
+          <span class="activity-kind">{{
+            formatActivityEntityType(item.entityType)
+          }}</span>
+          <span class="activity-summary">{{ item.summary }}</span>
+        </div>
         <time
           v-if="item.occurredAt"
           class="activity-time"
@@ -98,10 +106,28 @@ const emit = defineEmits<{
 .activity-row:first-child {
   border-top: 0;
 }
+.activity-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  min-width: 0;
+}
+.activity-kind {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--subtle);
+  color: var(--muted);
+  font: var(--small);
+  white-space: nowrap;
+}
 .activity-summary {
   color: var(--ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  min-width: 0;
 }
 .activity-empty,
 .activity-more {

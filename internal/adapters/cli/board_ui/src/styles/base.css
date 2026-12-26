@@ -180,6 +180,7 @@ body:has(> #board-app:not([hidden])) {
 }
 .board-panel h2 {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: center;
   margin: 0;

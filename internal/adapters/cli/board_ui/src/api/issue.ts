@@ -125,63 +125,106 @@ export function formatUTC(value: unknown): string {
   return `${date.toISOString().replace("T", " ").slice(0, 19)} UTC`;
 }
 
+const BARE_ENTITY_FALLBACKS = new Set([
+  "attempt",
+  "review",
+  "event",
+  "comment",
+  "decision",
+  "artifact",
+  "reservation",
+]);
+
+const ACTIVITY_TYPE_LABELS: Record<string, string> = {
+  comment: "Comment",
+  decision: "Decision",
+  attempt: "Attempt",
+  attempt_note: "Note",
+  review: "Review",
+  reservation: "Reservation",
+  artifact: "Artifact",
+  gate_evidence: "Gate",
+  event: "Event",
+};
+
+export function humanizeActivityText(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return value;
+  if (
+    /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(trimmed) ||
+    BARE_ENTITY_FALLBACKS.has(trimmed)
+  ) {
+    const spaced = trimmed.replaceAll("_", " ");
+    return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+  }
+  return value;
+}
+
+export function formatActivityEntityType(entityType: string): string {
+  const key = entityType.trim().toLowerCase();
+  if (!key) return "Event";
+  return ACTIVITY_TYPE_LABELS[key] ?? humanizeActivityText(key);
+}
+
 function summarizeActivity(raw: Record<string, unknown>): string {
   const entityType = nonEmptyString(raw.entity_type) ?? "event";
   switch (entityType) {
     case "comment": {
       const comment = asRecord(raw.comment);
-      return nonEmptyString(comment?.content) ?? entityType;
+      return nonEmptyString(comment?.content) ?? humanizeActivityText(entityType);
     }
     case "decision": {
       const decision = asRecord(raw.decision);
       return (
         nonEmptyString(decision?.title) ??
         nonEmptyString(decision?.summary) ??
-        entityType
+        humanizeActivityText(entityType)
       );
     }
     case "attempt": {
       const attempt = asRecord(raw.attempt);
       return (
         nonEmptyString(attempt?.ResultSummary) ??
-        nonEmptyString(attempt?.FailureReasonCode) ??
-        entityType
+        (nonEmptyString(attempt?.FailureReasonCode)
+          ? humanizeActivityText(nonEmptyString(attempt?.FailureReasonCode)!)
+          : humanizeActivityText(entityType))
       );
     }
     case "review": {
       const review = asRecord(raw.review);
-      return nonEmptyString(review?.Status) ?? entityType;
+      const status = nonEmptyString(review?.Status);
+      return status ? humanizeActivityText(status) : humanizeActivityText(entityType);
     }
     case "event": {
       const event = asRecord(raw.event);
-      return nonEmptyString(event?.event_type) ?? entityType;
+      return humanizeActivityText(nonEmptyString(event?.event_type) ?? entityType);
     }
     case "artifact": {
       const artifact = asRecord(raw.artifact);
       return (
         nonEmptyString(artifact?.Title) ??
         nonEmptyString(artifact?.URI) ??
-        entityType
+        humanizeActivityText(entityType)
       );
     }
     case "attempt_note": {
       const note = asRecord(raw.attempt_note);
-      return nonEmptyString(note?.Content) ?? entityType;
+      return nonEmptyString(note?.Content) ?? humanizeActivityText(entityType);
     }
     case "reservation": {
       const res = asRecord(raw.reservation);
-      return nonEmptyString(res?.DisplayValue) ?? entityType;
+      return nonEmptyString(res?.DisplayValue) ?? humanizeActivityText(entityType);
     }
     case "gate_evidence": {
       const evidence = asRecord(raw.gate_evidence);
       return (
         nonEmptyString(evidence?.Summary) ??
         nonEmptyString(evidence?.Key) ??
-        entityType
+        humanizeActivityText(entityType)
       );
     }
     default:
-      return entityType;
+      return humanizeActivityText(entityType);
   }
 }
 

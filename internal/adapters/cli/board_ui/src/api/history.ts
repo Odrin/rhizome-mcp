@@ -1,5 +1,6 @@
 import {
   formatUTC,
+  humanizeActivityText,
   type NormalizedActivityItem,
   type NormalizedReservation,
 } from "./issue";
@@ -82,7 +83,9 @@ export async function fetchIssueActivityPage(
       key: `${entityType}::${entityId}`,
       entityType,
       entityId,
-      summary: typeof row.summary === "string" ? row.summary : entityType,
+      summary: humanizeActivityText(
+        typeof row.summary === "string" ? row.summary : entityType,
+      ),
       occurredAt: formatUTC(row.occurred_at),
     };
   });
