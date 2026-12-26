@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import ThemeSelector from "./ThemeSelector.vue";
 import ConnectionStatus from "./ConnectionStatus.vue";
 import ChangesFeed from "./ChangesFeed.vue";
+import SavedViews from "./SavedViews.vue";
 import { isIssuesHash } from "../api/issues";
 import { isGraphHash } from "../graph/focus";
 const props = defineProps<{
@@ -16,12 +17,16 @@ const props = defineProps<{
 }>();
 const changesOpen = ref(false);
 const changesMounted = ref(false);
+const savedViewsOpen = ref(false);
 const unreadChanges = ref(0);
 function toggleChanges() {
   changesOpen.value = !changesOpen.value;
   if (changesOpen.value) {
     changesMounted.value = true;
   }
+}
+function toggleSavedViews() {
+  savedViewsOpen.value = !savedViewsOpen.value;
 }
 const hash = ref(props.initialHash ?? location.hash);
 const sync = () => {
@@ -107,6 +112,16 @@ const active = computed(() =>
         </nav>
         <div class="board-actions">
           <button
+            v-if="page === 'board' || page === 'search'"
+            type="button"
+            class="changes-toggle-btn"
+            :aria-expanded="savedViewsOpen"
+            data-saved-views-toggle
+            @click="toggleSavedViews"
+          >
+            Views
+          </button>
+          <button
             v-if="page === 'board'"
             type="button"
             class="changes-toggle-btn"
@@ -130,6 +145,11 @@ const active = computed(() =>
       </div>
     </header>
     <div class="board-wrap board-content">
+      <SavedViews
+        v-if="(page === 'board' || page === 'search') && savedViewsOpen"
+        :project-id="projectId"
+        @close="savedViewsOpen = false"
+      />
       <ChangesFeed
         v-if="page === 'board' && changesMounted"
         v-show="changesOpen"
