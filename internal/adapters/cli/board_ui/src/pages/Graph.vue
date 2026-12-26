@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import type { BoardDTO } from "../api/decoders";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
 import { normalizeBoardGraph } from "../graph/layout";
+import { computeBlockerImpact } from "../graph/impact";
 import {
   buildGraphFocusHash,
   computeGraphFocus,
@@ -82,6 +83,10 @@ function onSelectNode(node: { id: string; displayId: string }) {
 
 const focusResult = computed(() =>
   computeGraphFocus(normalized.value, activeFocusQuery.value),
+);
+
+const blockerImpact = computed(() =>
+  computeBlockerImpact(props.data.planning_graph),
 );
 
 const suggestions = computed(() => {
@@ -297,6 +302,90 @@ const lastSyncUTC = computed(() =>
         />
       </div>
     </section>
+
+    <section class="board-panel impact-panel" data-blocker-impact>
+      <h2 tabindex="-1">
+        Blocker impact ranking
+        <small>{{ blockerImpact.entries.length }}</small>
+      </h2>
+      <div class="board-panel-body impact-body">
+        <p
+          v-if="blockerImpact.isIncomplete"
+          class="impact-partial-banner"
+          role="status"
+          data-impact-partial-banner
+        >
+          Incomplete graph snapshot — counts below are lower bounds for retained
+          nodes only and do not represent full project impact.
+        </p>
+        <p v-if="!blockerImpact.entries.length" class="impact-empty">
+          No active blocking relationships in the loaded graph.
+        </p>
+        <ol v-else class="impact-list">
+          <li
+            v-for="entry in blockerImpact.entries"
+            :key="entry.sourceId"
+            class="impact-row"
+            :data-impact-source="entry.sourceDisplayId"
+          >
+            <div class="impact-head">
+              <div class="impact-source">
+                <IssueLink
+                  :display-id="entry.sourceDisplayId"
+                  :id="entry.sourceId"
+                />
+                <strong class="impact-title">{{ entry.sourceTitle }}</strong>
+                <button
+                  type="button"
+                  class="rel-focus-btn"
+                  @click="commitFocus(entry.sourceDisplayId)"
+                >
+                  Focus
+                </button>
+              </div>
+              <div class="impact-counts">
+                <span class="impact-badge confirmed">
+                  {{ entry.isLowerBound ? "≥" : "" }}{{ entry.confirmedReleaseCount }}
+                  {{
+                    entry.confirmedReleaseCount === 1
+                      ? "confirmed release"
+                      : "confirmed releases"
+                  }}
+                </span>
+                <span class="impact-badge direct">
+                  {{ entry.isLowerBound ? "≥" : "" }}{{ entry.directTargetCount }}
+                  {{
+                    entry.directTargetCount === 1
+                      ? "direct target"
+                      : "direct targets"
+                  }}
+                </span>
+                <span v-if="entry.unknownCount > 0" class="impact-badge unknown">
+                  {{ entry.unknownCount }} unknown
+                </span>
+              </div>
+            </div>
+            <ul class="impact-targets">
+              <li
+                v-for="target in entry.targets"
+                :key="target.id"
+                class="impact-target"
+                :data-impact-classification="target.classification"
+              >
+                <IssueLink
+                  :display-id="target.displayId"
+                  :id="target.id"
+                />
+                <span class="impact-target-badge" :class="target.classification">
+                  {{ target.reason }}
+                </span>
+              </li>
+            </ul>
+          </li>
+        </ol>
+      </div>
+    </section>
+
     <details class="board-panel mermaid-card">
       <summary>
         Mermaid source <span aria-hidden="true">&lt;/&gt;</span>
@@ -518,5 +607,98 @@ const lastSyncUTC = computed(() =>
   background: color-mix(in srgb, var(--blocked) 10%, var(--panel));
   font: var(--small);
   color: var(--ink);
+}
+.impact-body {
+  display: grid;
+  gap: var(--s3);
+}
+.impact-partial-banner {
+  margin: 0;
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--running);
+  border-radius: var(--control);
+  background: color-mix(in srgb, var(--running) 10%, var(--panel));
+  font: var(--small);
+  color: var(--ink);
+}
+.impact-empty {
+  margin: 0;
+  font: var(--small);
+  color: var(--muted);
+}
+.impact-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: var(--s2);
+}
+.impact-row {
+  display: grid;
+  gap: var(--s2);
+  padding: var(--s3);
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--subtle);
+  overflow-wrap: anywhere;
+}
+.impact-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--s2);
+}
+.impact-source {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  min-width: 0;
+}
+.impact-title {
+  color: var(--ink);
+  font: var(--small);
+  font-weight: 600;
+}
+.impact-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+}
+.impact-badge,
+.impact-target-badge {
+  display: inline-block;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  font: var(--small);
+}
+.impact-badge.confirmed,
+.impact-target-badge.confirmed_release {
+  border-color: color-mix(in srgb, var(--done) 45%, var(--line));
+  color: var(--done);
+}
+.impact-badge.unknown,
+.impact-target-badge.unknown {
+  border-color: color-mix(in srgb, var(--running) 45%, var(--line));
+  color: var(--running);
+}
+.impact-targets {
+  margin: 0;
+  padding: var(--s2) 0 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+  display: grid;
+  gap: var(--s1);
+  font: var(--small);
+}
+.impact-target {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
 }
 </style>
