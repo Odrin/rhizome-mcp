@@ -59,6 +59,7 @@ test("focuses ISSUE-N and ULID locally without API calls per keystroke, highligh
     await expect(summary).toContainText("Incoming (2)");
     await expect(summary).toContainText("ISSUE-1");
     await expect(summary).toContainText("ISSUE-2");
+    await expect(app.getByRole("button", { name: "Clear", exact: true })).toHaveCount(1);
 
     // Focus ISSUE-2 by ULID -> canonicalizes fragment to ISSUE-2.
     await input.fill(issue2.id);

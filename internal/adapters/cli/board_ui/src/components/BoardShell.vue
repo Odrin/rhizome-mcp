@@ -185,6 +185,19 @@ const active = computed(() =>
   cursor: pointer;
   white-space: nowrap;
 }
+.changes-toggle-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.changes-toggle-btn[aria-expanded="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  color: var(--accent);
+}
+.changes-toggle-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
 .changes-toggle-badge {
   display: inline-flex;
   align-items: center;

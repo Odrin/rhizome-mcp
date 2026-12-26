@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from "vue";
+import { nextTick, onUnmounted, ref, watch } from "vue";
 import { SwitchRoot, SwitchThumb } from "reka-ui";
 import type { SearchDTO } from "../api/decoders";
 import { saveSearchReturnMarker } from "../api/issue";
@@ -23,16 +23,31 @@ const filters = [
   ["attempt_note", "Attempt notes"],
 ];
 const copyFeedback = ref("");
+const copiedMode = ref<"url" | "path" | null>(null);
 const manualCopyOpen = ref(false);
 const fullUrlInputRef = ref<HTMLInputElement | null>(null);
 const relativePathInputRef = ref<HTMLInputElement | null>(null);
+let copiedTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+
+function clearCopiedTimer() {
+  if (copiedTimer !== null) {
+    globalThis.clearTimeout(copiedTimer);
+    copiedTimer = null;
+  }
+}
 
 watch(
   () => search.relativeSearchPath.value,
   () => {
+    clearCopiedTimer();
+    copiedMode.value = null;
     copyFeedback.value = "";
   },
 );
+
+onUnmounted(() => {
+  clearCopiedTimer();
+});
 
 function changeArchived(value: boolean) {
   search.setIncludeArchived(value);
@@ -53,11 +68,19 @@ async function copySearchLink(mode: "url" | "path") {
       throw new Error("clipboard unavailable");
     }
     manualCopyOpen.value = false;
+    copiedMode.value = mode;
+    clearCopiedTimer();
+    copiedTimer = globalThis.setTimeout(() => {
+      copiedTimer = null;
+      copiedMode.value = null;
+    }, 2000);
     copyFeedback.value =
       mode === "path"
         ? "Copied relative path (works across server ports)."
         : "Copied search link.";
   } catch {
+    clearCopiedTimer();
+    copiedMode.value = null;
     manualCopyOpen.value = true;
     copyFeedback.value =
       "Clipboard unavailable. Copy the link or port-independent relative path manually below.";
@@ -138,15 +161,31 @@ function handleNavigateIssue(target: string) {
         <button
           type="button"
           class="link-action"
+          :class="{ copied: copiedMode === 'url' }"
           @click="copySearchLink('url')"
         >
+          <svg class="copy-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path v-if="copiedMode === 'url'" d="m5 12 5 5L20 7" />
+            <template v-else>
+              <rect x="9" y="9" width="11" height="11" rx="2" />
+              <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+            </template>
+          </svg>
           Copy link
         </button>
         <button
           type="button"
           class="link-action"
+          :class="{ copied: copiedMode === 'path' }"
           @click="copySearchLink('path')"
         >
+          <svg class="copy-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path v-if="copiedMode === 'path'" d="m5 12 5 5L20 7" />
+            <template v-else>
+              <rect x="9" y="9" width="11" height="11" rx="2" />
+              <path d="M5 15V5a2 2 0 0 1 2-2h10" />
+            </template>
+          </svg>
           Copy path
         </button>
         <span
@@ -388,8 +427,11 @@ function handleNavigateIssue(target: string) {
   min-width: 0;
 }
 .link-action {
-  min-height: 30px;
-  padding: 4px 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 5px 10px;
   border: 1px solid var(--line);
   border-radius: var(--control);
   background: var(--panel);
@@ -401,6 +443,21 @@ function handleNavigateIssue(target: string) {
 .link-action:hover {
   border-color: var(--accent);
   color: var(--accent);
+}
+.link-action.copied {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+}
+.copy-icon {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
 }
 .copy-feedback {
   font: var(--small);

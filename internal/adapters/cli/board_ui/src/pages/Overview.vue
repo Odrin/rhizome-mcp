@@ -423,6 +423,9 @@ watch(
 
         <section class="board-panel">
           <h2 tabindex="-1">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 6h7l2 2h9v10H3z" />
+            </svg>
             Resource lookup
             <small>{{
               countLabel(
@@ -802,7 +805,7 @@ watch(
 }
 .attempt-col-headers {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 95px 64px 96px 30px;
+  grid-template-columns: minmax(0, 1fr) 128px 104px 96px 32px;
   gap: var(--s3);
   padding: var(--s2) var(--s4);
   font: var(--small);
@@ -876,7 +879,7 @@ watch(
 .graph-node-title {
   color: var(--ink);
 }
-@media (max-width: 900px) {
+@media (max-width: 720px) {
   .attempt-col-headers {
     display: none;
   }

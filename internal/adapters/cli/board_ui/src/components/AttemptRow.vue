@@ -285,7 +285,7 @@ const leaseNote = computed<string | null>(() => {
 }
 .attempt-main {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 95px 64px 96px 30px;
+  grid-template-columns: minmax(0, 1fr) 128px 104px 96px 32px;
   gap: var(--s2) var(--s3);
   align-items: start;
 }
@@ -306,7 +306,7 @@ const leaseNote = computed<string | null>(() => {
   min-width: 0;
 }
 .issue-name :deep(a) {
-  color: var(--muted);
+  color: var(--accent);
   font: var(--code);
 }
 .issue-name {

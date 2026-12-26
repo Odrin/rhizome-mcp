@@ -24,6 +24,10 @@ test("seeded ISSUE-2 opens without false stale, updates only its JSON resource, 
       .locator(".activity-panel > h2")
       .evaluate((el) => getComputedStyle(el).borderBottomWidth);
     expect(panelHeadingBorder).toBe("0px");
+    const depList = app.locator(".dependency-list");
+    if ((await depList.count()) > 0) {
+      await expect(depList).not.toContainText("→");
+    }
     const activityPanel = app.locator(".activity-panel");
     const activityRows = activityPanel.locator(".activity-row");
     await expect(activityRows).not.toHaveCount(0);
@@ -177,6 +181,8 @@ test("issue detail separates prose headings from borders and preceding lists", a
       title: "Prose spacing check",
       description: "Overview line\n\n- Bullet one",
       acceptance_criteria: "All checks pass",
+      labels: ["ui", "backend"],
+      create_missing_labels: true,
       status: "ready",
     });
     await page.goto(`${fixture.url}/issues/ISSUE-1`);
@@ -184,6 +190,10 @@ test("issue detail separates prose headings from borders and preceding lists", a
     await expect(
       app.locator('nav[aria-label="Main navigation"] a[aria-current="page"]'),
     ).toHaveCount(0);
+    const labelGap = await app
+      .locator(".properties-panel .issue-labels")
+      .evaluate((el) => Number.parseFloat(getComputedStyle(el).columnGap));
+    expect(labelGap).toBeGreaterThanOrEqual(4);
 
     const headings = await app.locator(".prose h2").evaluateAll((els) =>
       els.map((el) => {

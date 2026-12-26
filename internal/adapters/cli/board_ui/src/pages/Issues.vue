@@ -276,10 +276,6 @@ onUnmounted(() => {
 
 <template>
   <div class="registry-page" data-registry-page>
-    <nav class="registry-nav" aria-label="Registry navigation">
-      <a href="/" class="back-link">← Overview</a>
-    </nav>
-
     <header class="registry-header">
       <div>
         <h1>Issues</h1>
@@ -469,7 +465,10 @@ onUnmounted(() => {
                 <span v-if="item.is_claimable" class="meta-chip claimable">
                   Claimable
                 </span>
-                <span v-if="item.is_blocked" class="meta-chip blocked">
+                <span
+                  v-if="item.is_blocked && item.effective_status !== 'blocked'"
+                  class="meta-chip blocked"
+                >
                   Blocked
                 </span>
                 <span v-if="item.archived_at" class="meta-chip">
@@ -517,9 +516,6 @@ onUnmounted(() => {
   display: grid;
   gap: var(--s4);
   padding-bottom: var(--s8);
-}
-.registry-nav {
-  font: var(--small);
 }
 .registry-header {
   display: flex;

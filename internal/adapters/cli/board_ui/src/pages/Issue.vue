@@ -381,37 +381,41 @@ function setExpanded(key: string, event: Event) {
       >{{ detail.identifier }}
     </div>
     <header class="issue-header">
-      <h1>{{ detail.title }}</h1>
-      <div class="issue-status-row">
-        <StatusLabel :status="detail.effectiveStatus" />
-        <span v-if="detail.archivedAt" class="archived-badge"> Archived </span>
+      <div class="issue-title-group">
+        <h1>{{ detail.title }}</h1>
+        <div class="issue-status-row">
+          <StatusLabel :status="detail.effectiveStatus" />
+          <span v-if="detail.archivedAt" class="archived-badge"> Archived </span>
+        </div>
       </div>
-      <div class="issue-actions">
-        <CopyPromptButton
-          :descriptors="promptActions.descriptors"
-          :disabled-reason="promptActions.unavailableReason ?? undefined"
-        />
-        <CopyButton
-          v-if="promptActions.copyIssueId"
-          :text="promptActions.copyIssueId"
-          label="Copy issue ID"
-          :target-key="detail.id"
-        />
-        <CopyButton
-          v-if="promptActions.copyIssueLink"
-          :text="promptActions.copyIssueLink"
-          label="Copy issue link"
-          :target-key="detail.id"
-        />
-        <slot name="header-actions" />
+      <div class="issue-actions-col">
+        <div class="issue-actions">
+          <CopyPromptButton
+            :descriptors="promptActions.descriptors"
+            :disabled-reason="promptActions.unavailableReason ?? undefined"
+          />
+          <CopyButton
+            v-if="promptActions.copyIssueId"
+            :text="promptActions.copyIssueId"
+            label="Copy issue ID"
+            :target-key="detail.id"
+          />
+          <CopyButton
+            v-if="promptActions.copyIssueLink"
+            :text="promptActions.copyIssueLink"
+            label="Copy issue link"
+            :target-key="detail.id"
+          />
+          <slot name="header-actions" />
+        </div>
+        <p
+          v-if="promptActions.unavailableReason"
+          class="issue-action-note"
+          data-prompt-unavailable-reason
+        >
+          {{ promptActions.unavailableReason }}
+        </p>
       </div>
-      <p
-        v-if="promptActions.unavailableReason"
-        class="issue-action-note"
-        data-prompt-unavailable-reason
-      >
-        {{ promptActions.unavailableReason }}
-      </p>
     </header>
 
     <div class="board-columns">
@@ -497,7 +501,7 @@ function setExpanded(key: string, event: Event) {
             </template>
             <template v-if="detail.labels.length"
               ><dt>Labels</dt>
-              <dd>
+              <dd class="issue-labels">
                 <span
                   v-for="label in detail.labels"
                   :key="label"
@@ -602,7 +606,6 @@ function setExpanded(key: string, event: Event) {
                     : edge.sourceLabel
                 "
               />
-              →
             </li>
           </ul>
         </SectionPanel>
@@ -709,9 +712,23 @@ function setExpanded(key: string, event: Event) {
 .issue-header {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: var(--s3);
+  gap: var(--s3) var(--s5);
+}
+.issue-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2) var(--s3);
+  min-width: 0;
+  flex: 1 1 320px;
+}
+.issue-actions-col {
+  display: grid;
+  justify-items: end;
+  gap: var(--s1);
+  max-width: 100%;
 }
 .prose {
   padding: var(--s6);
@@ -759,10 +776,14 @@ function setExpanded(key: string, event: Event) {
   max-width: 100%;
 }
 .issue-action-note {
-  flex-basis: 100%;
   margin: 0;
   font: var(--small);
   color: var(--muted);
+}
+@media (max-width: 720px) {
+  .issue-actions-col {
+    justify-items: start;
+  }
 }
 .archived-badge {
   font: var(--small);
@@ -805,15 +826,25 @@ function setExpanded(key: string, event: Event) {
   gap: var(--s1) var(--s3);
   font: var(--small);
 }
+.properties-panel :deep(.detail-meta) {
+  gap: 0;
+}
 .properties-panel :deep(.detail-meta dt),
 .properties-panel :deep(.detail-meta dd) {
   border-top: 1px solid var(--line);
-  padding-top: var(--s2);
+  padding: var(--s2) 0;
+}
+.properties-panel :deep(.detail-meta dt) {
+  padding-right: var(--s3);
 }
 .properties-panel :deep(.detail-meta dt:first-child),
 .properties-panel :deep(.detail-meta dd:nth-child(2)) {
   border-top: 0;
   padding-top: 0;
+}
+.properties-panel :deep(.detail-meta dt:nth-last-child(2)),
+.properties-panel :deep(.detail-meta dd:last-child) {
+  padding-bottom: 0;
 }
 .detail-meta dt {
   color: var(--muted);
@@ -828,9 +859,9 @@ function setExpanded(key: string, event: Event) {
   word-break: break-all;
 }
 .issue-labels {
-  margin-top: var(--s3);
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--s1);
 }
 .label-chip {

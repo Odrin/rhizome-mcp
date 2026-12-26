@@ -187,13 +187,6 @@ const lastSyncUTC = computed(() =>
               focusResult.node.title
             }}</strong>
             <StatusLabel :status="focusResult.node.effectiveStatus" />
-            <button
-              type="button"
-              class="focus-btn clear-inline"
-              @click="clearFocus"
-            >
-              Clear
-            </button>
           </div>
           <div class="focus-relations">
             <div class="focus-rel-col">
@@ -277,9 +270,6 @@ const lastSyncUTC = computed(() =>
             >
               Open {{ focusResult.missingLabel }} detail →
             </a>
-            <button type="button" class="focus-btn" @click="clearFocus">
-              Clear
-            </button>
           </div>
         </div>
       </div>
@@ -305,6 +295,9 @@ const lastSyncUTC = computed(() =>
 
     <section class="board-panel impact-panel" data-blocker-impact>
       <h2 tabindex="-1">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 19h16M7 15v-5m5 5V6m5 9v-3" />
+        </svg>
         Blocker impact ranking
         <small>{{ blockerImpact.entries.length }}</small>
       </h2>
@@ -539,10 +532,6 @@ const lastSyncUTC = computed(() =>
 }
 .focus-summary-title {
   color: var(--ink);
-}
-.clear-inline {
-  margin-left: auto;
-  min-height: 28px;
 }
 .focus-relations {
   display: grid;

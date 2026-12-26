@@ -33,6 +33,7 @@ test("status counts open filtered issue registry including done/cancelled with d
     // Click Done status count -> opens /#issues?effective_status=done without archived ISSUE-4.
     await app.locator('[data-status="done"] a').click();
     await expect(page).toHaveURL(/\/#issues\?effective_status=done$/);
+    await expect(app.getByRole("link", { name: "← Overview" })).toHaveCount(0);
     await expect(app.locator("[data-registry-list] .registry-row")).toHaveCount(1);
     const selectStyles = await app.locator(".registry-filters select").evaluateAll((els) =>
       els.map((el) => {
@@ -97,6 +98,33 @@ test("status counts open filtered issue registry including done/cancelled with d
       return ids.length - new Set(ids).size;
     });
     expect(duplicateIds).toBe(0);
+
+    // Redundant Blocked chip is hidden when effective_status is already blocked,
+    // but shown on ready issues blocked by unresolved dependencies.
+    const manualBlocked = await fixture.call("create_issue", {
+      type: "task",
+      title: "Manual blocked item",
+      status: "blocked",
+      blocked_reason: "Waiting on external review",
+    });
+    const depTarget = await fixture.call("create_issue", {
+      type: "task",
+      title: "Ready dep-blocked item",
+      status: "ready",
+    });
+    await fixture.call("manage_issue_relation", {
+      action: "add",
+      source_issue_id: manualBlocked.id,
+      target_issue_id: depTarget.id,
+      relation_type: "blocks",
+    });
+    await page.goto(`${fixture.url}/#issues`);
+    await expect(
+      app.locator(`[data-display-id="${manualBlocked.display_id}"] .meta-chip.blocked`),
+    ).toHaveCount(0);
+    await expect(
+      app.locator(`[data-display-id="${depTarget.display_id}"] .meta-chip.blocked`),
+    ).toHaveCount(1);
   } finally {
     await fixture.close();
   }
