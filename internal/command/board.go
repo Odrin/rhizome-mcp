@@ -90,3 +90,10 @@ func (service boardServeService) ListIssues(ctx context.Context, input domain.Li
 	}
 	return service.issueService.ListIssues(ctx, input)
 }
+
+func (service boardServeService) GetChanges(ctx context.Context, input domain.GetChangesInput) (domain.ChangesPage, error) {
+	if service.searchService == nil {
+		return domain.ChangesPage{}, errors.New("search service is not configured")
+	}
+	return service.searchService.GetChanges(ctx, input)
+}

@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import ThemeSelector from "./ThemeSelector.vue";
 import ConnectionStatus from "./ConnectionStatus.vue";
+import ChangesFeed from "./ChangesFeed.vue";
 import { isIssuesHash } from "../api/issues";
 import { isGraphHash } from "../graph/focus";
 const props = defineProps<{
@@ -9,7 +10,19 @@ const props = defineProps<{
   connection?: "connecting" | "live" | "polling" | "stale";
   lastSuccess?: string;
   initialHash?: string;
+  projectId?: string;
+  boardRevision?: string;
+  issueDisplayById?: ReadonlyMap<string, string>;
 }>();
+const changesOpen = ref(false);
+const changesMounted = ref(false);
+const unreadChanges = ref(0);
+function toggleChanges() {
+  changesOpen.value = !changesOpen.value;
+  if (changesOpen.value) {
+    changesMounted.value = true;
+  }
+}
 const hash = ref(props.initialHash ?? location.hash);
 const sync = () => {
   hash.value = location.hash;
@@ -93,6 +106,21 @@ const active = computed(() =>
           >
         </nav>
         <div class="board-actions">
+          <button
+            v-if="page === 'board'"
+            type="button"
+            class="changes-toggle-btn"
+            :aria-expanded="changesOpen"
+            data-changes-toggle
+            @click="toggleChanges"
+          >
+            Changes<span
+              v-if="unreadChanges > 0"
+              class="changes-toggle-badge"
+              data-changes-badge
+              >{{ unreadChanges }}</span
+            >
+          </button>
           <slot name="actions" /><ConnectionStatus
             v-if="connection"
             :state="connection"
@@ -101,9 +129,51 @@ const active = computed(() =>
         </div>
       </div>
     </header>
-    <div class="board-wrap board-content"><slot :active="active" /></div>
+    <div class="board-wrap board-content">
+      <ChangesFeed
+        v-if="page === 'board' && changesMounted"
+        v-show="changesOpen"
+        :project-id="projectId"
+        :board-revision="boardRevision"
+        :issue-display-by-id="issueDisplayById"
+        @unread-count="unreadChanges = $event"
+        @close="changesOpen = false"
+      />
+      <slot :active="active" />
+    </div>
     <footer class="board-wrap board-footer">
       Generated locally by <code>rhizome-mcp board --serve</code>.
     </footer>
   </div>
 </template>
+
+<style scoped>
+.changes-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--subtle);
+  color: var(--ink);
+  font: var(--small);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.changes-toggle-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--panel);
+  font-size: 11px;
+  font-weight: 600;
+}
+</style>

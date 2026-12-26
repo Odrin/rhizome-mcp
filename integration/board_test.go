@@ -2037,3 +2037,105 @@ func TestIntegrationBoardServeReviewFreshness(t *testing.T) {
 		t.Fatalf("ETag unchanged after cancel: %q", e4)
 	}
 }
+
+func TestIntegrationBoardServeChanges(t *testing.T) {
+	t.Parallel()
+	env := newIntegrationEnvironment(t)
+	session := env.connect(t)
+
+	src := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "SECRET_SRC_TITLE", "status": "ready",
+	})
+	dst := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "SECRET_DST_TITLE", "status": "ready",
+	})
+	if res := callIntegrationTool(t, session, "manage_issue_relation", map[string]any{
+		"action":          "add",
+		"source_issue_id": src.DisplayID,
+		"target_issue_id": dst.DisplayID,
+		"relation_type":   "blocks",
+	}); res.IsError {
+		t.Fatalf("manage_issue_relation failed: %#v", res)
+	}
+	claimRes := callIntegrationTool(t, session, "claim_issue", map[string]any{
+		"issue_id":      src.DisplayID,
+		"lease_seconds": 600,
+	})
+	var claim struct {
+		Attempt struct {
+			ID string `json:"id"`
+		} `json:"attempt"`
+		LeaseToken string `json:"lease_token"`
+	}
+	decodeIntegrationResult(t, claimRes, &claim)
+	if res := callIntegrationTool(t, session, "finish_attempt", map[string]any{
+		"attempt_id":          claim.Attempt.ID,
+		"lease_token":         claim.LeaseToken,
+		"outcome":             "completed",
+		"target_issue_status": "review",
+		"result_summary":      "SECRET_RESULT_SUMMARY",
+	}); res.IsError {
+		t.Fatalf("finish_attempt failed: %#v", res)
+	}
+
+	server := launchIntegrationBoardServer(t, env, "127.0.0.1:0")
+	t.Cleanup(func() { stopIntegrationBoardServer(t, server) })
+	endpoint := strings.TrimSuffix(server.waitForEndpoint(t), "/")
+	client := &http.Client{Timeout: integrationTimeout}
+
+	resp, err := client.Get(endpoint + "/api/changes?since_event_id=0&category=highlights&limit=50")
+	if err != nil {
+		t.Fatalf("GET /api/changes: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/changes status = %d, body = %s", resp.StatusCode, body)
+	}
+	text := string(body)
+	for _, forbidden := range []string{"SECRET_SRC_TITLE", "SECRET_DST_TITLE", "SECRET_RESULT_SUMMARY", "session_id", "lease_token", `"payload"`} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("/api/changes leaked %q in %s", forbidden, text)
+		}
+	}
+	var page struct {
+		Events []struct {
+			ID        int64  `json:"id"`
+			EventType string `json:"event_type"`
+		} `json:"events"`
+		LatestEventID int64 `json:"latest_event_id"`
+		CursorReset   bool  `json:"cursor_reset"`
+	}
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatalf("decode /api/changes: %v", err)
+	}
+	foundBlock, foundComplete := false, false
+	for _, ev := range page.Events {
+		if ev.EventType == "relation_added" {
+			foundBlock = true
+		}
+		if ev.EventType == "attempt_completed" {
+			foundComplete = true
+		}
+	}
+	if !foundBlock || !foundComplete {
+		t.Fatalf("/api/changes missing expected events: %+v", page.Events)
+	}
+
+	// Cursor beyond latest event reports cursor_reset: true.
+	resetResp, err := client.Get(fmt.Sprintf("%s/api/changes?since_event_id=%d", endpoint, page.LatestEventID+500))
+	if err != nil {
+		t.Fatalf("GET cursor reset: %v", err)
+	}
+	defer resetResp.Body.Close()
+	var resetPage struct {
+		CursorReset bool `json:"cursor_reset"`
+		Events      []any `json:"events"`
+	}
+	if err := json.NewDecoder(resetResp.Body).Decode(&resetPage); err != nil {
+		t.Fatal(err)
+	}
+	if !resetPage.CursorReset || len(resetPage.Events) != 0 {
+		t.Fatalf("cursor reset response = %+v, want reset with empty events", resetPage)
+	}
+}

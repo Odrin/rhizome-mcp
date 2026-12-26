@@ -3448,3 +3448,131 @@ func (s stubBoardServiceWithBoardService) GetIssueDetail(context.Context, string
 func (s stubBoardServiceWithBoardService) Search(context.Context, domain.SearchInput) (domain.SearchPage, error) {
 	return domain.SearchPage{}, nil
 }
+
+type stubChangesBoardService struct {
+	stubBoardService
+	lastInput domain.GetChangesInput
+	page      domain.ChangesPage
+	err       error
+}
+
+func (s *stubChangesBoardService) GetChanges(_ context.Context, input domain.GetChangesInput) (domain.ChangesPage, error) {
+	s.lastInput = input
+	if s.err != nil {
+		return domain.ChangesPage{}, s.err
+	}
+	return s.page, nil
+}
+
+func TestBoardChangesAPI(t *testing.T) {
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	attemptID := "01ARZ3NDEKTSV4RRFFQ69G5FA2"
+	sessionID := "01ARZ3NDEKTSV4RRFFQ69G5FS0"
+
+	// 1. Service without BoardChangesProvider returns 503.
+	baseHandler := NewBoardHTTPHandler(&stubBoardService{board: boardResultFixture()})
+	rec503 := httptest.NewRecorder()
+	baseHandler.ServeHTTP(rec503, httptest.NewRequest(http.MethodGet, "/api/changes", nil))
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /api/changes without provider = %d, want 503", rec503.Code)
+	}
+
+	svc := &stubChangesBoardService{
+		stubBoardService: stubBoardService{board: boardResultFixture()},
+		page: domain.ChangesPage{
+			Events: []domain.IssueEvent{
+				{
+					ID: 11, IssueID: &issueID, AttemptID: &attemptID, SessionID: &sessionID,
+					EventType: "attempt_completed",
+					Payload:   json.RawMessage(`{"target_issue_status":"review","secret_checkpoint":"DO_NOT_LEAK","lease_token":"tok"}`),
+					CreatedAt: now,
+				},
+				{
+					ID: 12, IssueID: &issueID, SessionID: &sessionID,
+					EventType: "relation_added",
+					Payload:   json.RawMessage(`{"relation_type":"blocks","description":"SECRET DESC"}`),
+					CreatedAt: now,
+				},
+			},
+			LatestEventID: 15,
+			NextEventID:   12,
+			HasMore:       true,
+		},
+	}
+	handler := NewBoardHTTPHandler(svc)
+
+	// 2. GET/HEAD parity, category mapping, and strict redaction.
+	query := "/api/changes?since_event_id=10&limit=25&category=highlights"
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, query, nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d, body = %s", query, getRec.Code, getRec.Body.String())
+	}
+	if svc.lastInput.SinceEventID != 10 || svc.lastInput.Limit != 25 || len(svc.lastInput.EventTypes) == 0 {
+		t.Fatalf("unexpected GetChanges input: %+v", svc.lastInput)
+	}
+	body := getRec.Body.String()
+	for _, forbidden := range []string{"session_id", "payload", "lease_token", "DO_NOT_LEAK", "SECRET DESC", "comparison_value", sessionID} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("/api/changes leaked forbidden data %q in %s", forbidden, body)
+		}
+	}
+	var resp BoardChangesResponse
+	if err := json.Unmarshal(getRec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Events) != 2 || !resp.HasMore || resp.CursorReset || resp.LatestEventID != 15 || resp.NextEventID != 12 {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	if resp.Events[0].Summary != "Attempt completed (to review)" || resp.Events[1].Summary != "Relation added (blocks)" {
+		t.Fatalf("unexpected summaries: %+v", resp.Events)
+	}
+
+	headRec := httptest.NewRecorder()
+	handler.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, query, nil))
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("Content-Length") != getRec.Header().Get("Content-Length") {
+		t.Fatalf("HEAD /api/changes mismatch: code=%d len=%d CL=%s vs GET CL=%s", headRec.Code, headRec.Body.Len(), headRec.Header().Get("Content-Length"), getRec.Header().Get("Content-Length"))
+	}
+
+	// 3. 405 Method Not Allowed.
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, httptest.NewRequest(http.MethodPost, "/api/changes", nil))
+	if postRec.Code != http.StatusMethodNotAllowed || postRec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST /api/changes = (%d, Allow=%q), want (405, GET, HEAD)", postRec.Code, postRec.Header().Get("Allow"))
+	}
+
+	// 4. Cursor expiration returns cursor_reset: true with empty events.
+	resetRec := httptest.NewRecorder()
+	handler.ServeHTTP(resetRec, httptest.NewRequest(http.MethodGet, "/api/changes?since_event_id=999", nil))
+	if resetRec.Code != http.StatusOK {
+		t.Fatalf("GET cursor reset status = %d", resetRec.Code)
+	}
+	var resetResp BoardChangesResponse
+	if err := json.Unmarshal(resetRec.Body.Bytes(), &resetResp); err != nil {
+		t.Fatal(err)
+	}
+	if !resetResp.CursorReset || len(resetResp.Events) != 0 || resetResp.HasMore || resetResp.LatestEventID != 15 {
+		t.Fatalf("unexpected cursor_reset response: %+v", resetResp)
+	}
+
+	// 5. Invalid and malformed queries return 400 JSON error.
+	for _, bad := range []string{
+		"/api/changes?foo=bar",
+		"/api/changes?since_event_id=-1",
+		"/api/changes?since_event_id=abc",
+		"/api/changes?since_event_id=1&since_event_id=2",
+		"/api/changes?limit=-1",
+		"/api/changes?limit=101",
+		"/api/changes?category=bogus",
+		"/api/changes?event_type=",
+		"/api/changes?category=%ZZ",
+		"/api/changes?category=all;limit=10",
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bad, nil))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"error"`) {
+			t.Fatalf("GET %s = (%d, %s), want 400 JSON error", bad, rec.Code, rec.Body.String())
+		}
+	}
+}

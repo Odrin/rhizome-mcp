@@ -38,6 +38,12 @@ type BoardIssueListProvider interface {
 	ListIssues(context.Context, domain.ListIssuesInput) (domain.IssueList, error)
 }
 
+// BoardChangesProvider is optionally implemented by board services that expose
+// a bounded, read-only redacted project change feed over SearchService.GetChanges.
+type BoardChangesProvider interface {
+	GetChanges(context.Context, domain.GetChangesInput) (domain.ChangesPage, error)
+}
+
 const (
 	defaultBoardSSEPollInterval      = 500 * time.Millisecond
 	defaultBoardSSEKeepaliveInterval = 15 * time.Second
@@ -116,6 +122,8 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 			serveSearchAPI(w, request.Method, boardService, request.Context(), request.URL)
 		case firstOK && first == "api" && secondOK && second == "issue-list" && len(rawSegments) == 2:
 			serveIssueListAPI(w, request.Method, boardService, request.Context(), request.URL)
+		case firstOK && first == "api" && secondOK && second == "changes" && len(rawSegments) == 2:
+			serveChangesAPI(w, request.Method, boardService, request.Context(), request.URL)
 		case firstOK && first == "search" && len(rawSegments) == 1:
 			serveSearchPage(w, request.Method, boardService, request.Context(), request.URL)
 		case firstOK && first == "issues":

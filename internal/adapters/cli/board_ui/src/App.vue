@@ -106,6 +106,38 @@ const formattedLastSuccess = computed(() => {
   if (!value) return undefined;
   return `${value.toISOString().replace("T", " ").slice(0, 19)} UTC`;
 });
+
+const boardRevision = computed(() => {
+  if (!boardLive) return "";
+  return `${boardLive.data.value.generated_at}|${boardLive.lastSuccess.value?.getTime() ?? 0}`;
+});
+
+const issueDisplayById = computed<Map<string, string>>(() => {
+  const map = new Map<string, string>();
+  if (!boardLive) return map;
+  const board = boardLive.data.value;
+  for (const node of board.planning_graph.nodes) {
+    if (typeof node.id === "string" && typeof node.display_id === "string" && node.display_id.trim()) {
+      map.set(node.id, node.display_id.trim());
+    }
+  }
+  for (const issue of board.blocked_issues) {
+    if (typeof issue.id === "string" && typeof issue.display_id === "string" && issue.display_id.trim()) {
+      map.set(issue.id, issue.display_id.trim());
+    }
+  }
+  for (const attempt of board.active_attempts) {
+    if (attempt.issue_id && attempt.issue_display_id) {
+      map.set(attempt.issue_id, attempt.issue_display_id);
+    }
+  }
+  for (const rev of board.review_requests) {
+    if (rev.issue_id && rev.issue_display_id) {
+      map.set(rev.issue_id, rev.issue_display_id);
+    }
+  }
+  return map;
+});
 </script>
 
 <template>
@@ -113,6 +145,9 @@ const formattedLastSuccess = computed(() => {
     :page="seed.page"
     :connection="shellConnection"
     :last-success="formattedLastSuccess"
+    :project-id="boardLive?.data.value.project_id"
+    :board-revision="boardRevision"
+    :issue-display-by-id="issueDisplayById"
   >
     <template #default="{ active }">
       <Graph
