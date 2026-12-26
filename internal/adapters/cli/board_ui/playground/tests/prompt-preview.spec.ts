@@ -126,6 +126,7 @@ test("hover opens at 350ms (not 349ms), survives card transit, closes on Escape,
   // Single action must NOT render More actions button.
   await expect(page.locator("[data-prompt-more-btn]")).toHaveCount(0);
 
+  await page.clock.pauseAt(await page.evaluate(() => Date.now()));
   await btn.hover();
   await page.clock.runFor(349);
   await expect(card).toHaveCount(0);

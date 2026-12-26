@@ -103,6 +103,7 @@ test("copied feedback timer holds at 1999ms and returns to idle at 2000ms", asyn
 
   await page.goto("/playground/?example=copy-button&variant=normal");
   const btn = page.getByRole("button", { name: "Copy" });
+  await page.clock.pauseAt(await page.evaluate(() => Date.now()));
   await btn.click();
   await expect(btn).toHaveAttribute("data-copy-state", "copied");
 
