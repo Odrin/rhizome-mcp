@@ -75,7 +75,7 @@ func TestRenderBoardHTMLCoverage(t *testing.T) {
 		if strings.Contains(html, "/issues/") {
 			t.Fatalf("static board unexpectedly contained issue route: %s", html)
 		}
-		if strings.Contains(html, "data-board-search-form") || strings.Contains(html, "boardLiveRefreshScript") {
+		if strings.Contains(html, "data-board-search-form") || strings.Contains(html, "board-bootstrap") {
 			t.Fatalf("static board unexpectedly included served-only UI/scripts: %s", html)
 		}
 		if strings.Contains(html, "<script>alert(4)</script>") {
@@ -94,6 +94,80 @@ func TestRenderBoardHTMLCoverage(t *testing.T) {
 		}
 	})
 
+	t.Run("static snapshot contract", func(t *testing.T) {
+		nonUTC := time.FixedZone("UTC+2", 2*3600)
+		nonUTCResult := result
+		nonUTCResult.GeneratedAt = time.Date(2026, 8, 6, 14, 0, 0, 0, nonUTC)
+		nonUTCResult.ActiveAttempts = []domain.ActiveAttemptSummary{
+			{
+				AttemptID:      "attempt-work",
+				IssueID:        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+				IssueDisplayID: "ISSUE-100",
+				IssueTitle:     "Implement export",
+				Kind:           domain.AttemptKindWork,
+				StartedAt:      time.Date(2026, 8, 6, 14, 1, 0, 0, nonUTC),
+				LeaseExpiresAt: time.Date(2026, 8, 6, 14, 16, 0, 0, nonUTC),
+			},
+		}
+		nonUTCResult.ReviewRequests = []domain.ReviewRequest{{
+			ID:                 "review-1",
+			IssueID:            "01ARZ3NDEKTSV4RRFFQ69G5FAV4",
+			Status:             domain.ReviewRequestStatusOpen,
+			TargetIssueVersion: 4,
+			CreatedAt:          time.Date(2026, 8, 6, 14, 5, 0, 0, nonUTC),
+		}}
+
+		html, err := renderBoardHTML(nonUTCResult)
+		if err != nil {
+			t.Fatalf("renderBoardHTML: %v", err)
+		}
+		for _, want := range []string{
+			`<body class="board-snapshot">`,
+			`<header class="snapshot-header">`,
+			`<main>`,
+			`id="theme-system"`,
+			`id="theme-light"`,
+			`id="theme-dark"`,
+			`url(#board-arrow)`,
+			`<details>`,
+			`Mermaid source`,
+			`Generated 2026-08-06T12:00:00Z`,
+			`2026-08-06T12:01:00Z`,
+			`2026-08-06T12:16:00Z`,
+			`2026-08-06T12:05:00Z`,
+		} {
+			if !strings.Contains(html, want) {
+				t.Fatalf("static snapshot missing %q", want)
+			}
+		}
+		for _, forbidden := range []string{
+			"<script",
+			"localStorage",
+			"<form",
+			"/issues/",
+			"http://",
+			"https://",
+			`<link rel="stylesheet"`,
+		} {
+			if strings.Contains(html, forbidden) {
+				t.Fatalf("static snapshot unexpectedly contained %q", forbidden)
+			}
+		}
+		styleStart := strings.Index(html, "<style>")
+		styleEnd := strings.Index(html, "</style>")
+		if styleStart < 0 || styleEnd <= styleStart {
+			t.Fatalf("static snapshot missing inline <style> block")
+		}
+		style := html[styleStart:styleEnd]
+		tokensIdx := strings.Index(style, "--canvas:")
+		boardCSSIdx := strings.Index(style, ".theme-controls {")
+		snapshotCSSIdx := strings.Index(style, "body.board-snapshot {")
+		printIdx := strings.Index(style, "@media print {")
+		if tokensIdx < 0 || boardCSSIdx <= tokensIdx || snapshotCSSIdx <= boardCSSIdx || printIdx <= snapshotCSSIdx {
+			t.Fatalf("inline stylesheet order mismatch: tokens=%d board=%d snapshot=%d print=%d", tokensIdx, boardCSSIdx, snapshotCSSIdx, printIdx)
+		}
+	})
+
 	t.Run("served board", func(t *testing.T) {
 		html, err := renderServedBoardHTML(result)
 		if err != nil {
@@ -104,9 +178,25 @@ func TestRenderBoardHTMLCoverage(t *testing.T) {
 				t.Fatalf("served board missing %q:\n%s", want, html)
 			}
 		}
-		for _, want := range []string{"<rect x=", "fill=\"#fecaca\"", "fill=\"#fde68a\"", "fill=\"#bbf7d0\"", "fill=\"#bfdbfe\"", "fill=\"#e2e8f0\""} {
-			if !strings.Contains(html, want) {
-				t.Fatalf("served board SVG missing %q:\n%s", want, html)
+		for _, node := range []struct {
+			status string
+			title  string
+			glyph  string
+		}{
+			{"blocked", "Blocked child", `d="m6 18 12-12"`},
+			{"review", "Review child", `d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"`},
+			{"done", "Done child", `d="m8 12 3 3 5-6"`},
+			{"in-progress", "In progress child", `d="M12 5.5a6.5 6.5 0 0 1 0 13Z"`},
+			{"open", "Open child", `stroke-dasharray="2 4.28"`},
+		} {
+			groupStart := `<g class="graph-status-` + node.status + `">`
+			_, rest, found := strings.Cut(html, groupStart)
+			if !found {
+				t.Fatalf("served board SVG missing node group %q", groupStart)
+			}
+			group, _, closed := strings.Cut(rest, "</g>")
+			if !closed || !strings.Contains(group, "<rect x=") || !strings.Contains(group, node.title) || !strings.Contains(group, node.glyph) {
+				t.Fatalf("served board SVG node %q missing rectangle, title, or glyph: %s", node.status, group)
 			}
 		}
 		if !strings.Contains(html, `<a href="/issues/ISSUE-100"`) {
@@ -488,8 +578,84 @@ func TestRenderIssueDetailHTMLCoverage(t *testing.T) {
 				t.Fatalf("sparse detail missing %q:\n%s", want, html)
 			}
 		}
-		if strings.Contains(html, "Latest attempt") || strings.Contains(html, "Related graph") {
-			t.Fatalf("sparse detail unexpectedly rendered detail sections: %s", html)
+		stripped := stripBoardHTMLScripts(html)
+		if strings.Contains(stripped, "Latest attempt") || strings.Contains(stripped, "Related graph") {
+			t.Fatalf("sparse detail unexpectedly rendered detail sections: %s", stripped)
 		}
 	})
+}
+
+func TestRenderScopedBoardHTMLRedactionAndEscaping(t *testing.T) {
+	fixedAt := time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC)
+	board := domain.BoardResult{
+		GeneratedAt: fixedAt,
+		StatusCounts: []domain.EffectiveStatusCount{
+			{EffectiveStatus: domain.EffectiveStatusReady, Count: 1},
+		},
+		PlanningGraph: domain.GraphResult{
+			Nodes: []domain.IssueProjection{
+				{
+					Issue: domain.Issue{
+						ID:        "01ARZ3NDEKTSV4RRFFQ69G5FA1",
+						DisplayID: "ISSUE-1\"\r\n<script>alert(1)</script>",
+						Title:     "Hostile \"quoted\" \r\n <svg onload=alert(2)> title",
+						Type:      domain.TypeEpic,
+						Status:    domain.StatusReady,
+					},
+					EffectiveStatus: domain.EffectiveStatusReady,
+				},
+			},
+			Edges:   []domain.GraphEdge{},
+			Summary: domain.GraphSummary{NodeCount: 1},
+		},
+	}
+	scope := boardExportScope{
+		Kind:                  "epic",
+		RootID:                "01ARZ3NDEKTSV4RRFFQ69G5FA1",
+		RootDisplayID:         "ISSUE-1",
+		IncludedCount:         1,
+		Truncated:             true,
+		CrossBoundaryIncoming: 2,
+		CrossBoundaryOutgoing: 3,
+		Included: []boardScopeIssue{
+			{ID: "01ARZ3NDEKTSV4RRFFQ69G5FA1", DisplayID: "ISSUE-1", Type: "epic", EffectiveStatus: "ready", Title: "Scoped"},
+		},
+	}
+
+	out, err := renderScopedBoardHTML(board, scope)
+	if err != nil {
+		t.Fatalf("renderScopedBoardHTML: %v", err)
+	}
+	for _, want := range []string{
+		"Scoped offline export (epic: ISSUE-1)",
+		"Cross-boundary edges omitted for redaction: 2 incoming, 3 outgoing.",
+		"Scoped snapshot is truncated",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("scoped HTML missing %q:\n%s", want, out)
+		}
+	}
+	for _, forbidden := range []string{"<script>", "<svg onload=", "/issues/", "http://", "https://", "\r"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("scoped HTML leaked unsafe/network string %q:\n%s", forbidden, out)
+		}
+	}
+	preStart := strings.Index(out, "<pre>")
+	preEnd := strings.Index(out, "</pre>")
+	if preStart < 0 || preEnd <= preStart {
+		t.Fatalf("scoped HTML missing Mermaid <pre> block:\n%s", out)
+	}
+	mermaidBlock := out[preStart:preEnd]
+	if strings.Contains(mermaidBlock, "\r") {
+		t.Fatalf("Mermaid block leaked raw carriage return:\n%q", mermaidBlock)
+	}
+
+	// Default unscoped renderBoardHTML must contain zero scope notice markup.
+	defaultOut, err := renderBoardHTML(board)
+	if err != nil {
+		t.Fatalf("renderBoardHTML: %v", err)
+	}
+	if strings.Contains(defaultOut, "scope-notice") || strings.Contains(defaultOut, "Scoped offline export") {
+		t.Fatalf("default unscoped HTML unexpectedly contained scope notice: %s", defaultOut)
+	}
 }

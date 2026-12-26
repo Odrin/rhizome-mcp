@@ -1,6 +1,10 @@
 package cli
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -168,5 +172,63 @@ func TestBoardGraphNodeSVGRendersNonLinkableNode(t *testing.T) {
 	}
 	if strings.Contains(svg, "<a href") {
 		t.Fatalf("boardGraphNodeSVG() = %q, want no link wrapper (boardGraphNodeSVG is never linkable)", svg)
+	}
+}
+
+func TestBoardGraphGoldenParity(t *testing.T) {
+	type goldenNode struct {
+		ID              string `json:"id"`
+		DisplayID       string `json:"display_id"`
+		Title           string `json:"title"`
+		EffectiveStatus string `json:"effective_status"`
+	}
+	type goldenEdge struct {
+		SourceIssueID string `json:"source_issue_id"`
+		TargetIssueID string `json:"target_issue_id"`
+		Type          string `json:"type"`
+	}
+	type goldenCase struct {
+		Name            string         `json:"name"`
+		Nodes           []goldenNode   `json:"nodes"`
+		Edges           []goldenEdge   `json:"edges"`
+		ExpectedLayers  map[string]int `json:"expected_layers"`
+		ExpectedMermaid string         `json:"expected_mermaid"`
+	}
+	raw, err := os.ReadFile(filepath.Join("testdata", "board_graph.json"))
+	if err != nil {
+		t.Fatalf("read golden fixture: %v", err)
+	}
+	var cases []goldenCase
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatalf("unmarshal golden fixture: %v", err)
+	}
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			graph := domain.GraphResult{
+				Nodes: make([]domain.IssueProjection, len(tc.Nodes)),
+				Edges: make([]domain.GraphEdge, len(tc.Edges)),
+			}
+			for i, n := range tc.Nodes {
+				graph.Nodes[i] = domain.IssueProjection{
+					Issue:           domain.Issue{ID: n.ID, DisplayID: n.DisplayID, Title: n.Title},
+					EffectiveStatus: domain.EffectiveStatus(n.EffectiveStatus),
+				}
+			}
+			for i, e := range tc.Edges {
+				graph.Edges[i] = domain.GraphEdge{
+					SourceIssueID: e.SourceIssueID,
+					TargetIssueID: e.TargetIssueID,
+					Type:          e.Type,
+				}
+			}
+			gotLayers := boardGraphLayers(graph)
+			if !reflect.DeepEqual(gotLayers, tc.ExpectedLayers) {
+				t.Fatalf("boardGraphLayers() = %#v, want %#v", gotLayers, tc.ExpectedLayers)
+			}
+			gotMermaid := renderMermaid(graph)
+			if gotMermaid != tc.ExpectedMermaid {
+				t.Fatalf("renderMermaid() =\n%q\nwant:\n%q", gotMermaid, tc.ExpectedMermaid)
+			}
+		})
 	}
 }

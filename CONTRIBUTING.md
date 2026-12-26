@@ -12,6 +12,15 @@ CGO_ENABLED=0 go build -o rhizome-mcp .
 
 No external dependencies, Docker, or services are required. The binary is self-contained and portable.
 
+To refresh the committed board UI assets, use the Node version in
+`internal/adapters/cli/board_ui/.nvmrc` and npm 11.21.3. Run these commands
+from the repository root.
+
+```bash
+npm --prefix internal/adapters/cli/board_ui ci
+npm --prefix internal/adapters/cli/board_ui run build
+```
+
 ## Test
 
 Run the full test suite:
@@ -20,7 +29,7 @@ Run the full test suite:
 go test ./...
 ```
 
-The real-process MCP workflow tests are isolated behind the `integration` build tag. These build a temporary server binary, initialize a fresh database, and test the full MCP lifecycle. Most of them live in the `integration` package, split into files by tested area (init, smoke/issue workflow, review, logical project round-trip, HTTP transport, connect, board); one test that needs unexported package-main internals stays in `integration_test.go` at the repository root:
+The real-process MCP workflow tests live in `integration/` behind the `integration` build tag. They build a temporary server binary, initialize a fresh database, and test the full MCP lifecycle.
 
 ```bash
 go test -tags=integration ./...
@@ -77,7 +86,7 @@ go build .
 The automated drift checks are:
 
 ```bash
-go test . ./internal/adapters/mcp -run '^(TestPluginSkillsMatchCanonicalSkills|TestGuidesSkillReferencesMatchEmbeddedGuides)$' -count=1
+go test ./internal/repository ./internal/adapters/mcp -run '^(TestPluginSkillsMatchCanonicalSkills|TestGuidesSkillReferencesMatchEmbeddedGuides)$' -count=1
 ```
 
 The focused checks verify that plugin files match canonical skills (excluding
@@ -174,3 +183,135 @@ behavior without publishing anything.
 - Active backlog and implementation status live in MCP issues, not Markdown
 
 See [SPEC.md](SPEC.md) for the specification index and [docs/06-deferred-and-open.md](docs/06-deferred-and-open.md) for known trade-offs and future work.
+
+## Board UI and playground
+
+The shipped board frontend lives in `internal/adapters/cli/board_ui/`. Prebuilt
+assets under `dist/` are embedded in the Go binary, so a clean checkout builds
+with only Go. To rebuild or test the frontend, use the Node version in
+`internal/adapters/cli/board_ui/.nvmrc` and `npm@11.21.3`:
+
+```bash
+UI=internal/adapters/cli/board_ui
+npm --prefix "$UI" ci
+npm --prefix "$UI" run build
+```
+
+Install the Playwright Chromium binary once on a clean machine before running
+either browser suite (matching the CI `board-ui` job):
+
+```bash
+(cd internal/adapters/cli/board_ui && npx --no-install playwright install --with-deps chromium)
+```
+
+On macOS and Windows, `(cd internal/adapters/cli/board_ui && npx --no-install playwright install chromium)` is
+sufficient without Linux OS package dependencies.
+
+For isolated component work without Go or a project database, start the Vite
+Playground and open [http://127.0.0.1:4173/playground/](http://127.0.0.1:4173/playground/):
+
+```bash
+npm --prefix internal/adapters/cli/board_ui run playground
+```
+
+Stop the dev server manually with `Ctrl-C` before running the Playground
+Playwright suite (its config sets `reuseExistingServer: false` and manages the
+server lifecycle itself):
+
+```bash
+npm --prefix internal/adapters/cli/board_ui run test:playground
+```
+
+### Adding a typed Playground variant
+
+For example, to add a typed `"review"` variant to the existing `search-hit`
+example:
+
+1. Add a fixture typed against `SearchHitItem` in
+   `internal/adapters/cli/board_ui/playground/fixtures/search.ts`:
+
+   ```ts
+   import type { SearchHitItem } from "../../src/components/SearchHit.vue";
+
+   export const searchHitFixtures: Record<string, SearchHitItem> = {
+     // ...existing variants...
+     review: {
+       entity_type: "review",
+       entity_id: "01REVIEW00000000000000001",
+       title: "Cutover review request",
+       snippet: "Pinned [implementation] target awaiting approval.",
+       score: 0.91,
+       issue_id: "01ISSUE000000000000000424",
+       issue_display_id: "ISSUE-424",
+     },
+   };
+   ```
+
+2. Register `"review"` under `search-hit` in
+   `internal/adapters/cli/board_ui/playground/catalog.ts`:
+
+   ```ts
+   {
+     id: "search-hit",
+     title: "Search hit",
+     example: SearchHit,
+     variants: [
+       "display",
+       "orphan",
+       "decision",
+       "reservation",
+       "highlights",
+       "malformed",
+       "hostile",
+       "long",
+       "review",
+     ],
+   },
+   ```
+
+3. Keep the typed SFC wrapper in
+   `internal/adapters/cli/board_ui/playground/examples/SearchHitExample.vue`
+   pointing at `searchHitFixtures` (the props type stays checked by `vue-tsc`
+   during `npm run build`):
+
+   ```vue
+   <script setup lang="ts">
+   import { computed } from "vue";
+   import SearchHit from "../../src/components/SearchHit.vue";
+   import { searchHitFixtures } from "../fixtures/search";
+
+   const props = defineProps<{ variant: string }>();
+   const hit = computed(
+     () => searchHitFixtures[props.variant] ?? searchHitFixtures.display!,
+   );
+   </script>
+
+   <template>
+     <ul class="example-list">
+       <SearchHit :hit="hit" />
+     </ul>
+   </template>
+   ```
+
+4. Assert the new variant in
+   `internal/adapters/cli/board_ui/playground/tests/search.spec.ts`
+   (`catalog.spec.ts` automatically enumerates every registered entry too):
+
+   ```ts
+   await page.goto("/playground/?example=search-hit&variant=review");
+   await expect(page.locator(".search-hit-type")).toHaveText("review");
+   await expect(page.getByRole("link", { name: "View ISSUE-424" })).toHaveAttribute(
+     "href",
+     "/issues/ISSUE-424",
+   );
+   ```
+
+### When to use the real Go board
+
+Use `rhizome-mcp board --serve` and the full end-to-end suite when verifying
+HTTP headers, ETags, SSE reconnect/coalescing, real SQLite search/truncation,
+bootstrap validation, no-JS Go fallback, or offline `--output` snapshots:
+
+```bash
+npm --prefix internal/adapters/cli/board_ui run test:e2e
+```

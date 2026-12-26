@@ -137,12 +137,15 @@ func normalizeOptionalSearchIssueID(field string, value *string) (*string, error
 }
 
 type SearchResult struct {
-	EntityType SearchEntityType
-	EntityID   string
-	IssueID    *string
-	Title      string
-	Snippet    string
-	Score      float64
+	EntityType     SearchEntityType
+	EntityID       string
+	IssueID        *string
+	IssueDisplayID string `json:"-"`
+	// IssueOwnerMissing marks a stale indexed owner that did not join an issue.
+	IssueOwnerMissing bool `json:"-"`
+	Title             string
+	Snippet           string
+	Score             float64
 }
 
 type SearchPage struct {

@@ -21,10 +21,13 @@ MCP handlers must not contain domain logic.
 Suggested package structure:
 
 ```text
-cmd/
-  rhizome-mcp/
+main.go
+skills_embed.go
 
 internal/
+  command/
+  connect/
+
   domain/
     project.go
     issue.go

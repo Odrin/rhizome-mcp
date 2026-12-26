@@ -30,6 +30,7 @@ go.work.sum
 
 # Local editor config
 lsp.json
+.codex
 
 # Local DB backups
 /.backups/

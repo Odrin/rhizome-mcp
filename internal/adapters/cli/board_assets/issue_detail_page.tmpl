@@ -1,14 +1,4 @@
-{{define "boardIssueDetailPage"}}<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{.Title}}</title>
-<style>{{.Style}}</style>
-</head>
-<body>
-<main data-board-main data-board-endpoint="{{.BoardEndpoint}}" data-board-route="{{.BoardRoute}}">
-<p><a href="{{.ReturnHref}}">Return to board</a></p>
+{{define "boardIssueContent"}}<p><a href="{{.ReturnHref}}">Return to board</a></p>
 <h1>{{.IssueHeading}}</h1>
 <p class="generated">{{.StatusLine}}</p>
 <section>
@@ -62,7 +52,7 @@
 </section>{{end}}
 {{if .GraphSVG}}<section>
 <h2>Related graph</h2>
-{{.GraphSVG}}
+<div class="graph">{{.GraphSVG}}</div>
 </section>{{end}}
 <section>
 <h2>Reservations</h2>
@@ -86,9 +76,4 @@
 {{end}}</ul>
 {{else}}<p class="empty">No activity recorded yet.</p>{{end}}
 </section>
-</main>
-<script>{{.LiveRefreshScript}}</script>
-<footer>Generated locally by <code>rhizome-mcp board --serve</code>.</footer>
-</body>
-</html>
 {{end}}

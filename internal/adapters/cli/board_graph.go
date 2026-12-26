@@ -44,8 +44,8 @@ func renderBoardGraphSVGWithLinks(graph domain.GraphResult, linkable bool) strin
 	mapping := issueDisplayIDMap(graph.Nodes)
 	if len(graph.Nodes) == 0 {
 		return `<svg viewBox="0 0 420 90" width="420" height="90" role="img" aria-label="Empty planning graph">` +
-			`<rect x="0" y="0" width="420" height="90" fill="#f8fafc"/>` +
-			`<text x="16" y="50" font-family="sans-serif" font-size="14" fill="#475569">No planning graph nodes.</text></svg>`
+			`<rect x="0" y="0" width="420" height="90" class="graph-background"/>` +
+			`<text x="16" y="50" class="graph-empty" font-size="14">No planning graph nodes.</text></svg>`
 	}
 
 	layer := boardGraphLayers(graph)
@@ -114,15 +114,15 @@ func renderBoardGraphSVGWithLinks(graph domain.GraphResult, linkable bool) strin
 			continue
 		}
 		edgesSVG.WriteString(fmt.Sprintf(
-			`<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="%s" stroke-width="1.5" marker-end="url(#board-arrow)"/>`,
-			source.x, source.y, target.x, target.y, boardGraphEdgeColor(edge.Type)))
+			`<line x1="%d" y1="%d" x2="%d" y2="%d" class="graph-edge %s" stroke-width="1.5" marker-end="url(#board-arrow)"/>`,
+			source.x, source.y, target.x, target.y, boardGraphEdgeClass(edge.Type)))
 	}
 
 	return fmt.Sprintf(
 		`<svg viewBox="0 0 %d %d" width="%d" height="%d" role="img" aria-label="Planning graph">`+
 			`<defs><marker id="board-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">`+
-			`<path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs>`+
-			`<rect x="0" y="0" width="%d" height="%d" fill="#f8fafc"/>`+
+			`<path d="M0,0 L10,5 L0,10 z" class="graph-arrow"/></marker></defs>`+
+			`<rect x="0" y="0" width="%d" height="%d" class="graph-background"/>`+
 			`%s%s</svg>`,
 		width, height, width, height, width, height, edgesSVG.String(), nodesSVG.String())
 }
@@ -132,15 +132,17 @@ func boardGraphNodeSVG(node domain.IssueProjection, x, y int) string {
 }
 
 func boardGraphNodeSVGWithLink(node domain.IssueProjection, x, y int, linkable bool, mapping map[string]string) string {
-	fill := boardGraphStatusColor(node.EffectiveStatus)
+	statusClass, icon := boardGraphStatus(node.EffectiveStatus)
 	label := boardGraphNodeLabel(node)
 	displayID := issueDisplayIDForProjection(node, mapping)
 	title := truncateBoardGraphLabel(node.Title, 22)
 	content := fmt.Sprintf(
-		`<g><rect x="%d" y="%d" width="%d" height="%d" rx="6" fill="%s" stroke="#33415580" stroke-width="1"/>`+
-			`<text x="%d" y="%d" font-family="sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="middle">%s</text>`+
-			`<text x="%d" y="%d" font-family="sans-serif" font-size="10" fill="#1f2937" text-anchor="middle">%s</text></g>`,
-		x, y, boardSVGNodeWidth, boardSVGNodeHeight, fill,
+		`<g class="%s"><rect x="%d" y="%d" width="%d" height="%d" rx="6" class="graph-node" stroke-width="1"/>`+
+			`<svg x="%d" y="%d" width="14" height="14" viewBox="0 0 24 24" class="status-icon %s" aria-hidden="true">%s</svg>`+
+			`<text x="%d" y="%d" class="graph-label" font-size="12" font-weight="600" text-anchor="middle">%s</text>`+
+			`<text x="%d" y="%d" class="graph-label" font-size="10" text-anchor="middle">%s</text></g>`,
+		statusClass, x, y, boardSVGNodeWidth, boardSVGNodeHeight,
+		x+8, y+5, statusClass, icon,
 		x+boardSVGNodeWidth/2, y+19, html.EscapeString(label),
 		x+boardSVGNodeWidth/2, y+34, html.EscapeString(title))
 	if !linkable {
@@ -149,11 +151,17 @@ func boardGraphNodeSVGWithLink(node domain.IssueProjection, x, y int, linkable b
 	return fmt.Sprintf(`<a href="%s" aria-label="%s">%s</a>`, boardIssuePath(node.ID, displayID), html.EscapeString(displayID), content)
 }
 
+var boardSVGLabelReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+
+func sanitizeBoardSVGLabel(text string) string {
+	return strings.TrimSpace(boardSVGLabelReplacer.Replace(text))
+}
+
 func boardGraphNodeLabel(node domain.IssueProjection) string {
 	if node.DisplayID != "" {
-		return node.DisplayID
+		return sanitizeBoardSVGLabel(node.DisplayID)
 	}
-	return node.ID
+	return sanitizeBoardSVGLabel(node.ID)
 }
 
 func boardIssueLink(identifier, display string) string {
@@ -218,38 +226,34 @@ func issueDisplayIDMap(nodes []domain.IssueProjection) map[string]string {
 	return mapping
 }
 
-func boardGraphStatusColor(status domain.EffectiveStatus) string {
-	switch status {
-	case domain.EffectiveStatusDone:
-		return "#bbf7d0"
-	case domain.EffectiveStatusCancelled:
-		return "#e5e7eb"
-	case domain.EffectiveStatusBlocked:
-		return "#fecaca"
-	case domain.EffectiveStatusInProgress:
-		return "#bfdbfe"
-	case domain.EffectiveStatusReview:
-		return "#fde68a"
-	case domain.EffectiveStatusReady:
-		return "#ddd6fe"
-	default:
-		return "#e2e8f0"
+func boardGraphEdgeClass(edgeType string) string {
+	if edgeType == "blocks" {
+		return "graph-edge-blocks"
 	}
+	return ""
 }
 
-func boardGraphEdgeColor(edgeType string) string {
-	switch edgeType {
-	case "blocks":
-		return "#dc2626"
-	case "contains":
-		return "#64748b"
+func boardGraphStatus(status domain.EffectiveStatus) (string, string) {
+	switch status {
+	case domain.EffectiveStatusDone:
+		return "graph-status-done", `<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>`
+	case domain.EffectiveStatusCancelled:
+		return "graph-status-cancelled", `<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m-6 0 6-6"/>`
+	case domain.EffectiveStatusBlocked:
+		return "graph-status-blocked", `<circle cx="12" cy="12" r="9"/><path d="m6 18 12-12"/>`
+	case domain.EffectiveStatusInProgress:
+		return "graph-status-in-progress", `<circle cx="12" cy="12" r="9"/><path fill="currentColor" stroke="none" d="M12 5.5a6.5 6.5 0 0 1 0 13Z"/>`
+	case domain.EffectiveStatusReview:
+		return "graph-status-review", `<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>`
+	case domain.EffectiveStatusReady:
+		return "graph-status-ready", `<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/>`
 	default:
-		return "#94a3b8"
+		return "graph-status-open", `<circle cx="12" cy="12" r="9" stroke-dasharray="2 4.28"/>`
 	}
 }
 
 func truncateBoardGraphLabel(text string, maxRunes int) string {
-	runes := []rune(strings.TrimSpace(text))
+	runes := []rune(sanitizeBoardSVGLabel(text))
 	if len(runes) <= maxRunes {
 		return string(runes)
 	}

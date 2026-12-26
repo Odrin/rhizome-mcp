@@ -1,0 +1,645 @@
+<script setup lang="ts">
+import { computed, nextTick, ref, useId, watch } from "vue";
+import {
+  layoutFullGraph,
+  layoutPreviewGraph,
+  selectPreviewGraph,
+  type NormalizedGraph,
+  type PositionedEdge,
+  type PositionedNode,
+} from "../graph/layout";
+import { edgeSignature } from "../graph/focus";
+import { renderMermaid } from "../graph/mermaid";
+import GraphNode from "./GraphNode.vue";
+import IssueLink from "./IssueLink.vue";
+import StatusLabel from "./StatusLabel.vue";
+import EmptyState from "./EmptyState.vue";
+import TruncationNotice from "./TruncationNotice.vue";
+
+const props = withDefaults(
+  defineProps<{
+    graph: NormalizedGraph;
+    mode: "full" | "preview";
+    showMermaid?: boolean;
+    showLegend?: boolean;
+    focusNodeId?: string | null;
+    highlightedNodeIds?: ReadonlySet<string> | null;
+    highlightedEdgeSigs?: ReadonlySet<string> | null;
+    resetToken?: number;
+  }>(),
+  {
+    showMermaid: false,
+    showLegend: false,
+    focusNodeId: null,
+    highlightedNodeIds: null,
+    highlightedEdgeSigs: null,
+    resetToken: 0,
+  },
+);
+
+const emit = defineEmits<{
+  (event: "select-node", node: PositionedNode): void;
+  (event: "clear-focus"): void;
+}>();
+
+const instanceId = useId();
+const markerContains = `arrow-contains-${instanceId}`;
+const markerBlocks = `arrow-blocks-${instanceId}`;
+const markerDuplicates = `arrow-duplicates-${instanceId}`;
+
+const viewportRef = ref<HTMLElement | null>(null);
+const zoom = ref(100);
+const selectedId = ref<string | null>(null);
+
+const previewSelection = computed(() =>
+  props.mode === "preview" ? selectPreviewGraph(props.graph) : null,
+);
+
+const displayNodes = computed(() =>
+  previewSelection.value ? previewSelection.value.nodes : props.graph.nodes,
+);
+const displayEdges = computed(() =>
+  previewSelection.value ? previewSelection.value.edges : props.graph.edges,
+);
+
+const layout = computed(() =>
+  props.mode === "preview"
+    ? layoutPreviewGraph(displayNodes.value, displayEdges.value)
+    : layoutFullGraph(displayNodes.value, displayEdges.value),
+);
+
+const retainedIds = computed(
+  () => new Set(props.graph.nodes.map((node) => node.id)),
+);
+const unretainedEntryPoints = computed(() =>
+  props.graph.entryPoints.filter((id) => !retainedIds.value.has(id)),
+);
+
+const focusedNode = computed<PositionedNode | null>(() => {
+  if (!selectedId.value) return null;
+  return layout.value.nodes.find((n) => n.id === selectedId.value) ?? null;
+});
+
+const hasFocus = computed(() =>
+  Boolean(props.focusNodeId && props.highlightedNodeIds?.size),
+);
+
+function isEdgeHighlighted(edge: PositionedEdge): boolean {
+  return Boolean(
+    hasFocus.value && props.highlightedEdgeSigs?.has(edgeSignature(edge)),
+  );
+}
+
+function isEdgeDimmed(edge: PositionedEdge): boolean {
+  return Boolean(hasFocus.value && !isEdgeHighlighted(edge));
+}
+
+watch(
+  () => layout.value.nodes,
+  (nodes) => {
+    if (selectedId.value && !nodes.some((n) => n.id === selectedId.value)) {
+      selectedId.value = null;
+    }
+  },
+);
+
+watch(
+  () => props.focusNodeId,
+  async (next) => {
+    if (!next || props.mode !== "full") return;
+    await nextTick();
+    const el = viewportRef.value;
+    const node = layout.value.nodes.find((n) => n.id === next);
+    if (!el || !node) return;
+    const scale = zoom.value / 100;
+    const centerX = (node.x + node.width / 2) * scale;
+    const centerY = (node.y + node.height / 2) * scale;
+    el.scrollTo({
+      left: Math.max(0, centerX - el.clientWidth / 2),
+      top: Math.max(0, centerY - el.clientHeight / 2),
+    });
+  },
+);
+
+watch(
+  () => props.resetToken,
+  async (next, prev) => {
+    if (next === prev) return;
+    zoom.value = 100;
+    selectedId.value = null;
+    await nextTick();
+    viewportRef.value?.scrollTo({ left: 0, top: 0 });
+  },
+);
+
+const mermaidText = computed(() =>
+  props.showMermaid ? renderMermaid(props.graph.nodes, props.graph.edges) : "",
+);
+
+const svgWidth = computed(() =>
+  props.mode === "preview"
+    ? layout.value.width
+    : Math.round((layout.value.width * zoom.value) / 100),
+);
+const svgHeight = computed(() =>
+  props.mode === "preview"
+    ? layout.value.height
+    : Math.round((layout.value.height * zoom.value) / 100),
+);
+
+function zoomIn() {
+  zoom.value = Math.min(200, zoom.value + 25);
+}
+function zoomOut() {
+  zoom.value = Math.max(25, zoom.value - 25);
+}
+function fitZoom() {
+  const el = viewportRef.value;
+  if (!el || layout.value.width <= 0) {
+    zoom.value = 100;
+    return;
+  }
+  const available = Math.max(200, el.clientWidth - 16);
+  const raw = (available / layout.value.width) * 100;
+  const stepped = Math.floor(raw / 25) * 25;
+  zoom.value = Math.max(25, Math.min(200, stepped || 25));
+}
+
+function edgeMarker(type: string): string | undefined {
+  if (type === "related_to") return undefined;
+  if (type === "blocks") return `url(#${markerBlocks})`;
+  if (type === "duplicates") return `url(#${markerDuplicates})`;
+  return `url(#${markerContains})`;
+}
+
+function edgeClass(type: string): string {
+  if (type === "blocks") return "edge-blocks";
+  if (type === "related_to") return "edge-related";
+  if (type === "duplicates") return "edge-duplicates";
+  return "edge-contains";
+}
+
+function edgeDirectionText(type: string): string {
+  return type === "related_to" ? "↔ related_to" : `→ ${type}`;
+}
+
+function onFocusNode(node: PositionedNode) {
+  selectedId.value = node.id;
+}
+</script>
+
+<template>
+  <div
+    class="graph-canvas"
+    :data-graph-mode="mode"
+    @keydown.escape="if (focusNodeId) emit('clear-focus');"
+  >
+    <div
+      v-if="mode === 'full' && layout.nodes.length"
+      class="graph-toolbar"
+      role="toolbar"
+      aria-label="Graph zoom controls"
+    >
+      <span class="edge-key"
+        ><span><i class="legend-line"></i> Parent → child</span
+        ><span><i class="legend-line blocks"></i> Blocks</span></span
+      ><slot name="toolbar-controls" />
+      <button
+        type="button"
+        class="graph-btn"
+        aria-label="Zoom out"
+        :disabled="zoom <= 25"
+        @click="zoomOut"
+      >
+        −
+      </button>
+      <span class="zoom-readout" role="status" aria-live="polite"
+        >{{ zoom }}%</span
+      >
+      <button
+        type="button"
+        class="graph-btn"
+        aria-label="Zoom in"
+        :disabled="zoom >= 200"
+        @click="zoomIn"
+      >
+        +
+      </button>
+      <button type="button" class="graph-btn" aria-label="Fit" @click="fitZoom">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5" />
+        </svg>
+      </button>
+    </div>
+
+    <div v-if="focusedNode" class="focused-readout" role="status">
+      <IssueLink :display-id="focusedNode.displayId" :id="focusedNode.id" />
+      <span> — {{ focusedNode.title }}</span>
+      <button
+        v-if="mode === 'full' && focusedNode.id !== focusNodeId"
+        type="button"
+        class="graph-btn readout-focus-btn"
+        @click="emit('select-node', focusedNode)"
+      >
+        Focus in graph
+      </button>
+    </div>
+
+    <EmptyState
+      v-if="!layout.nodes.length"
+      message="No planning graph nodes."
+    />
+
+    <div v-else ref="viewportRef" class="graph-viewport">
+      <svg
+        class="graph-svg"
+        :viewBox="`0 0 ${layout.width} ${layout.height}`"
+        :width="svgWidth"
+        :height="svgHeight"
+        role="img"
+        :aria-label="
+          mode === 'preview' ? 'Planning graph preview' : 'Planning graph'
+        "
+      >
+        <defs>
+          <marker
+            :id="markerContains"
+            viewBox="0 0 10 10"
+            refX="9"
+            refY="5"
+            markerWidth="7"
+            markerHeight="7"
+            orient="auto"
+          >
+            <path d="M0,0 L10,5 L0,10 z" class="arrow-contains" />
+          </marker>
+          <marker
+            :id="markerBlocks"
+            viewBox="0 0 10 10"
+            refX="9"
+            refY="5"
+            markerWidth="7"
+            markerHeight="7"
+            orient="auto"
+          >
+            <path d="M0,0 L10,5 L0,10 z" class="arrow-blocks" />
+          </marker>
+          <marker
+            :id="markerDuplicates"
+            viewBox="0 0 10 10"
+            refX="9"
+            refY="5"
+            markerWidth="7"
+            markerHeight="7"
+            orient="auto"
+          >
+            <path d="M0,0 L10,5 L0,10 z" class="arrow-duplicates" />
+          </marker>
+        </defs>
+
+        <rect
+          x="0"
+          y="0"
+          :width="layout.width"
+          :height="layout.height"
+          class="graph-bg"
+        />
+
+        <g class="graph-edges">
+          <g v-for="edge in layout.edges" :key="edge.key">
+            <path
+              :d="edge.path"
+              class="graph-edge"
+              :class="[
+                edgeClass(edge.type),
+                {
+                  'edge-highlighted': isEdgeHighlighted(edge),
+                  'edge-dimmed': isEdgeDimmed(edge),
+                },
+              ]"
+              :data-edge-type="edge.type"
+              :data-source="edge.source_issue_id"
+              :data-target="edge.target_issue_id"
+              :data-edge-focused="isEdgeHighlighted(edge) ? 'true' : undefined"
+              :data-edge-dimmed="isEdgeDimmed(edge) ? 'true' : undefined"
+              fill="none"
+              :marker-end="edgeMarker(edge.type)"
+            />
+            <text
+              v-if="edge.type === 'duplicates'"
+              :x="edge.labelX"
+              :y="edge.labelY"
+              class="edge-label"
+              text-anchor="middle"
+              font-size="10"
+            >
+              duplicates
+            </text>
+          </g>
+        </g>
+
+        <g class="graph-nodes">
+          <GraphNode
+            v-for="node in layout.nodes"
+            :key="node.id"
+            :node="node"
+            :selected="selectedId === node.id"
+            :focused="Boolean(hasFocus && focusNodeId === node.id)"
+            :connected="
+              Boolean(
+                hasFocus &&
+                  focusNodeId !== node.id &&
+                  highlightedNodeIds?.has(node.id),
+              )
+            "
+            :dimmed="Boolean(hasFocus && !highlightedNodeIds?.has(node.id))"
+            @focus-node="onFocusNode"
+            @select-node="emit('select-node', $event)"
+          />
+        </g>
+      </svg>
+    </div>
+
+    <div v-if="mode === 'preview'" class="preview-legend">
+      <span><i class="legend-line"></i> Parent → child</span
+      ><span><i class="legend-line blocks"></i> Blocks</span>
+    </div>
+    <div v-if="showLegend" class="graph-legend" aria-label="Status legend">
+      <StatusLabel
+        v-for="status in ['open', 'ready', 'in_progress', 'blocked', 'review']"
+        :key="status"
+        :status="status"
+      />
+    </div>
+
+    <TruncationNotice
+      :truncated="graph.truncated"
+      :limit="graph.retainedNodeCount || 100"
+      noun="graph nodes"
+    />
+
+    <div v-if="unretainedEntryPoints.length" class="unretained-entries">
+      <strong
+        >Additional entry points outside retained graph ({{
+          unretainedEntryPoints.length
+        }}):</strong
+      >
+      <ul class="entry-list">
+        <li v-for="id in unretainedEntryPoints" :key="id">
+          <IssueLink :id="id" />
+        </li>
+      </ul>
+    </div>
+
+    <details
+      v-if="mode === 'full' && layout.edges.length"
+      class="graph-edge-details"
+    >
+      <summary>Relations ({{ layout.edges.length }})</summary>
+      <ul class="graph-edge-list">
+        <li v-for="edge in layout.edges" :key="edge.key">
+          <IssueLink
+            :display-id="edge.sourceLabel"
+            :id="edge.source_issue_id"
+          />
+          <span class="edge-dir"> {{ edgeDirectionText(edge.type) }} </span>
+          <IssueLink
+            :display-id="edge.targetLabel"
+            :id="edge.target_issue_id"
+          />
+        </li>
+      </ul>
+    </details>
+
+    <details v-if="showMermaid" class="graph-mermaid">
+      <summary>Mermaid source</summary>
+      <pre class="mermaid-pre"><code>{{ mermaidText }}</code></pre>
+    </details>
+  </div>
+</template>
+
+<style scoped>
+.graph-canvas {
+  display: grid;
+  min-width: 0;
+}
+.graph-preview-meta {
+  font: var(--small);
+  color: var(--muted);
+}
+.legend-line {
+  display: inline-block;
+  width: 22px;
+  border-top: 2px solid var(--edge);
+  vertical-align: middle;
+}
+.legend-line.blocks {
+  border-top: 2px dashed var(--blocked);
+}
+.preview-legend {
+  display: flex;
+  justify-content: center;
+  gap: var(--s5);
+  text-align: center;
+  padding: var(--s3);
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font: var(--small);
+}
+.edge-key {
+  display: flex;
+  gap: var(--s5);
+  margin-right: auto;
+  color: var(--muted);
+  font: var(--small);
+}
+.graph-toolbar {
+  padding: var(--s3);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
+.graph-btn {
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--subtle);
+  color: var(--ink);
+  font: var(--small);
+  cursor: pointer;
+}
+.graph-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.zoom-readout {
+  font: var(--code);
+  color: var(--muted);
+  min-width: 44px;
+  text-align: center;
+}
+.focused-readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--subtle);
+  font: var(--small);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.readout-focus-btn {
+  margin-left: auto;
+}
+.graph-viewport {
+  overflow: auto;
+  max-width: 100%;
+  border-block: 1px solid var(--line);
+  background:
+    radial-gradient(
+        color-mix(in srgb, var(--muted) 23%, transparent) 0.8px,
+        transparent 1px
+      )
+      center/16px 16px,
+    var(--canvas);
+}
+.graph-canvas[data-graph-mode="full"] .graph-viewport {
+  min-height: 536px;
+  display: flex;
+  align-items: center;
+}
+.graph-canvas[data-graph-mode="full"] .graph-svg {
+  margin: auto;
+  flex: none;
+}
+.graph-svg {
+  display: block;
+}
+.graph-bg {
+  fill: transparent;
+}
+.graph-edge {
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.graph-edge.edge-dimmed {
+  opacity: 0.18;
+}
+.graph-edge.edge-highlighted {
+  stroke-width: 2.5;
+}
+.edge-contains {
+  stroke: var(--edge);
+}
+.edge-blocks {
+  stroke: var(--blocked);
+  stroke-dasharray: 6 4;
+}
+.edge-related {
+  stroke: var(--muted);
+  stroke-dasharray: 2 4;
+}
+.edge-duplicates {
+  stroke: var(--review);
+}
+.arrow-contains {
+  fill: var(--edge);
+}
+.arrow-blocks {
+  fill: var(--blocked);
+}
+.arrow-duplicates {
+  fill: var(--review);
+}
+.edge-label {
+  fill: var(--review);
+  font-family: var(--sans);
+  font-weight: 500;
+}
+.graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s5);
+  justify-content: center;
+  padding: var(--s5);
+  font: var(--small);
+  color: var(--muted);
+}
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.legend-item i {
+  display: inline-block;
+  width: 18px;
+  height: 0;
+  border-top-width: 2px;
+}
+.swatch-contains {
+  border-top-style: solid;
+  border-top-color: var(--edge);
+}
+.swatch-blocks {
+  border-top-style: dashed;
+  border-top-color: var(--blocked);
+}
+.swatch-related {
+  border-top-style: dotted;
+  border-top-color: var(--muted);
+}
+.swatch-duplicates {
+  border-top-style: solid;
+  border-top-color: var(--review);
+}
+.unretained-entries {
+  font: var(--small);
+  color: var(--muted);
+}
+.entry-list,
+.graph-edge-list {
+  margin: var(--s2) 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: var(--s1);
+  font: var(--small);
+}
+.entry-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+}
+.edge-dir {
+  color: var(--muted);
+  font: var(--code);
+}
+.graph-edge-details,
+.graph-mermaid {
+  padding: var(--s3) var(--s5);
+}
+.graph-edge-details summary,
+.graph-mermaid summary {
+  cursor: pointer;
+  color: var(--accent);
+  font: var(--small);
+  font-weight: 500;
+}
+.mermaid-pre {
+  margin: var(--s2) 0 0;
+  padding: var(--s3);
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--subtle);
+  overflow: auto;
+  max-width: 100%;
+  font: var(--code);
+  color: var(--ink);
+}
+</style>

@@ -32,6 +32,30 @@ type BoardWatermarkProvider interface {
 	GetBoardWatermark(context.Context) (string, error)
 }
 
+// BoardIssueListProvider is optionally implemented by board services that expose
+// a bounded, read-only paginated issue registry over IssueService.ListIssues.
+type BoardIssueListProvider interface {
+	ListIssues(context.Context, domain.ListIssuesInput) (domain.IssueList, error)
+}
+
+// BoardChangesProvider is optionally implemented by board services that expose
+// a bounded, read-only redacted project change feed over SearchService.GetChanges.
+type BoardChangesProvider interface {
+	GetChanges(context.Context, domain.GetChangesInput) (domain.ChangesPage, error)
+}
+
+// BoardIssueActivityProvider is optionally implemented by board services that
+// expose cursor-paginated issue activity history.
+type BoardIssueActivityProvider interface {
+	GetIssueActivity(context.Context, domain.GetIssueActivityInput) (domain.IssueActivity, error)
+}
+
+// BoardIssueReservationsProvider is optionally implemented by board services
+// that expose cursor-paginated issue reservation history.
+type BoardIssueReservationsProvider interface {
+	ListReservations(context.Context, domain.ListResourceReservationsInput) (domain.ReservationList, error)
+}
+
 const (
 	defaultBoardSSEPollInterval      = 500 * time.Millisecond
 	defaultBoardSSEKeepaliveInterval = 15 * time.Second
@@ -108,10 +132,24 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 			serveBoardEventsSSE(w, request, boardService, sseHub, opts)
 		case firstOK && first == "api" && secondOK && second == "search" && len(rawSegments) == 2:
 			serveSearchAPI(w, request.Method, boardService, request.Context(), request.URL)
+		case firstOK && first == "api" && secondOK && second == "issue-list" && len(rawSegments) == 2:
+			serveIssueListAPI(w, request.Method, boardService, request.Context(), request.URL)
+		case firstOK && first == "api" && secondOK && second == "changes" && len(rawSegments) == 2:
+			serveChangesAPI(w, request.Method, boardService, request.Context(), request.URL)
 		case firstOK && first == "search" && len(rawSegments) == 1:
 			serveSearchPage(w, request.Method, boardService, request.Context(), request.URL)
 		case firstOK && first == "issues":
 			serveIssueDetailPage(w, request.Method, boardService, request.Context(), request.URL.EscapedPath())
+		case firstOK && first == "api" && secondOK && second == "issues" && len(rawSegments) == 4:
+			identifier, idOK := decodeSegment(2)
+			subresource, subOK := decodeSegment(3)
+			if idOK && subOK && subresource == "activity" {
+				serveIssueActivityAPI(w, request.Method, boardService, request.Context(), identifier, request.URL)
+			} else if idOK && subOK && subresource == "reservations" {
+				serveIssueReservationsAPI(w, request.Method, boardService, request.Context(), identifier, request.URL)
+			} else {
+				writeBoardHTTPResponse(w, http.StatusNotFound, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusNotFound)), true)
+			}
 		case firstOK && first == "api" && secondOK && second == "issues":
 			serveIssueDetailAPI(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header), request.URL.EscapedPath())
 		default:
@@ -141,7 +179,7 @@ func serveBoardPage(w http.ResponseWriter, method string, boardService BoardHTTP
 		writeBoardHTTPResponse(w, http.StatusNotModified, "text/html; charset=utf-8", nil, false)
 		return
 	}
-	body, err := renderServedBoardHTMLWithETag(result, etag)
+	body, err := renderServedBoardAppHTML(result, etag)
 	if err != nil {
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return
@@ -177,7 +215,7 @@ func serveIssueDetailPage(w http.ResponseWriter, method string, boardService Boa
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return
 	}
-	body, err := renderIssueDetailHTML(result)
+	body, err := renderIssueDetailAppHTML(result)
 	if err != nil {
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return
@@ -199,10 +237,14 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 	w.Header().Set("X-Board-ETag", etag)
 	state := servedBoardSearchState{}
 	input, err := parseBoardSearchRequest(requestURL)
+	var page domain.SearchPage
+	render := func() (string, error) {
+		return renderSearchPageAppHTML(result, input, page, state, etag)
+	}
 	if err != nil {
 		state.Invalid = true
 		state.StatusMessage = buildBoardSearchStatusMessage(state.Query, 0, false, true, false)
-		body, err := renderServedBoardHTMLWithSearchStateAndETag(result, state, etag)
+		body, err := render()
 		if err != nil {
 			writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 			return
@@ -220,7 +262,7 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 	}
 	if state.Query == "" {
 		state.StatusMessage = buildBoardSearchStatusMessage(state.Query, 0, false, false, false)
-		body, err := renderServedBoardHTMLWithSearchStateAndETag(result, state, etag)
+		body, err := render()
 		if err != nil {
 			writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 			return
@@ -232,7 +274,7 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 		writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), true)
 		return
 	}
-	page, err := executeBoardSearch(ctx, boardService, input)
+	page, err = executeBoardSearch(ctx, boardService, input)
 	if err != nil {
 		var domainErr *domain.Error
 		if errors.As(err, &domainErr) {
@@ -250,7 +292,7 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 			state.Error = true
 			state.StatusMessage = buildBoardSearchStatusMessage(state.Query, 0, false, false, true)
 		}
-		body, err := renderServedBoardHTMLWithSearchStateAndETag(result, state, etag)
+		body, err := render()
 		if err != nil {
 			writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 			return
@@ -265,7 +307,7 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 	state.Results = page.Results
 	state.HasMore = page.HasMore
 	state.StatusMessage = buildBoardSearchStatusMessage(state.Query, len(state.Results), state.HasMore, false, false)
-	body, err := renderServedBoardHTMLWithSearchStateAndETag(result, state, etag)
+	body, err := render()
 	if err != nil {
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return
@@ -341,12 +383,11 @@ func serveIssueDetailAPI(w http.ResponseWriter, method string, boardService Boar
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusInternalServerError)), true)
 		return
 	}
-	payload, err := json.Marshal(result)
+	payload, etag, err := issueDetailJSON(result)
 	if err != nil {
 		writeBoardHTTPResponse(w, http.StatusInternalServerError, "application/json; charset=utf-8", []byte(`{"error":"internal server error"}`), true)
 		return
 	}
-	etag := semanticETag(payload)
 	if etagMatches(ifNoneMatch, etag) {
 		w.Header().Set("ETag", etag)
 		writeBoardHTTPResponse(w, http.StatusNotModified, "application/json; charset=utf-8", nil, false)
@@ -358,6 +399,60 @@ func serveIssueDetailAPI(w http.ResponseWriter, method string, boardService Boar
 		return
 	}
 	writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", payload, true)
+}
+
+type issueDetailPromptContext struct {
+	IsClaimable     bool                `json:"is_claimable"`
+	IsBlocked       bool                `json:"is_blocked"`
+	Review          *BoardReviewRequest `json:"review"`
+	ResumeAttemptID *string             `json:"resume_attempt_id"`
+}
+
+type issueDetailResponse struct {
+	ProjectID string `json:"project_id,omitempty"`
+	domain.IssueDetail
+	EffectiveStatus string                    `json:"effective_status"`
+	PromptContext   *issueDetailPromptContext `json:"prompt_context,omitempty"`
+}
+
+func issueDetailPromptContextFromDomain(promptContext *domain.IssuePromptContext) *issueDetailPromptContext {
+	if promptContext == nil {
+		return nil
+	}
+	var review *BoardReviewRequest
+	if promptContext.Review != nil {
+		state := domain.BoardReviewState{
+			TargetFreshness: promptContext.Review.TargetFreshness,
+			ReviewClaimable: promptContext.Review.ReviewClaimable,
+		}
+		dto := boardReviewRequestFromDomain(
+			promptContext.Review.Request,
+			promptContext.Review.IssueDisplayID,
+			promptContext.Review.IssueTitle,
+			state,
+			true,
+		)
+		review = &dto
+	}
+	return &issueDetailPromptContext{
+		IsClaimable:     promptContext.IsClaimable,
+		IsBlocked:       promptContext.IsBlocked,
+		Review:          review,
+		ResumeAttemptID: copyOptionalString(promptContext.ResumeAttemptID),
+	}
+}
+
+func issueDetailJSON(detail domain.IssueDetail) ([]byte, string, error) {
+	payload, err := json.Marshal(issueDetailResponse{
+		ProjectID:       detail.ProjectID,
+		IssueDetail:     detail,
+		EffectiveStatus: string(domain.ResolveIssueDetailEffectiveStatus(detail)),
+		PromptContext:   issueDetailPromptContextFromDomain(detail.PromptContext),
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return payload, semanticETag(payload), nil
 }
 
 func parseIssueDetailRoute(path string) (string, int, error) {
@@ -470,8 +565,11 @@ func boardSearchResponseFromDomain(page domain.SearchPage) map[string]any {
 			"snippet":     item.Snippet,
 			"score":       item.Score,
 		}
-		if item.IssueID != nil {
+		if item.IssueID != nil && !item.IssueOwnerMissing {
 			result["issue_id"] = *item.IssueID
+		}
+		if item.IssueID != nil && !item.IssueOwnerMissing && item.IssueDisplayID != "" {
+			result["issue_display_id"] = item.IssueDisplayID
 		}
 		results[index] = result
 	}
@@ -511,7 +609,7 @@ func serveBoardAPI(w http.ResponseWriter, method string, boardService BoardHTTPS
 }
 
 func semanticBoardETag(result domain.BoardResult) string {
-	payload := boardETagPayload{StatusCounts: make([]boardETagStatusCount, len(result.StatusCounts)), ActiveAttempts: make([]boardETagActiveAttempt, len(result.ActiveAttempts)), AttemptGates: boardAttemptGatesFromDomain(result.AttemptGates), ActiveReservations: make([]boardETagReservation, len(result.ActiveReservations)), BlockedIssues: make([]IssueSummary, len(result.BlockedIssues)), ReviewRequests: make([]boardETagReviewRequest, len(result.ReviewRequests)), PlanningGraph: boardETagGraph{Nodes: make([]IssueSummary, len(result.PlanningGraph.Nodes)), Edges: result.PlanningGraph.Edges, EntryPoints: result.PlanningGraph.EntryPoints, BlockingNodes: result.PlanningGraph.BlockingNodes, Summary: result.PlanningGraph.Summary, Truncated: result.PlanningGraph.Truncated, RetainedNodeCount: len(result.PlanningGraph.Nodes)}, Truncation: BoardTruncation{BlockedIssues: result.Truncation.BlockedIssues, ActiveAttempts: result.Truncation.ActiveAttempts, ActiveReservations: result.Truncation.ActiveReservations, ReviewRequests: result.Truncation.ReviewRequests}}
+	payload := boardETagPayload{ProjectID: result.ProjectID, StatusCounts: make([]boardETagStatusCount, len(result.StatusCounts)), ActiveAttempts: make([]boardETagActiveAttempt, len(result.ActiveAttempts)), AttemptGates: boardAttemptGatesFromDomain(result.AttemptGates), ActiveReservations: make([]boardETagReservation, len(result.ActiveReservations)), BlockedIssues: make([]IssueSummary, len(result.BlockedIssues)), ReviewRequests: make([]boardETagReviewRequest, len(result.ReviewRequests)), PlanningGraph: boardETagGraph{Nodes: make([]IssueSummary, len(result.PlanningGraph.Nodes)), Edges: result.PlanningGraph.Edges, EntryPoints: result.PlanningGraph.EntryPoints, BlockingNodes: result.PlanningGraph.BlockingNodes, Summary: result.PlanningGraph.Summary, Truncated: result.PlanningGraph.Truncated, RetainedNodeCount: len(result.PlanningGraph.Nodes), TruncationReason: boardTruncationReason(result.PlanningGraph.TruncationReason)}, Truncation: BoardTruncation{BlockedIssues: result.Truncation.BlockedIssues, ActiveAttempts: result.Truncation.ActiveAttempts, ActiveReservations: result.Truncation.ActiveReservations, ReviewRequests: result.Truncation.ReviewRequests}}
 	for index, item := range result.StatusCounts {
 		payload.StatusCounts[index] = boardETagStatusCount{EffectiveStatus: string(item.EffectiveStatus), Count: item.Count}
 	}
@@ -536,7 +634,20 @@ func semanticBoardETag(result domain.BoardResult) string {
 		payload.BlockedIssues[index] = issueFromDomainProjection(item)
 	}
 	for index, item := range result.ReviewRequests {
-		payload.ReviewRequests[index] = boardETagReviewRequest{ID: item.ID, IssueID: item.IssueID, IssueDisplayID: issueDisplayIDs[item.IssueID], Status: string(item.Status), TargetIssueVersion: item.TargetIssueVersion, CreatedAt: item.CreatedAt.UTC()}
+		state, hasState := result.ReviewStates[item.ID]
+		dto := boardReviewRequestFromDomain(item, issueDisplayIDs[item.IssueID], result.IssueTitles[item.IssueID], state, hasState)
+		payload.ReviewRequests[index] = boardETagReviewRequest{
+			ID:                 dto.ID,
+			IssueID:            dto.IssueID,
+			IssueDisplayID:     dto.IssueDisplayID,
+			IssueTitle:         dto.IssueTitle,
+			Status:             dto.Status,
+			TargetIssueVersion: dto.TargetIssueVersion,
+			TargetEventID:      dto.TargetEventID,
+			TargetFreshness:    dto.TargetFreshness,
+			ReviewClaimable:    dto.ReviewClaimable,
+			CreatedAt:          dto.CreatedAt,
+		}
 	}
 	for index, item := range result.PlanningGraph.Nodes {
 		payload.PlanningGraph.Nodes[index] = issueFromDomainProjection(item)
@@ -610,6 +721,7 @@ func etagMatches(candidate string, actual string) bool {
 }
 
 type boardETagPayload struct {
+	ProjectID          string                   `json:"project_id,omitempty"`
 	StatusCounts       []boardETagStatusCount   `json:"status_counts"`
 	ActiveAttempts     []boardETagActiveAttempt `json:"active_attempts"`
 	AttemptGates       []BoardAttemptGates      `json:"attempt_gates"`
@@ -649,15 +761,20 @@ type boardETagActiveAttempt struct {
 }
 
 type boardETagReviewRequest struct {
+	IssueTitle         string    `json:"issue_title,omitempty"`
 	ID                 string    `json:"id"`
 	IssueID            string    `json:"issue_id"`
 	IssueDisplayID     string    `json:"issue_display_id"`
 	Status             string    `json:"status"`
 	TargetIssueVersion int64     `json:"target_issue_version"`
+	TargetEventID      int64     `json:"target_event_id"`
+	TargetFreshness    string    `json:"target_freshness"`
+	ReviewClaimable    bool      `json:"review_claimable"`
 	CreatedAt          time.Time `json:"created_at"`
 }
 
 type boardETagGraph struct {
+	TruncationReason  *string             `json:"truncation_reason,omitempty"`
 	Nodes             []IssueSummary      `json:"nodes"`
 	Edges             []domain.GraphEdge  `json:"edges"`
 	EntryPoints       []string            `json:"entry_points"`

@@ -6,10 +6,21 @@
 <title>{{.Title}}</title>
 <style>{{.Style}}</style>
 </head>
-<body>
+<body class="board-snapshot">
+<header class="snapshot-header">
+<div>
 <h1>{{.Title}}</h1>
 <p class="generated">Generated {{.GeneratedAt}}</p>
-{{template "boardStatusCountsSection" .}}
+</div>
+{{template "themeControls" .}}
+</header>
+<main>
+{{if .ScopeBanner}}<section class="scope-notice">
+<p><strong>{{.ScopeBanner}}</strong></p>
+{{if .ScopeCrossBoundaryNote}}<p>{{.ScopeCrossBoundaryNote}}</p>{{end}}
+{{if .ScopeTruncatedNote}}<p>{{.ScopeTruncatedNote}}</p>{{end}}
+</section>
+{{end}}{{template "boardStatusCountsSection" .}}
 {{template "boardActiveAttemptsSection" .}}
 {{template "boardBlockedIssuesSection" .}}
 {{template "boardReviewRequestsSection" .}}
@@ -22,6 +33,7 @@
 <pre>{{.PlanningGraphMermaid}}</pre>
 </details>
 </section>
+</main>
 <footer>Generated locally by <code>rhizome-mcp board --output</code>. No network access is required to view this file.</footer>
 </body>
 </html>

@@ -214,33 +214,72 @@ func TestIntegrationBoardCommand(t *testing.T) {
 		t.Fatalf("truncation flags should all be false on small fixture project: %#v", board.Truncation)
 	}
 
-	// --output writes a fully self-contained HTML board.
+	// --output writes a fully self-contained HTML board alongside table or JSON stdout.
 	htmlPath := filepath.Join(t.TempDir(), "board.html")
-	runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--output", htmlPath)
-	htmlBytes, err := os.ReadFile(htmlPath)
-	if err != nil {
-		t.Fatalf("read board HTML output: %v", err)
+	tableWithOutput := runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--output", htmlPath)
+	if !strings.Contains(string(tableWithOutput), claim.Attempt.ID) {
+		t.Fatalf("board --output table stdout missing attempt %s:\n%s", claim.Attempt.ID, tableWithOutput)
 	}
-	htmlText := string(htmlBytes)
-	if len(strings.TrimSpace(htmlText)) == 0 {
-		t.Fatalf("board HTML output is empty")
-	}
-	if strings.Contains(htmlText, "<script src=") {
-		t.Fatalf("board HTML unexpectedly references an external script:\n%s", htmlText)
-	}
-	if strings.Contains(htmlText, `<link rel="stylesheet" href=`) {
-		t.Fatalf("board HTML unexpectedly references an external stylesheet:\n%s", htmlText)
-	}
-	if strings.Contains(htmlText, "http://") || strings.Contains(htmlText, "https://") {
-		t.Fatalf("board HTML unexpectedly contains a network URL:\n%s", htmlText)
-	}
-	if !strings.Contains(htmlText, "<svg") {
-		t.Fatalf("board HTML missing an inline <svg> planning graph:\n%s", htmlText)
-	}
-	for _, want := range []string{openIssue.DisplayID, readyIssue.DisplayID, blockedIssue.DisplayID, reviewIssue.DisplayID, claim.Attempt.ID, reviewRequest.ID} {
-		if !strings.Contains(htmlText, want) {
-			t.Fatalf("board HTML missing identifier %q", want)
+	assertSelfContainedSnapshot := func(path string) {
+		t.Helper()
+		htmlBytes, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read board HTML output: %v", err)
 		}
+		htmlText := string(htmlBytes)
+		if len(strings.TrimSpace(htmlText)) == 0 {
+			t.Fatalf("board HTML output is empty")
+		}
+		for _, forbidden := range []string{
+			"<script",
+			"localStorage",
+			"/issues/",
+			"<form",
+			`<link rel="stylesheet" href=`,
+			"http://",
+			"https://",
+		} {
+			if strings.Contains(htmlText, forbidden) {
+				t.Fatalf("board HTML unexpectedly contains %q:\n%s", forbidden, htmlText)
+			}
+		}
+		for _, want := range []string{
+			`<body class="board-snapshot">`,
+			`id="theme-system"`,
+			`@media print`,
+			`Mermaid source`,
+			`<svg`,
+			openIssue.DisplayID,
+			readyIssue.DisplayID,
+			blockedIssue.DisplayID,
+			reviewIssue.DisplayID,
+			claim.Attempt.ID,
+			reviewRequest.ID,
+		} {
+			if !strings.Contains(htmlText, want) {
+				t.Fatalf("board HTML missing %q", want)
+			}
+		}
+	}
+	assertSelfContainedSnapshot(htmlPath)
+
+	jsonHTMLPath := filepath.Join(t.TempDir(), "board-json.html")
+	jsonWithOutput := runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--format", "json", "--output", jsonHTMLPath)
+	var boardWithOutput struct {
+		ActiveAttempts []struct {
+			AttemptID string `json:"attempt_id"`
+		} `json:"active_attempts"`
+	}
+	if err := json.Unmarshal(jsonWithOutput, &boardWithOutput); err != nil {
+		t.Fatalf("decode board --format json --output stdout: %v\noutput:\n%s", err, jsonWithOutput)
+	}
+	assertSelfContainedSnapshot(jsonHTMLPath)
+
+	// --serve and --output remain mutually exclusive.
+	mutualPath := filepath.Join(t.TempDir(), "mutual.html")
+	mutualStdout, mutualStderr, _ := runIntegrationCommandExpectingFailure(t, env.repository, "--data-root", env.dataRoot, "board", "--serve", "--output", mutualPath)
+	if !strings.Contains(mutualStdout+mutualStderr, "mutually exclusive") {
+		t.Fatalf("expected mutual-exclusion error, got stdout=%q stderr=%q", mutualStdout, mutualStderr)
 	}
 }
 
@@ -319,6 +358,9 @@ func TestIntegrationBoardServe(t *testing.T) {
 	}
 	if !strings.Contains(string(body), "Rhizome status board") {
 		t.Fatalf("board page body missing heading: %s", body)
+	}
+	if !strings.Contains(string(body), `<template id="board-bootstrap">`) {
+		t.Fatalf("board page body missing Vue bootstrap template")
 	}
 
 	activeHref := findBoardAnchorHref(t, string(body), readyIssue.DisplayID)
@@ -419,11 +461,18 @@ func TestIntegrationBoardServe(t *testing.T) {
 		t.Fatalf("board api status = %d, want %d", apiResponse.StatusCode, http.StatusOK)
 	}
 	var payload struct {
+		ProjectID    string `json:"project_id"`
 		GeneratedAt  string `json:"generated_at"`
 		StatusCounts []struct {
 			EffectiveStatus string `json:"effective_status"`
 			Count           int    `json:"count"`
 		} `json:"status_counts"`
+		ReviewRequests []struct {
+			ID              string `json:"id"`
+			TargetEventID   int64  `json:"target_event_id"`
+			TargetFreshness string `json:"target_freshness"`
+			ReviewClaimable bool   `json:"review_claimable"`
+		} `json:"review_requests"`
 	}
 	if err := json.Unmarshal(apiBody, &payload); err != nil {
 		t.Fatalf("decode board api response: %v\nbody: %s", err, apiBody)
@@ -433,6 +482,69 @@ func TestIntegrationBoardServe(t *testing.T) {
 	}
 	if payload.StatusCounts == nil {
 		t.Fatalf("board api payload missing status counts: %s", apiBody)
+	}
+
+	dbPath := mustProjectDatabasePath(t, env)
+	projectDB, err := sqlite.Open(context.Background(), dbPath, sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open project db for project_id check: %v", err)
+	}
+	var wantProjectID string
+	if err := projectDB.Read(context.Background(), func(ctx context.Context, query sqlite.Queryer) error {
+		return query.QueryRowContext(ctx, `SELECT id FROM projects LIMIT 1`).Scan(&wantProjectID)
+	}); err != nil {
+		_ = projectDB.Close(context.Background())
+		t.Fatalf("read projects.id: %v", err)
+	}
+	if closeErr := projectDB.Close(context.Background()); closeErr != nil {
+		t.Fatalf("close project db: %v", closeErr)
+	}
+	if payload.ProjectID != wantProjectID {
+		t.Fatalf("board api project_id = %q, want %q", payload.ProjectID, wantProjectID)
+	}
+
+	issueAPIRsp, err := client.Get(strings.TrimSuffix(endpoint, "/") + "/api/issues/" + openIssue.DisplayID)
+	if err != nil {
+		t.Fatalf("get issue detail api: %v", err)
+	}
+	issueAPIBody, err := io.ReadAll(issueAPIRsp.Body)
+	issueAPIRsp.Body.Close()
+	if err != nil {
+		t.Fatalf("read issue detail api body: %v", err)
+	}
+	if issueAPIRsp.StatusCode != http.StatusOK {
+		t.Fatalf("issue detail api status = %d, want %d", issueAPIRsp.StatusCode, http.StatusOK)
+	}
+	var detailPayload struct {
+		ProjectID     string `json:"project_id"`
+		PromptContext *struct {
+			IsClaimable     bool    `json:"is_claimable"`
+			IsBlocked       bool    `json:"is_blocked"`
+			ResumeAttemptID *string `json:"resume_attempt_id"`
+		} `json:"prompt_context"`
+	}
+	if err := json.Unmarshal(issueAPIBody, &detailPayload); err != nil {
+		t.Fatalf("decode issue detail api: %v\nbody: %s", err, issueAPIBody)
+	}
+	if detailPayload.ProjectID != wantProjectID {
+		t.Fatalf("issue detail project_id = %q, want %q", detailPayload.ProjectID, wantProjectID)
+	}
+	if detailPayload.PromptContext == nil || detailPayload.PromptContext.IsClaimable || detailPayload.PromptContext.IsBlocked || detailPayload.PromptContext.ResumeAttemptID != nil {
+		t.Fatalf("open issue prompt_context = %+v, want non-claimable unblocked nil resume", detailPayload.PromptContext)
+	}
+	detailETag := issueAPIRsp.Header.Get("ETag")
+	condReq, err := http.NewRequest(http.MethodGet, strings.TrimSuffix(endpoint, "/")+"/api/issues/"+openIssue.DisplayID, nil)
+	if err != nil {
+		t.Fatalf("construct conditional issue request: %v", err)
+	}
+	condReq.Header.Set("If-None-Match", detailETag)
+	condResp, err := client.Do(condReq)
+	if err != nil {
+		t.Fatalf("conditional issue request: %v", err)
+	}
+	condResp.Body.Close()
+	if condResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional issue detail status = %d, want 304", condResp.StatusCode)
 	}
 
 	postRequest, err := http.NewRequest(http.MethodPost, endpoint, nil)
@@ -463,6 +575,112 @@ func TestIntegrationBoardServe(t *testing.T) {
 	hostResponse.Body.Close()
 	if hostResponse.StatusCode != http.StatusMisdirectedRequest {
 		t.Fatalf("host mismatch status = %d, want %d", hostResponse.StatusCode, http.StatusMisdirectedRequest)
+	}
+
+	baseURL := strings.TrimSuffix(endpoint, "/")
+	// /api/issue-list contract checks on the live served binary.
+	bareIssuesResp, err := client.Get(baseURL + "/api/issues")
+	if err != nil {
+		t.Fatalf("GET /api/issues: %v", err)
+	}
+	bareIssuesResp.Body.Close()
+	if bareIssuesResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("bare GET /api/issues status = %d, want 404", bareIssuesResp.StatusCode)
+	}
+
+	listResp, err := client.Get(baseURL + "/api/issue-list?effective_status=open&limit=10")
+	if err != nil {
+		t.Fatalf("GET /api/issue-list: %v", err)
+	}
+	listBody, err := io.ReadAll(listResp.Body)
+	listResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /api/issue-list body: %v", err)
+	}
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/issue-list status = %d, want 200 (body=%s)", listResp.StatusCode, listBody)
+	}
+	var listPayload struct {
+		Items []struct {
+			DisplayID       string `json:"display_id"`
+			EffectiveStatus string `json:"effective_status"`
+		} `json:"items"`
+		HasMore bool `json:"has_more"`
+	}
+	if err := json.Unmarshal(listBody, &listPayload); err != nil {
+		t.Fatalf("decode /api/issue-list: %v", err)
+	}
+	if len(listPayload.Items) != 1 || listPayload.Items[0].DisplayID != openIssue.DisplayID || listPayload.Items[0].EffectiveStatus != "open" {
+		t.Fatalf("unexpected /api/issue-list items: %+v", listPayload.Items)
+	}
+	for _, forbidden := range []string{"description", "acceptance_criteria", "created_by_session_id", "archived_by_session_id", "lease_token", "comparison_value"} {
+		if strings.Contains(string(listBody), forbidden) {
+			t.Fatalf("/api/issue-list leaked forbidden field %q", forbidden)
+		}
+	}
+
+	headListReq, err := http.NewRequest(http.MethodHead, baseURL+"/api/issue-list?effective_status=open&limit=10", nil)
+	if err != nil {
+		t.Fatalf("construct HEAD /api/issue-list: %v", err)
+	}
+	headListResp, err := client.Do(headListReq)
+	if err != nil {
+		t.Fatalf("HEAD /api/issue-list: %v", err)
+	}
+	headListBody, _ := io.ReadAll(headListResp.Body)
+	headListResp.Body.Close()
+	if headListResp.StatusCode != http.StatusOK || len(headListBody) != 0 {
+		t.Fatalf("HEAD /api/issue-list = (%d, len=%d), want (200, len=0)", headListResp.StatusCode, len(headListBody))
+	}
+
+	badListResp, err := client.Get(baseURL + "/api/issue-list?effective_status=bogus")
+	if err != nil {
+		t.Fatalf("GET invalid /api/issue-list: %v", err)
+	}
+	badListResp.Body.Close()
+	if badListResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid /api/issue-list status = %d, want 400", badListResp.StatusCode)
+	}
+
+	postListReq, err := http.NewRequest(http.MethodPost, baseURL+"/api/issue-list", nil)
+	if err != nil {
+		t.Fatalf("construct POST /api/issue-list: %v", err)
+	}
+	postListResp, err := client.Do(postListReq)
+	if err != nil {
+		t.Fatalf("POST /api/issue-list: %v", err)
+	}
+	postListResp.Body.Close()
+	if postListResp.StatusCode != http.StatusMethodNotAllowed || postListResp.Header.Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST /api/issue-list = (%d, Allow=%q), want (405, GET, HEAD)", postListResp.StatusCode, postListResp.Header.Get("Allow"))
+	}
+
+	originListReq, err := http.NewRequest(http.MethodGet, baseURL+"/api/issue-list", nil)
+	if err != nil {
+		t.Fatalf("construct bad Origin /api/issue-list: %v", err)
+	}
+	originListReq.Header.Set("Origin", "https://evil.example")
+	originListResp, err := client.Do(originListReq)
+	if err != nil {
+		t.Fatalf("bad Origin /api/issue-list: %v", err)
+	}
+	originListResp.Body.Close()
+	if originListResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("bad Origin /api/issue-list status = %d, want 403", originListResp.StatusCode)
+	}
+
+	hostListReq, err := http.NewRequest(http.MethodGet, baseURL+"/api/issue-list", nil)
+	if err != nil {
+		t.Fatalf("construct bad Host /api/issue-list: %v", err)
+	}
+	hostListReq.Host = "example.com:8080"
+	hostListResp, err := client.Do(hostListReq)
+	if err != nil {
+		t.Fatalf("bad Host /api/issue-list: %v", err)
+	}
+	hostListResp.Body.Close()
+	if hostListResp.StatusCode != http.StatusMisdirectedRequest {
+		t.Fatalf("bad Host /api/issue-list status = %d, want 421", hostListResp.StatusCode)
 	}
 
 	stopIntegrationBoardServer(t, server)
@@ -534,7 +752,7 @@ func TestIntegrationBoardServeSSE(t *testing.T) {
 		}
 	}()
 
-	waitChunk := func(substr string) {
+	waitChunk := func(substr string) string {
 		t.Helper()
 		timer := time.NewTimer(integrationTimeout)
 		defer timer.Stop()
@@ -545,21 +763,82 @@ func TestIntegrationBoardServeSSE(t *testing.T) {
 					t.Fatalf("SSE stream closed before %q", substr)
 				}
 				if strings.Contains(chunk, substr) {
-					return
+					return chunk
 				}
 			case <-timer.C:
 				t.Fatalf("timed out waiting for SSE chunk %q", substr)
 			}
 		}
 	}
+	extractWatermark := func(chunk string) string {
+		t.Helper()
+		for _, line := range strings.Split(chunk, "\n") {
+			if strings.HasPrefix(line, "data: ") {
+				var payload struct {
+					Watermark string `json:"watermark"`
+				}
+				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &payload); err != nil {
+					t.Fatalf("decode SSE data payload %q: %v", line, err)
+				}
+				return payload.Watermark
+			}
+		}
+		t.Fatalf("SSE chunk missing data line: %q", chunk)
+		return ""
+	}
+
+	client := &http.Client{Timeout: integrationTimeout}
+	initialBoardResp, err := client.Get(endpoint + "/api/board")
+	if err != nil {
+		t.Fatalf("get initial /api/board: %v", err)
+	}
+	_, _ = io.ReadAll(initialBoardResp.Body)
+	initialBoardResp.Body.Close()
+	if initialBoardResp.StatusCode != http.StatusOK {
+		t.Fatalf("initial /api/board status = %d, want %d", initialBoardResp.StatusCode, http.StatusOK)
+	}
+	initialBoardETag := initialBoardResp.Header.Get("ETag")
+	if !strings.HasPrefix(initialBoardETag, `"`) || !strings.HasSuffix(initialBoardETag, `"`) {
+		t.Fatalf("initial /api/board ETag = %q, want quoted strong ETag", initialBoardETag)
+	}
 
 	waitChunk("retry: 2000\n")
-	waitChunk("event: ready\n")
+	readyChunk := waitChunk("event: ready\n")
+	readyWatermark := extractWatermark(readyChunk)
+	if readyWatermark == "" {
+		t.Fatalf("ready SSE watermark is empty in chunk %q", readyChunk)
+	}
 
 	_ = mustCreateBoardIssue(t, session, map[string]any{
 		"type": "task", "title": "Cross-process SSE trigger", "status": "open",
 	})
-	waitChunk("event: board_changed\n")
+	changedChunk := waitChunk("event: board_changed\n")
+	changedWatermark := extractWatermark(changedChunk)
+	if changedWatermark == "" {
+		t.Fatalf("board_changed SSE watermark is empty in chunk %q", changedChunk)
+	}
+	if changedWatermark == readyWatermark {
+		t.Fatalf("board_changed watermark %q equals ready watermark %q", changedWatermark, readyWatermark)
+	}
+
+	afterChangeReq, err := http.NewRequest(http.MethodGet, endpoint+"/api/board", nil)
+	if err != nil {
+		t.Fatalf("construct conditional /api/board after change: %v", err)
+	}
+	afterChangeReq.Header.Set("If-None-Match", initialBoardETag)
+	afterChangeResp, err := client.Do(afterChangeReq)
+	if err != nil {
+		t.Fatalf("GET conditional /api/board after change: %v", err)
+	}
+	_, _ = io.ReadAll(afterChangeResp.Body)
+	afterChangeResp.Body.Close()
+	if afterChangeResp.StatusCode != http.StatusOK {
+		t.Fatalf("post-change /api/board status = %d, want %d", afterChangeResp.StatusCode, http.StatusOK)
+	}
+	afterChangeETag := afterChangeResp.Header.Get("ETag")
+	if afterChangeETag == "" || afterChangeETag == initialBoardETag || !strings.HasPrefix(afterChangeETag, `"`) || !strings.HasSuffix(afterChangeETag, `"`) {
+		t.Fatalf("post-change /api/board ETag = %q, want new quoted strong ETag different from %q", afterChangeETag, initialBoardETag)
+	}
 
 	cancelSSE()
 	_ = sseResp.Body.Close()
@@ -846,12 +1125,17 @@ func TestIntegrationBoardRefresh(t *testing.T) {
 	issue := mustCreateBoardIssue(t, session, map[string]any{
 		"type": "task", "title": "Board refresh issue", "status": "open",
 	})
+	unrelatedIssue := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Board refresh unrelated issue", "status": "open",
+	})
 
 	server := launchIntegrationBoardServer(t, env, "127.0.0.1:0")
 	t.Cleanup(func() { stopIntegrationBoardServer(t, server) })
 	endpoint := server.waitForEndpoint(t)
 	client := &http.Client{Timeout: integrationTimeout}
-	boardURL := strings.TrimSuffix(endpoint, "/") + "/api/board"
+	baseURL := strings.TrimSuffix(endpoint, "/")
+	boardURL := baseURL + "/api/board"
+	issueURL := baseURL + "/api/issues/" + issue.DisplayID
 
 	initialResponse, err := client.Get(boardURL)
 	if err != nil {
@@ -868,6 +1152,69 @@ func TestIntegrationBoardRefresh(t *testing.T) {
 	initialETag := initialResponse.Header.Get("ETag")
 	if initialETag == "" {
 		t.Fatalf("initial board api missing ETag: %s", initialBody)
+	}
+
+	// Legacy HTML GET / and HEAD / still expose ETag and X-Board-ETag equal to /api/board.
+	htmlResp, err := client.Get(baseURL + "/")
+	if err != nil {
+		t.Fatalf("get legacy HTML board page: %v", err)
+	}
+	_, _ = io.ReadAll(htmlResp.Body)
+	htmlResp.Body.Close()
+	if htmlResp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy HTML board status = %d, want %d", htmlResp.StatusCode, http.StatusOK)
+	}
+	if got := htmlResp.Header.Get("ETag"); got != initialETag {
+		t.Fatalf("legacy HTML GET ETag = %q, want %q", got, initialETag)
+	}
+	if got := htmlResp.Header.Get("X-Board-ETag"); got != initialETag {
+		t.Fatalf("legacy HTML GET X-Board-ETag = %q, want %q", got, initialETag)
+	}
+
+	headHTMLReq, err := http.NewRequest(http.MethodHead, baseURL+"/", nil)
+	if err != nil {
+		t.Fatalf("construct HEAD / request: %v", err)
+	}
+	headHTMLResp, err := client.Do(headHTMLReq)
+	if err != nil {
+		t.Fatalf("HEAD / request: %v", err)
+	}
+	headHTMLResp.Body.Close()
+	if headHTMLResp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD / status = %d, want %d", headHTMLResp.StatusCode, http.StatusOK)
+	}
+	if got := headHTMLResp.Header.Get("ETag"); got != initialETag {
+		t.Fatalf("legacy HTML HEAD ETag = %q, want %q", got, initialETag)
+	}
+	if got := headHTMLResp.Header.Get("X-Board-ETag"); got != initialETag {
+		t.Fatalf("legacy HTML HEAD X-Board-ETag = %q, want %q", got, initialETag)
+	}
+
+	condHTMLReq, err := http.NewRequest(http.MethodGet, baseURL+"/", nil)
+	if err != nil {
+		t.Fatalf("construct conditional HTML / request: %v", err)
+	}
+	condHTMLReq.Header.Set("If-None-Match", initialETag)
+	condHTMLResp, err := client.Do(condHTMLReq)
+	if err != nil {
+		t.Fatalf("GET conditional HTML /: %v", err)
+	}
+	condHTMLBody, err := io.ReadAll(condHTMLResp.Body)
+	condHTMLResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read conditional HTML body: %v", err)
+	}
+	if condHTMLResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional HTML / status = %d, want %d", condHTMLResp.StatusCode, http.StatusNotModified)
+	}
+	if len(condHTMLBody) != 0 {
+		t.Fatalf("conditional HTML / body length = %d, want 0", len(condHTMLBody))
+	}
+	if got := condHTMLResp.Header.Get("ETag"); got != initialETag {
+		t.Fatalf("conditional HTML / ETag = %q, want %q", got, initialETag)
+	}
+	if got := condHTMLResp.Header.Get("X-Board-ETag"); got != initialETag {
+		t.Fatalf("conditional HTML / X-Board-ETag = %q, want %q", got, initialETag)
 	}
 
 	conditionalRequest, err := http.NewRequest(http.MethodGet, boardURL, nil)
@@ -891,6 +1238,113 @@ func TestIntegrationBoardRefresh(t *testing.T) {
 		t.Fatalf("initial conditional board api body length = %d, want 0", len(conditionalBody))
 	}
 
+	// Independent /api/issues/{id} validator namespace.
+	initialIssueResp, err := client.Get(issueURL)
+	if err != nil {
+		t.Fatalf("get initial issue api: %v", err)
+	}
+	_, _ = io.ReadAll(initialIssueResp.Body)
+	initialIssueResp.Body.Close()
+	if initialIssueResp.StatusCode != http.StatusOK {
+		t.Fatalf("initial issue api status = %d, want %d", initialIssueResp.StatusCode, http.StatusOK)
+	}
+	initialIssueETag := initialIssueResp.Header.Get("ETag")
+	if !strings.HasPrefix(initialIssueETag, `"`) || !strings.HasSuffix(initialIssueETag, `"`) {
+		t.Fatalf("initial issue api ETag = %q, want quoted strong ETag", initialIssueETag)
+	}
+	if initialIssueETag == initialETag {
+		t.Fatalf("issue api ETag %q should differ from board api ETag %q", initialIssueETag, initialETag)
+	}
+
+	crossValidatorReq, err := http.NewRequest(http.MethodGet, issueURL, nil)
+	if err != nil {
+		t.Fatalf("construct cross-validator issue request: %v", err)
+	}
+	crossValidatorReq.Header.Set("If-None-Match", initialETag)
+	crossValidatorResp, err := client.Do(crossValidatorReq)
+	if err != nil {
+		t.Fatalf("get cross-validator issue api: %v", err)
+	}
+	_, _ = io.ReadAll(crossValidatorResp.Body)
+	crossValidatorResp.Body.Close()
+	if crossValidatorResp.StatusCode != http.StatusOK {
+		t.Fatalf("issue api with board ETag status = %d, want %d", crossValidatorResp.StatusCode, http.StatusOK)
+	}
+
+	condIssueReq, err := http.NewRequest(http.MethodGet, issueURL, nil)
+	if err != nil {
+		t.Fatalf("construct initial conditional issue request: %v", err)
+	}
+	condIssueReq.Header.Set("If-None-Match", initialIssueETag)
+	condIssueResp, err := client.Do(condIssueReq)
+	if err != nil {
+		t.Fatalf("get initial conditional issue api: %v", err)
+	}
+	condIssueBody, err := io.ReadAll(condIssueResp.Body)
+	condIssueResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read initial conditional issue body: %v", err)
+	}
+	if condIssueResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("initial conditional issue api status = %d, want %d", condIssueResp.StatusCode, http.StatusNotModified)
+	}
+	if len(condIssueBody) != 0 {
+		t.Fatalf("initial conditional issue body length = %d, want 0", len(condIssueBody))
+	}
+	if got := condIssueResp.Header.Get("ETag"); got != initialIssueETag {
+		t.Fatalf("initial conditional issue ETag = %q, want %q", got, initialIssueETag)
+	}
+
+	// Updating an unrelated issue changes /api/board while /api/issues/{issue} stays 304.
+	unrelatedUpdate := callIntegrationTool(t, session, "update_issue", map[string]any{
+		"issue_id":         unrelatedIssue.DisplayID,
+		"expected_version": 1,
+		"changes":          map[string]any{"title": "Board refresh unrelated issue revised"},
+	})
+	if unrelatedUpdate.IsError {
+		t.Fatalf("update_issue unrelated result = %#v", unrelatedUpdate)
+	}
+
+	boardAfterUnrelatedReq, err := http.NewRequest(http.MethodGet, boardURL, nil)
+	if err != nil {
+		t.Fatalf("construct board after unrelated update request: %v", err)
+	}
+	boardAfterUnrelatedReq.Header.Set("If-None-Match", initialETag)
+	boardAfterUnrelatedResp, err := client.Do(boardAfterUnrelatedReq)
+	if err != nil {
+		t.Fatalf("get board after unrelated update: %v", err)
+	}
+	_, _ = io.ReadAll(boardAfterUnrelatedResp.Body)
+	boardAfterUnrelatedResp.Body.Close()
+	if boardAfterUnrelatedResp.StatusCode != http.StatusOK {
+		t.Fatalf("board after unrelated update status = %d, want %d", boardAfterUnrelatedResp.StatusCode, http.StatusOK)
+	}
+	boardAfterUnrelatedETag := boardAfterUnrelatedResp.Header.Get("ETag")
+	if boardAfterUnrelatedETag == "" || boardAfterUnrelatedETag == initialETag {
+		t.Fatalf("board ETag after unrelated update = %q, want changed from %q", boardAfterUnrelatedETag, initialETag)
+	}
+
+	issueAfterUnrelatedReq, err := http.NewRequest(http.MethodGet, issueURL, nil)
+	if err != nil {
+		t.Fatalf("construct issue after unrelated update request: %v", err)
+	}
+	issueAfterUnrelatedReq.Header.Set("If-None-Match", initialIssueETag)
+	issueAfterUnrelatedResp, err := client.Do(issueAfterUnrelatedReq)
+	if err != nil {
+		t.Fatalf("get issue after unrelated update: %v", err)
+	}
+	issueAfterUnrelatedBody, err := io.ReadAll(issueAfterUnrelatedResp.Body)
+	issueAfterUnrelatedResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read issue after unrelated update body: %v", err)
+	}
+	if issueAfterUnrelatedResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("issue after unrelated update status = %d, want %d", issueAfterUnrelatedResp.StatusCode, http.StatusNotModified)
+	}
+	if len(issueAfterUnrelatedBody) != 0 {
+		t.Fatalf("issue after unrelated update body length = %d, want 0", len(issueAfterUnrelatedBody))
+	}
+
 	updateResult := callIntegrationTool(t, session, "update_issue", map[string]any{
 		"issue_id":         issue.DisplayID,
 		"expected_version": 1,
@@ -904,7 +1358,7 @@ func TestIntegrationBoardRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("construct changed board request: %v", err)
 	}
-	changedRequest.Header.Set("If-None-Match", initialETag)
+	changedRequest.Header.Set("If-None-Match", boardAfterUnrelatedETag)
 	changedResponse, err := client.Do(changedRequest)
 	if err != nil {
 		t.Fatalf("get changed board api: %v", err)
@@ -918,8 +1372,8 @@ func TestIntegrationBoardRefresh(t *testing.T) {
 		t.Fatalf("changed board api status = %d, want %d", changedResponse.StatusCode, http.StatusOK)
 	}
 	changedETag := changedResponse.Header.Get("ETag")
-	if changedETag == "" || changedETag == initialETag {
-		t.Fatalf("changed board api ETag = %q, want changed from %q", changedETag, initialETag)
+	if changedETag == "" || changedETag == boardAfterUnrelatedETag {
+		t.Fatalf("changed board api ETag = %q, want changed from %q", changedETag, boardAfterUnrelatedETag)
 	}
 	if len(changedBody) == 0 {
 		t.Fatalf("changed board api body empty")
@@ -944,6 +1398,72 @@ func TestIntegrationBoardRefresh(t *testing.T) {
 	}
 	if len(conditionalChangedBody) != 0 {
 		t.Fatalf("conditional changed board api body length = %d, want 0", len(conditionalChangedBody))
+	}
+
+	// Updating the target issue invalidates its own validator and returns the updated title.
+	changedIssueReq, err := http.NewRequest(http.MethodGet, issueURL, nil)
+	if err != nil {
+		t.Fatalf("construct changed issue request: %v", err)
+	}
+	changedIssueReq.Header.Set("If-None-Match", initialIssueETag)
+	changedIssueResp, err := client.Do(changedIssueReq)
+	if err != nil {
+		t.Fatalf("get changed issue api: %v", err)
+	}
+	changedIssueBody, err := io.ReadAll(changedIssueResp.Body)
+	changedIssueResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read changed issue api body: %v", err)
+	}
+	if changedIssueResp.StatusCode != http.StatusOK {
+		t.Fatalf("changed issue api status = %d, want %d", changedIssueResp.StatusCode, http.StatusOK)
+	}
+	changedIssueETag := changedIssueResp.Header.Get("ETag")
+	if changedIssueETag == "" || changedIssueETag == initialIssueETag {
+		t.Fatalf("changed issue api ETag = %q, want changed from %q", changedIssueETag, initialIssueETag)
+	}
+	var updatedIssuePayload struct {
+		Issue struct {
+			Title string `json:"Title"`
+		} `json:"Issue"`
+	}
+	if err := json.Unmarshal(changedIssueBody, &updatedIssuePayload); err != nil {
+		t.Fatalf("decode changed issue payload: %v", err)
+	}
+	if updatedIssuePayload.Issue.Title != "Board refresh issue revised" {
+		t.Fatalf("changed issue title = %q, want %q", updatedIssuePayload.Issue.Title, "Board refresh issue revised")
+	}
+
+	condChangedIssueReq, err := http.NewRequest(http.MethodGet, issueURL, nil)
+	if err != nil {
+		t.Fatalf("construct conditional changed issue request: %v", err)
+	}
+	condChangedIssueReq.Header.Set("If-None-Match", changedIssueETag)
+	condChangedIssueResp, err := client.Do(condChangedIssueReq)
+	if err != nil {
+		t.Fatalf("get conditional changed issue api: %v", err)
+	}
+	condChangedIssueBody, err := io.ReadAll(condChangedIssueResp.Body)
+	condChangedIssueResp.Body.Close()
+	if err != nil {
+		t.Fatalf("read conditional changed issue body: %v", err)
+	}
+	if condChangedIssueResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional changed issue api status = %d, want %d", condChangedIssueResp.StatusCode, http.StatusNotModified)
+	}
+	if len(condChangedIssueBody) != 0 {
+		t.Fatalf("conditional changed issue body length = %d, want 0", len(condChangedIssueBody))
+	}
+
+	// Vanished / missing issue returns 404.
+	missingIssueResp, err := client.Get(baseURL + "/api/issues/ISSUE-999999")
+	if err != nil {
+		t.Fatalf("get missing issue api: %v", err)
+	}
+	_, _ = io.ReadAll(missingIssueResp.Body)
+	missingIssueResp.Body.Close()
+	if missingIssueResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing issue api status = %d, want %d", missingIssueResp.StatusCode, http.StatusNotFound)
 	}
 }
 
@@ -1276,4 +1796,632 @@ func mustCreateBoardIssueWithTimeout(t *testing.T, session *mcp.ClientSession, a
 		t.Fatalf("create_issue result = %#v, decoded = %#v", created, issue)
 	}
 	return boardIssueRef{ID: issue.ID, DisplayID: issue.DisplayID}
+}
+
+// TestIntegrationBoardRejectsPlaygroundAndKeepsDistClean verifies that the
+// development-only Playground is excluded from served routes, HTML output,
+// offline snapshots, and shipped dist assets.
+func TestIntegrationBoardRejectsPlaygroundAndKeepsDistClean(t *testing.T) {
+	t.Parallel()
+	env := newIntegrationEnvironment(t)
+	session := env.connect(t)
+	issue := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Board playground exclusion check", "status": "ready",
+	})
+
+	server := launchIntegrationBoardServer(t, env, "127.0.0.1:0")
+	t.Cleanup(func() { stopIntegrationBoardServer(t, server) })
+	endpoint := strings.TrimSuffix(server.waitForEndpoint(t), "/")
+	client := &http.Client{Timeout: integrationTimeout}
+
+	for _, path := range []string{"/playground/", "/playground/index.html"} {
+		resp, err := client.Get(endpoint + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s status = %d, want %d", path, resp.StatusCode, http.StatusNotFound)
+		}
+	}
+
+	markers := []string{"playground-root", "/playground/", "playground/main.ts", "@vite/client"}
+	for _, route := range []string{"/", "/issues/" + issue.DisplayID, "/search?q=exclusion"} {
+		resp, err := client.Get(endpoint + route)
+		if err != nil {
+			t.Fatalf("GET %s: %v", route, err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			t.Fatalf("read %s: %v", route, readErr)
+		}
+		text := string(body)
+		for _, marker := range markers {
+			if strings.Contains(text, marker) {
+				t.Fatalf("GET %s unexpectedly contains %q", route, marker)
+			}
+		}
+	}
+
+	snapshotPath := filepath.Join(t.TempDir(), "snapshot.html")
+	runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--output", snapshotPath)
+	snapshotBytes, err := os.ReadFile(snapshotPath)
+	if err != nil {
+		t.Fatalf("read snapshot: %v", err)
+	}
+	for _, marker := range markers {
+		if strings.Contains(string(snapshotBytes), marker) {
+			t.Fatalf("offline snapshot unexpectedly contains %q", marker)
+		}
+	}
+
+	distDir := filepath.Join("..", "internal", "adapters", "cli", "board_ui", "dist")
+	entries, err := os.ReadDir(distDir)
+	if err != nil {
+		t.Fatalf("read dist dir %s: %v", distDir, err)
+	}
+	wantFiles := []string{"board.css", "board.js", "snapshot.css"}
+	if len(entries) != len(wantFiles) {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Fatalf("dist entries = %v, want %v", names, wantFiles)
+	}
+	for i, want := range wantFiles {
+		if entries[i].IsDir() || entries[i].Name() != want {
+			t.Fatalf("dist entry[%d] = %q (dir=%t), want file %q", i, entries[i].Name(), entries[i].IsDir(), want)
+		}
+		data, err := os.ReadFile(filepath.Join(distDir, want))
+		if err != nil {
+			t.Fatalf("read dist/%s: %v", want, err)
+		}
+		for _, marker := range markers {
+			if strings.Contains(string(data), marker) {
+				t.Fatalf("dist/%s unexpectedly contains %q", want, marker)
+			}
+		}
+	}
+}
+
+func TestIntegrationBoardServeReviewFreshness(t *testing.T) {
+	t.Parallel()
+	env := newIntegrationEnvironment(t)
+	session := env.connect(t)
+
+	reviewIssue := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Integration review freshness", "status": "review",
+	})
+
+	getIssue := func() (int64, error) {
+		res := callIntegrationTool(t, session, "get_issue", map[string]any{"issue_id": reviewIssue.DisplayID})
+		var decoded struct {
+			Version int64 `json:"version"`
+		}
+		decodeIntegrationResult(t, res, &decoded)
+		if res.IsError {
+			return 0, fmt.Errorf("get_issue error: %#v", res)
+		}
+		return decoded.Version, nil
+	}
+
+	getLatestEvent := func() int64 {
+		res := callIntegrationTool(t, session, "get_project", map[string]any{})
+		var decoded struct {
+			LatestEventID int64 `json:"latest_event_id"`
+		}
+		decodeIntegrationResult(t, res, &decoded)
+		if res.IsError {
+			t.Fatalf("get_project error: %#v", res)
+		}
+		return decoded.LatestEventID
+	}
+
+	v1, err := getIssue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	createRes := callIntegrationTool(t, session, "create_review_request", map[string]any{
+		"issue_id":             reviewIssue.DisplayID,
+		"target_issue_version": v1,
+		"target_event_id":      getLatestEvent(),
+	})
+	var req1 struct {
+		ID      string `json:"id"`
+		Version int64  `json:"version"`
+	}
+	decodeIntegrationResult(t, createRes, &req1)
+	if createRes.IsError || req1.ID == "" {
+		t.Fatalf("create_review_request failed: %#v", createRes)
+	}
+
+	server := launchIntegrationBoardServer(t, env, "127.0.0.1:0")
+	t.Cleanup(func() { stopIntegrationBoardServer(t, server) })
+	endpoint := strings.TrimSuffix(server.waitForEndpoint(t), "/")
+	client := &http.Client{Timeout: integrationTimeout}
+
+	type apiReview struct {
+		ID              string `json:"id"`
+		TargetFreshness string `json:"target_freshness"`
+		ReviewClaimable bool   `json:"review_claimable"`
+		TargetEventID   int64  `json:"target_event_id"`
+	}
+	fetchReviews := func() ([]apiReview, string) {
+		t.Helper()
+		resp, err := client.Get(endpoint + "/api/board")
+		if err != nil {
+			t.Fatalf("GET /api/board: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("GET /api/board status = %d, body = %s", resp.StatusCode, body)
+		}
+		var payload struct {
+			ReviewRequests []apiReview `json:"review_requests"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode /api/board: %v", err)
+		}
+		return payload.ReviewRequests, resp.Header.Get("ETag")
+	}
+
+	r1, e1 := fetchReviews()
+	if len(r1) != 1 || r1[0].ID != req1.ID || r1[0].TargetFreshness != "fresh" || !r1[0].ReviewClaimable {
+		t.Fatalf("initial /api/board reviews = %+v", r1)
+	}
+
+	// Adding a comment keeps issue version unchanged but invalidates review freshness.
+	commentRes := callIntegrationTool(t, session, "add_comment", map[string]any{
+		"issue_id": reviewIssue.DisplayID,
+		"content":  "Comment changing issue state at equal version",
+	})
+	if commentRes.IsError {
+		t.Fatalf("add_comment failed: %#v", commentRes)
+	}
+	vAfterComment, err := getIssue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vAfterComment != v1 {
+		t.Fatalf("issue version changed after comment: %d -> %d", v1, vAfterComment)
+	}
+	r2, e2 := fetchReviews()
+	if len(r2) != 1 || r2[0].TargetFreshness != "stale" || r2[0].ReviewClaimable {
+		t.Fatalf("post-comment /api/board reviews = %+v, want stale/unclaimable", r2)
+	}
+	if e2 == e1 {
+		t.Fatalf("ETag unchanged after stale transition: %q", e2)
+	}
+
+	// Replace stale request with fresh successor.
+	replaceRes := callIntegrationTool(t, session, "replace_review_request", map[string]any{
+		"predecessor_request_id":       req1.ID,
+		"predecessor_expected_version": req1.Version,
+		"target_issue_version":         vAfterComment,
+		"target_event_id":              getLatestEvent(),
+		"idempotency_key":              "integration-review-freshness-replace",
+	})
+	var replaced struct {
+		Successor struct {
+			ID      string `json:"id"`
+			Version int64  `json:"version"`
+		} `json:"successor"`
+	}
+	decodeIntegrationResult(t, replaceRes, &replaced)
+	if replaceRes.IsError || replaced.Successor.ID == "" {
+		t.Fatalf("replace_review_request failed: %#v", replaceRes)
+	}
+	r3, e3 := fetchReviews()
+	if len(r3) != 1 || r3[0].ID != replaced.Successor.ID || r3[0].TargetFreshness != "fresh" || !r3[0].ReviewClaimable {
+		t.Fatalf("post-replace /api/board reviews = %+v, want successor %s fresh", r3, replaced.Successor.ID)
+	}
+	if e3 == e2 {
+		t.Fatalf("ETag unchanged after replace: %q", e3)
+	}
+
+	// Cancel successor removes it from open review_requests.
+	cancelRes := callIntegrationTool(t, session, "cancel_review_request", map[string]any{
+		"review_request_id": replaced.Successor.ID,
+		"expected_version":  replaced.Successor.Version,
+	})
+	if cancelRes.IsError {
+		t.Fatalf("cancel_review_request failed: %#v", cancelRes)
+	}
+	r4, e4 := fetchReviews()
+	if len(r4) != 0 {
+		t.Fatalf("post-cancel /api/board reviews = %+v, want empty", r4)
+	}
+	if e4 == e3 {
+		t.Fatalf("ETag unchanged after cancel: %q", e4)
+	}
+}
+
+func TestIntegrationBoardServeChanges(t *testing.T) {
+	t.Parallel()
+	env := newIntegrationEnvironment(t)
+	session := env.connect(t)
+
+	src := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "SECRET_SRC_TITLE", "status": "ready",
+	})
+	dst := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "SECRET_DST_TITLE", "status": "ready",
+	})
+	if res := callIntegrationTool(t, session, "manage_issue_relation", map[string]any{
+		"action":          "add",
+		"source_issue_id": src.DisplayID,
+		"target_issue_id": dst.DisplayID,
+		"relation_type":   "blocks",
+	}); res.IsError {
+		t.Fatalf("manage_issue_relation failed: %#v", res)
+	}
+	claimRes := callIntegrationTool(t, session, "claim_issue", map[string]any{
+		"issue_id":      src.DisplayID,
+		"lease_seconds": 600,
+	})
+	var claim struct {
+		Attempt struct {
+			ID string `json:"id"`
+		} `json:"attempt"`
+		LeaseToken string `json:"lease_token"`
+	}
+	decodeIntegrationResult(t, claimRes, &claim)
+	if res := callIntegrationTool(t, session, "finish_attempt", map[string]any{
+		"attempt_id":          claim.Attempt.ID,
+		"lease_token":         claim.LeaseToken,
+		"outcome":             "completed",
+		"target_issue_status": "review",
+		"result_summary":      "SECRET_RESULT_SUMMARY",
+	}); res.IsError {
+		t.Fatalf("finish_attempt failed: %#v", res)
+	}
+
+	server := launchIntegrationBoardServer(t, env, "127.0.0.1:0")
+	t.Cleanup(func() { stopIntegrationBoardServer(t, server) })
+	endpoint := strings.TrimSuffix(server.waitForEndpoint(t), "/")
+	client := &http.Client{Timeout: integrationTimeout}
+
+	resp, err := client.Get(endpoint + "/api/changes?since_event_id=0&category=highlights&limit=50")
+	if err != nil {
+		t.Fatalf("GET /api/changes: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/changes status = %d, body = %s", resp.StatusCode, body)
+	}
+	text := string(body)
+	for _, forbidden := range []string{"SECRET_SRC_TITLE", "SECRET_DST_TITLE", "SECRET_RESULT_SUMMARY", "session_id", "lease_token", `"payload"`} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("/api/changes leaked %q in %s", forbidden, text)
+		}
+	}
+	var page struct {
+		Events []struct {
+			ID        int64  `json:"id"`
+			EventType string `json:"event_type"`
+		} `json:"events"`
+		LatestEventID int64 `json:"latest_event_id"`
+		CursorReset   bool  `json:"cursor_reset"`
+	}
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatalf("decode /api/changes: %v", err)
+	}
+	foundBlock, foundComplete := false, false
+	for _, ev := range page.Events {
+		if ev.EventType == "relation_added" {
+			foundBlock = true
+		}
+		if ev.EventType == "attempt_completed" {
+			foundComplete = true
+		}
+	}
+	if !foundBlock || !foundComplete {
+		t.Fatalf("/api/changes missing expected events: %+v", page.Events)
+	}
+
+	// Cursor beyond latest event reports cursor_reset: true.
+	resetResp, err := client.Get(fmt.Sprintf("%s/api/changes?since_event_id=%d", endpoint, page.LatestEventID+500))
+	if err != nil {
+		t.Fatalf("GET cursor reset: %v", err)
+	}
+	defer resetResp.Body.Close()
+	var resetPage struct {
+		CursorReset bool `json:"cursor_reset"`
+		Events      []any `json:"events"`
+	}
+	if err := json.NewDecoder(resetResp.Body).Decode(&resetPage); err != nil {
+		t.Fatal(err)
+	}
+	if !resetPage.CursorReset || len(resetPage.Events) != 0 {
+		t.Fatalf("cursor reset response = %+v, want reset with empty events", resetPage)
+	}
+}
+
+func TestIntegrationBoardServeIssueHistory(t *testing.T) {
+	t.Parallel()
+	env := newIntegrationEnvironment(t)
+	session := env.connect(t)
+
+	issue := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "History pagination issue", "status": "ready",
+	})
+	for i := 0; i < 24; i++ {
+		if res := callIntegrationTool(t, session, "add_comment", map[string]any{
+			"issue_id": issue.DisplayID,
+			"content":  fmt.Sprintf("Comment %02d", i+1),
+		}); res.IsError {
+			t.Fatalf("add_comment %d failed: %#v", i, res)
+		}
+	}
+	claimRes := callIntegrationTool(t, session, "claim_issue", map[string]any{
+		"issue_id":      issue.DisplayID,
+		"lease_seconds": 600,
+	})
+	var claim struct {
+		Attempt struct {
+			ID string `json:"id"`
+		} `json:"attempt"`
+		LeaseToken string `json:"lease_token"`
+	}
+	decodeIntegrationResult(t, claimRes, &claim)
+	resources := make([]map[string]any, 0, 22)
+	for i := 0; i < 22; i++ {
+		resources = append(resources, map[string]any{
+			"kind": "file",
+			"path": fmt.Sprintf("pkg/file_%02d.go", i+1),
+		})
+	}
+	if res := callIntegrationTool(t, session, "reserve_resources", map[string]any{
+		"attempt_id":  claim.Attempt.ID,
+		"lease_token": claim.LeaseToken,
+		"resources":   resources,
+	}); res.IsError {
+		t.Fatalf("reserve_resources failed: %#v", res)
+	}
+	if res := callIntegrationTool(t, session, "finish_attempt", map[string]any{
+		"attempt_id":          claim.Attempt.ID,
+		"lease_token":         claim.LeaseToken,
+		"outcome":             "completed",
+		"target_issue_status": "done",
+		"result_summary":      "done",
+	}); res.IsError {
+		t.Fatalf("finish_attempt failed: %#v", res)
+	}
+
+	server := launchIntegrationBoardServer(t, env, "127.0.0.1:0")
+	t.Cleanup(func() { stopIntegrationBoardServer(t, server) })
+	endpoint := strings.TrimSuffix(server.waitForEndpoint(t), "/")
+	client := &http.Client{Timeout: integrationTimeout}
+
+	// Paginate activity beyond initial 20 items.
+	actResp1, err := client.Get(endpoint + "/api/issues/" + issue.DisplayID + "/activity?limit=20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var act1 struct {
+		Items      []struct{ EntityID string `json:"entity_id"` } `json:"items"`
+		NextCursor *string `json:"next_cursor"`
+		HasMore    bool    `json:"has_more"`
+	}
+	if err := json.NewDecoder(actResp1.Body).Decode(&act1); err != nil {
+		t.Fatal(err)
+	}
+	actResp1.Body.Close()
+	if actResp1.StatusCode != http.StatusOK || len(act1.Items) != 20 || !act1.HasMore || act1.NextCursor == nil {
+		t.Fatalf("activity page 1 = (status=%d len=%d hasMore=%v cursor=%v)", actResp1.StatusCode, len(act1.Items), act1.HasMore, act1.NextCursor)
+	}
+	actResp2, err := client.Get(endpoint + "/api/issues/" + issue.DisplayID + "/activity?limit=20&cursor=" + url.QueryEscape(*act1.NextCursor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var act2 struct {
+		Items []struct{ EntityID string `json:"entity_id"` } `json:"items"`
+	}
+	if err := json.NewDecoder(actResp2.Body).Decode(&act2); err != nil {
+		t.Fatal(err)
+	}
+	actResp2.Body.Close()
+	if actResp2.StatusCode != http.StatusOK || len(act2.Items) == 0 {
+		t.Fatalf("activity page 2 = (status=%d len=%d)", actResp2.StatusCode, len(act2.Items))
+	}
+
+	// Paginate reservations beyond 20 items and verify no comparison_value leakage.
+	resResp1, err := client.Get(endpoint + "/api/issues/" + issue.DisplayID + "/reservations?limit=20&status=released")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resBody1, _ := io.ReadAll(resResp1.Body)
+	resResp1.Body.Close()
+	if strings.Contains(string(resBody1), "comparison_value") || strings.Contains(string(resBody1), "lease_token") {
+		t.Fatalf("reservations leaked private field: %s", resBody1)
+	}
+	var res1 struct {
+		Items      []struct{ ID string `json:"id"` } `json:"items"`
+		NextCursor *string `json:"next_cursor"`
+		HasMore    bool    `json:"has_more"`
+	}
+	if err := json.Unmarshal(resBody1, &res1); err != nil {
+		t.Fatal(err)
+	}
+	if resResp1.StatusCode != http.StatusOK || len(res1.Items) != 20 || !res1.HasMore || res1.NextCursor == nil {
+		t.Fatalf("reservations page 1 = (status=%d len=%d hasMore=%v cursor=%v)", resResp1.StatusCode, len(res1.Items), res1.HasMore, res1.NextCursor)
+	}
+	resResp2, err := client.Get(endpoint + "/api/issues/" + issue.DisplayID + "/reservations?limit=20&status=released&cursor=" + url.QueryEscape(*res1.NextCursor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res2 struct {
+		Items []struct{ ID string `json:"id"` } `json:"items"`
+	}
+	if err := json.NewDecoder(resResp2.Body).Decode(&res2); err != nil {
+		t.Fatal(err)
+	}
+	resResp2.Body.Close()
+	if resResp2.StatusCode != http.StatusOK || len(res2.Items) != 2 {
+		t.Fatalf("reservations page 2 = (status=%d len=%d), want 2", resResp2.StatusCode, len(res2.Items))
+	}
+
+	// Missing issue returns 404; malformed cursor returns 400.
+	missResp, err := client.Get(endpoint + "/api/issues/ISSUE-99999/reservations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	missResp.Body.Close()
+	if missResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing issue reservations = %d, want 404", missResp.StatusCode)
+	}
+	badCursorResp, err := client.Get(endpoint + "/api/issues/" + issue.DisplayID + "/activity?cursor=not-a-valid-cursor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	badCursorResp.Body.Close()
+	if badCursorResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid cursor activity = %d, want 400", badCursorResp.StatusCode)
+	}
+}
+
+func TestIntegrationBoardScopedExport(t *testing.T) {
+	t.Parallel()
+	env := newIntegrationEnvironment(t)
+	session := env.connect(t)
+
+	epic := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "epic", "title": "Scoped Export Epic", "status": "open",
+	})
+	child := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Included <script>alert(1)</script> child", "parent_issue_id": epic.DisplayID, "status": "ready",
+	})
+	archivedChild := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "ARCHIVED_CHILD_SECRET", "parent_issue_id": epic.DisplayID, "status": "open",
+	})
+	if res := callIntegrationTool(t, session, "archive_issue", map[string]any{
+		"issue_id": archivedChild.DisplayID, "expected_version": 1,
+	}); res.IsError {
+		t.Fatalf("archive_issue archivedChild failed: %#v", res)
+	}
+	archivedTask := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "ARCHIVED_TASK_SECRET", "status": "open",
+	})
+	if res := callIntegrationTool(t, session, "archive_issue", map[string]any{
+		"issue_id": archivedTask.DisplayID, "expected_version": 1,
+	}); res.IsError {
+		t.Fatalf("archive_issue archivedTask failed: %#v", res)
+	}
+	archivedEpic := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "epic", "title": "ARCHIVED_EPIC_SECRET", "status": "open",
+	})
+	if res := callIntegrationTool(t, session, "archive_issue", map[string]any{
+		"issue_id": archivedEpic.DisplayID, "expected_version": 1,
+	}); res.IsError {
+		t.Fatalf("archive_issue archivedEpic failed: %#v", res)
+	}
+	unrelated := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "UNRELATED_SECRET_TITLE", "status": "ready",
+	})
+	unrelatedBlocked := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "UNRELATED_BLOCKED_TITLE", "status": "blocked", "blocked_reason": "UNRELATED_SECRET_REASON",
+	})
+	claimUnrelated := callIntegrationTool(t, session, "claim_issue", map[string]any{
+		"issue_id":      unrelated.DisplayID,
+		"lease_seconds": 600,
+		"resources":     []map[string]any{{"kind": "file", "path": "secret/unrelated_path.go"}},
+	})
+	if claimUnrelated.IsError {
+		t.Fatalf("claim unrelated failed: %#v", claimUnrelated)
+	}
+	if res := callIntegrationTool(t, session, "manage_issue_relation", map[string]any{
+		"action":          "add",
+		"source_issue_id": unrelated.DisplayID,
+		"target_issue_id": child.DisplayID,
+		"relation_type":   "blocks",
+	}); res.IsError {
+		t.Fatalf("manage_issue_relation failed: %#v", res)
+	}
+
+	// 1. Epic preview JSON.
+	previewJSON := runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--epic", epic.DisplayID, "--preview", "--format", "json")
+	var preview struct {
+		ScopeKind             string `json:"scope_kind"`
+		RootDisplayID         string `json:"root_display_id"`
+		IncludedCount         int    `json:"included_count"`
+		CrossBoundaryIncoming int    `json:"cross_boundary_incoming"`
+		Included              []struct {
+			DisplayID string `json:"display_id"`
+		} `json:"included"`
+	}
+	if err := json.Unmarshal(previewJSON, &preview); err != nil {
+		t.Fatalf("decode epic preview JSON: %v\n%s", err, previewJSON)
+	}
+	if preview.ScopeKind != "epic" || preview.RootDisplayID != epic.DisplayID || preview.IncludedCount != 2 || preview.CrossBoundaryIncoming < 1 {
+		t.Fatalf("unexpected epic preview: %+v", preview)
+	}
+	if strings.Contains(string(previewJSON), "UNRELATED_SECRET_TITLE") || strings.Contains(string(previewJSON), "ARCHIVED_CHILD_SECRET") {
+		t.Fatalf("preview leaked unrelated or archived title: %s", previewJSON)
+	}
+
+	// 2. Epic scoped offline HTML export omits unrelated secrets and escapes hostile title.
+	scopedPath := filepath.Join(t.TempDir(), "scoped.html")
+	runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--epic", epic.DisplayID, "--output", scopedPath)
+	scopedBytes, err := os.ReadFile(scopedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scopedHTML := string(scopedBytes)
+	for _, want := range []string{"Scoped offline export (epic: " + epic.DisplayID + ")", "Cross-boundary edges omitted for redaction:", child.DisplayID} {
+		if !strings.Contains(scopedHTML, want) {
+			t.Fatalf("scoped HTML missing %q:\n%s", want, scopedHTML)
+		}
+	}
+	for _, forbidden := range []string{"UNRELATED_SECRET_TITLE", "UNRELATED_BLOCKED_TITLE", "UNRELATED_SECRET_REASON", "ARCHIVED_CHILD_SECRET", "secret/unrelated_path.go", unrelated.DisplayID, unrelatedBlocked.DisplayID, archivedChild.DisplayID, "<script>", "http://", "https://", "/issues/"} {
+		if strings.Contains(scopedHTML, forbidden) {
+			t.Fatalf("scoped HTML leaked %q:\n%s", forbidden, scopedHTML)
+		}
+	}
+
+	// 3. Root-scoped fragment with depth/max-nodes truncation works.
+	fragPreview := runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--root", epic.DisplayID, "--depth", "1", "--max-nodes", "1", "--preview", "--format", "table")
+	for _, want := range []string{"scope\tgraph", epic.DisplayID, "truncated\ttrue"} {
+		if !strings.Contains(string(fragPreview), want) {
+			t.Fatalf("root preview table missing %q:\n%s", want, fragPreview)
+		}
+	}
+	truncPath := filepath.Join(t.TempDir(), "truncated.html")
+	runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--root", epic.DisplayID, "--depth", "1", "--max-nodes", "1", "--output", truncPath)
+	truncBytes, err := os.ReadFile(truncPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(truncBytes), "Scoped snapshot is truncated") {
+		t.Fatalf("truncated HTML missing truncation notice:\n%s", truncBytes)
+	}
+
+	// 4. Default unscoped export remains untouched (no scope notice banner).
+	fullPath := filepath.Join(t.TempDir(), "full.html")
+	runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--output", fullPath)
+	fullBytes, err := os.ReadFile(fullPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(fullBytes), "Scoped offline export") || strings.Contains(string(fullBytes), "scope-notice") {
+		t.Fatalf("default unscoped HTML unexpectedly contained scope notice")
+	}
+
+	// 5. Invalid flag combinations and non-epic/unknown/archived targets fail clearly.
+	for _, badArgs := range [][]string{
+		{"board", "--epic", epic.DisplayID, "--root", child.DisplayID},
+		{"board", "--serve", "--epic", epic.DisplayID},
+		{"board", "--depth", "1"},
+		{"board", "--preview"},
+		{"board", "--epic", epic.DisplayID, "--preview", "--output", filepath.Join(t.TempDir(), "no.html")},
+		{"board", "--epic", child.DisplayID},
+		{"board", "--epic", archivedEpic.DisplayID},
+		{"board", "--root", archivedTask.DisplayID},
+		{"board", "--root", "ISSUE-99999"},
+	} {
+		args := append([]string{"--data-root", env.dataRoot}, badArgs...)
+		runIntegrationCommandExpectingFailure(t, env.repository, args...)
+	}
 }

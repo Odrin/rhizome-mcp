@@ -1,0 +1,214 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import ThemeSelector from "./ThemeSelector.vue";
+import ConnectionStatus from "./ConnectionStatus.vue";
+import ChangesFeed from "./ChangesFeed.vue";
+import SavedViews from "./SavedViews.vue";
+import { isIssuesHash } from "../api/issues";
+import { isGraphHash } from "../graph/focus";
+const props = defineProps<{
+  page: "board" | "search" | "issue";
+  connection?: "connecting" | "live" | "polling" | "stale";
+  lastSuccess?: string;
+  initialHash?: string;
+  projectId?: string;
+  boardRevision?: string;
+  issueDisplayById?: ReadonlyMap<string, string>;
+}>();
+const changesOpen = ref(false);
+const changesMounted = ref(false);
+const savedViewsOpen = ref(false);
+const unreadChanges = ref(0);
+function toggleChanges() {
+  changesOpen.value = !changesOpen.value;
+  if (changesOpen.value) {
+    changesMounted.value = true;
+  }
+}
+function toggleSavedViews() {
+  savedViewsOpen.value = !savedViewsOpen.value;
+}
+const hash = ref(props.initialHash ?? location.hash);
+const sync = () => {
+  hash.value = location.hash;
+};
+onMounted(() => window.addEventListener("hashchange", sync));
+onUnmounted(() => window.removeEventListener("hashchange", sync));
+const active = computed(() =>
+  props.page === "search"
+    ? "search"
+    : props.page === "issue"
+      ? "issue"
+      : props.page === "board" && isIssuesHash(hash.value)
+        ? "issues"
+        : props.page === "board" && isGraphHash(hash.value)
+          ? "graph"
+          : "overview",
+);
+</script>
+<template>
+  <div class="rhizome-board">
+    <header class="board-header">
+      <div class="board-wrap board-header-inner">
+        <a href="/" class="board-logo"
+          ><svg
+            width="32"
+            height="34"
+            viewBox="0 0 32 34"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.4"
+            stroke-linecap="round"
+            aria-hidden="true"
+          >
+            <path
+              d="M16 7v8m-11-5 8 7m14-7-8 7M16 22v9m-2-10-9 7m13-7 9 7M13 15H3m16 0h10"
+            />
+            <circle cx="16" cy="18" r="4" fill="var(--panel)" />
+            <g stroke="var(--accent)">
+              <circle cx="16" cy="4" r="2.6" />
+              <circle cx="4" cy="8" r="2.5" />
+              <circle cx="28" cy="8" r="2.5" />
+            </g>
+          </svg>
+          Rhizome</a
+        >
+        <nav aria-label="Main navigation">
+          <a href="/" :aria-current="active === 'overview' ? 'page' : undefined"
+            ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1.5" />
+              <rect x="14" y="3" width="7" height="7" rx="1.5" />
+              <rect x="3" y="14" width="7" height="7" rx="1.5" />
+              <rect x="14" y="14" width="7" height="7" rx="1.5" />
+            </svg>
+            Overview</a
+          ><a
+            href="/#issues"
+            :aria-current="active === 'issues' ? 'page' : undefined"
+            ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M8 6h13M8 12h13M8 18h13" />
+              <circle cx="4" cy="6" r="1" />
+              <circle cx="4" cy="12" r="1" />
+              <circle cx="4" cy="18" r="1" />
+            </svg>
+            Issues</a
+          ><a
+            href="/#graph"
+            :aria-current="active === 'graph' ? 'page' : undefined"
+            ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="9" y="2" width="6" height="6" rx="1.4" />
+              <rect x="2" y="16" width="6" height="6" rx="1.4" />
+              <rect x="16" y="16" width="6" height="6" rx="1.4" />
+              <path d="M12 8v4m-7 4v-4h14v4" />
+            </svg>
+            Graph</a
+          ><a
+            href="/search"
+            :aria-current="active === 'search' ? 'page' : undefined"
+            ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="10" cy="10" r="7" />
+              <path d="m15.2 15.2 5.2 5.2" />
+            </svg>
+            Search</a
+          >
+        </nav>
+        <div class="board-actions">
+          <button
+            v-if="page === 'board' || page === 'search'"
+            type="button"
+            class="changes-toggle-btn"
+            :aria-expanded="savedViewsOpen"
+            data-saved-views-toggle
+            @click="toggleSavedViews"
+          >
+            Views
+          </button>
+          <button
+            v-if="page === 'board'"
+            type="button"
+            class="changes-toggle-btn"
+            :aria-expanded="changesOpen"
+            data-changes-toggle
+            @click="toggleChanges"
+          >
+            Changes<span
+              v-if="unreadChanges > 0"
+              class="changes-toggle-badge"
+              data-changes-badge
+              >{{ unreadChanges }}</span
+            >
+          </button>
+          <slot name="actions" /><ConnectionStatus
+            v-if="connection"
+            :state="connection"
+            :last-success="lastSuccess"
+          /><ThemeSelector />
+        </div>
+      </div>
+    </header>
+    <div class="board-wrap board-content">
+      <SavedViews
+        v-if="(page === 'board' || page === 'search') && savedViewsOpen"
+        :project-id="projectId"
+        @close="savedViewsOpen = false"
+      />
+      <ChangesFeed
+        v-if="page === 'board' && changesMounted"
+        v-show="changesOpen"
+        :project-id="projectId"
+        :board-revision="boardRevision"
+        :issue-display-by-id="issueDisplayById"
+        @unread-count="unreadChanges = $event"
+        @close="changesOpen = false"
+      />
+      <slot :active="active" />
+    </div>
+    <footer class="board-wrap board-footer">
+      Generated locally by <code>rhizome-mcp board --serve</code>.
+    </footer>
+  </div>
+</template>
+
+<style scoped>
+.changes-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--subtle);
+  color: var(--ink);
+  font: var(--small);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.changes-toggle-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.changes-toggle-btn[aria-expanded="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  color: var(--accent);
+}
+.changes-toggle-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.changes-toggle-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--panel);
+  font-size: 11px;
+  font-weight: 600;
+}
+</style>

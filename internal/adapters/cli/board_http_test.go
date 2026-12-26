@@ -12,7 +12,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +30,12 @@ import (
 	"rhizome-mcp/internal/migrations"
 	projectruntime "rhizome-mcp/internal/runtime"
 )
+
+var boardHTMLScriptTagRegexp = regexp.MustCompile(`(?is)<script\b[^>]*>.*?</script>`)
+
+func stripBoardHTMLScripts(body string) string {
+	return boardHTMLScriptTagRegexp.ReplaceAllString(body, "")
+}
 
 func TestBoardHTTPHandlerRejectsUnsupportedMethodsAndUnknownRoutes(t *testing.T) {
 	handler := NewBoardHTTPHandler(&stubBoardService{board: boardResultFixture()})
@@ -617,10 +626,13 @@ func TestServedBoardHTMLIncludesLiveRefreshBootstrap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("renderServedBoardHTML: %v", err)
 	}
-	for _, want := range []string{"data-board-main", "data-board-endpoint=\"/api/board\"", "data-board-route=\"/\"", "data-board-etag=", "visibilitychange", "pagehide", "If-None-Match", `<details id="planning-graph-mermaid-source">`} {
+	for _, want := range []string{"data-board-main", "data-board-endpoint=\"/api/board\"", "data-board-route=\"/\"", "data-board-etag=", `id="board-app"`, `<template id="board-bootstrap">`, `<details id="planning-graph-mermaid-source">`} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("served board HTML missing %q: %s", want, html)
 		}
+	}
+	if strings.Contains(html, "__rhizomeBoardLiveClient") || strings.Contains(html, "data-board-search-script") {
+		t.Fatalf("served board HTML unexpectedly includes legacy scripts")
 	}
 }
 
@@ -980,7 +992,7 @@ func TestBoardHTTPHandlerServesArchivedIssueDetailHTMLAndJSON(t *testing.T) {
 	if !strings.Contains(htmlBody, "ISSUE-42") || !strings.Contains(htmlBody, archivedAt.Format(time.RFC3339)) {
 		t.Fatalf("HTML detail missing archived metadata: %s", htmlBody)
 	}
-	if strings.Contains(htmlBody, "Related graph") {
+	if strings.Contains(stripBoardHTMLScripts(htmlBody), "Related graph") {
 		t.Fatalf("HTML detail unexpectedly included Related graph section for empty graph: %s", htmlBody)
 	}
 
@@ -1170,7 +1182,7 @@ func TestBoardHTTPHandlerServesArchivedIssueDetailWithSQLiteIssueDetailService(t
 				t.Fatalf("GET %s HTML missing %q:\n%s", path, want, body)
 			}
 		}
-		if strings.Contains(body, "Related graph") {
+		if strings.Contains(stripBoardHTMLScripts(body), "Related graph") {
 			t.Fatalf("GET %s HTML unexpectedly rendered Related graph for archived issue", path)
 		}
 	}
@@ -2347,11 +2359,12 @@ func TestBoardHTTPHandlerPlainTextAndDirectIssueSearchSQLite(t *testing.T) {
 
 	type searchPayload struct {
 		Results []struct {
-			EntityType string  `json:"entity_type"`
-			EntityID   string  `json:"entity_id"`
-			IssueID    *string `json:"issue_id"`
-			Title      string  `json:"title"`
-			Snippet    string  `json:"snippet"`
+			EntityType     string  `json:"entity_type"`
+			EntityID       string  `json:"entity_id"`
+			IssueID        *string `json:"issue_id"`
+			IssueDisplayID string  `json:"issue_display_id"`
+			Title          string  `json:"title"`
+			Snippet        string  `json:"snippet"`
 		} `json:"results"`
 		NextCursor *string `json:"next_cursor"`
 		HasMore    bool    `json:"has_more"`
@@ -2369,6 +2382,61 @@ func TestBoardHTTPHandlerPlainTextAndDirectIssueSearchSQLite(t *testing.T) {
 		}
 		return payload
 	}
+
+	t.Run("stale and absent owners preserve legacy search projections", func(t *testing.T) {
+		staleID := "01ARZ3NDEKTSV4RRFFQ69G5FA9"
+		if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+			for _, row := range []struct {
+				id    string
+				owner any
+			}{{"01ARZ3NDEKTSV4RRFFQ69G5FA7", staleID}, {"01ARZ3NDEKTSV4RRFFQ69G5FA8", nil}} {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO search_index(entity_type, entity_id, issue_id, title, content) VALUES ('comment', ?, ?, 'staleownerneedle', 'staleownerneedle')`, row.id, row.owner); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		page, err := searchService.Search(ctx, domain.SearchInput{Query: "staleownerneedle"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacy := searchResponseFromDomain(page)
+		if len(legacy.Results) != 2 {
+			t.Fatalf("legacy results = %#v", legacy.Results)
+		}
+		found := false
+		for _, item := range legacy.Results {
+			if item.EntityID == "01ARZ3NDEKTSV4RRFFQ69G5FA7" {
+				found = item.IssueID != nil && *item.IssueID == staleID
+			}
+		}
+		if !found {
+			t.Fatalf("stale legacy owner lost: %#v", legacy.Results)
+		}
+		encoded, err := json.Marshal(legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(encoded), "issue_display_id") || strings.Contains(string(encoded), "IssueOwnerMissing") {
+			t.Fatalf("legacy shape changed: %s", encoded)
+		}
+		api := fetchSearch("/api/search?q=staleownerneedle")
+		if len(api.Results) != 2 {
+			t.Fatalf("API results = %#v", api.Results)
+		}
+		for _, item := range api.Results {
+			if item.IssueID != nil || item.IssueDisplayID != "" {
+				t.Fatalf("API owner leaked: %#v", item)
+			}
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/search?q=staleownerneedle", nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `href="/issues/`+staleID+`"`) {
+			t.Fatalf("legacy HTML owner link lost: %d %s", rec.Code, rec.Body.String())
+		}
+	})
 
 	t.Run("plain-text punctuated and multi-word queries succeed", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -2401,7 +2469,7 @@ func TestBoardHTTPHandlerPlainTextAndDirectIssueSearchSQLite(t *testing.T) {
 				t.Fatalf("query %q results = %+v, want direct issue plus comments", raw, payload.Results)
 			}
 			first := payload.Results[0]
-			if first.EntityType != "issue" || first.EntityID != target.ID || first.IssueID == nil || *first.IssueID != target.DisplayID {
+			if first.EntityType != "issue" || first.EntityID != target.ID || first.IssueID == nil || *first.IssueID != target.DisplayID || first.IssueDisplayID != target.DisplayID {
 				t.Fatalf("query %q first result = %+v, want direct %s", raw, first, target.DisplayID)
 			}
 			seen := 0
@@ -2431,8 +2499,8 @@ func TestBoardHTTPHandlerPlainTextAndDirectIssueSearchSQLite(t *testing.T) {
 			t.Fatalf("comment-filtered results = %d, want 3", len(payload.Results))
 		}
 		for _, item := range payload.Results {
-			if item.EntityType != "comment" {
-				t.Fatalf("unexpected entity_type %q in comment-filtered search", item.EntityType)
+			if item.EntityType != "comment" || item.IssueID == nil || *item.IssueID != other.ID || item.IssueDisplayID != other.DisplayID {
+				t.Fatalf("unexpected FTS owner: %+v", item)
 			}
 		}
 	})
@@ -2474,4 +2542,1178 @@ func TestBoardHTTPHandlerPlainTextAndDirectIssueSearchSQLite(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestBoardAdditiveJSONAndValidators(t *testing.T) {
+	id := "issue-42"
+	reason := "node_limit"
+	board := domain.BoardResult{ReviewRequests: []domain.ReviewRequest{{IssueID: id}}, IssueDisplayIDs: map[string]string{id: "ISSUE-42"}, IssueTitles: map[string]string{id: "Off graph"}, PlanningGraph: domain.GraphResult{Truncated: true, TruncationReason: &reason}}
+	payload, err := json.Marshal(boardResponseFromDomain(board))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"issue_id":"issue-42"`, `"issue_display_id":"ISSUE-42"`, `"issue_title":"Off graph"`, `"truncation_reason":"node_limit"`} {
+		if !strings.Contains(string(payload), want) {
+			t.Fatalf("missing %s in %s", want, payload)
+		}
+	}
+	handler := NewBoardHTTPHandler(&stubBoardService{board: board})
+	htmlRec, apiRec := httptest.NewRecorder(), httptest.NewRecorder()
+	handler.ServeHTTP(htmlRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	handler.ServeHTTP(apiRec, httptest.NewRequest(http.MethodGet, "/api/board", nil))
+	if htmlRec.Header().Get("ETag") != apiRec.Header().Get("ETag") || apiRec.Header().Get("ETag") != semanticBoardETag(board) {
+		t.Fatalf("board validators disagree: %q %q", htmlRec.Header().Get("ETag"), apiRec.Header().Get("ETag"))
+	}
+	base := semanticBoardETag(board)
+	board.GeneratedAt = time.Now()
+	if semanticBoardETag(board) != base {
+		t.Fatal("generated_at changed ETag")
+	}
+	board.IssueTitles = map[string]string{id: "Changed"}
+	if semanticBoardETag(board) == base {
+		t.Fatal("title did not change ETag")
+	}
+	board.IssueTitles = map[string]string{id: "Off graph"}
+	reason = "entry_point_limit"
+	if semanticBoardETag(board) == base {
+		t.Fatal("reason did not change ETag")
+	}
+	reason = "unknown"
+	unknownETag := semanticBoardETag(board)
+	reason = "unrecognized"
+	if semanticBoardETag(board) != unknownETag {
+		t.Fatal("unknown reasons changed ETag")
+	}
+	reason = "unknown"
+	unknown, err := json.Marshal(boardResponseFromDomain(board))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(unknown), `"truncation_reason"`) {
+		t.Fatalf("unknown reason leaked: %s", unknown)
+	}
+	board.IssueDisplayIDs = map[string]string{id: "ISSUE-43"}
+	if semanticBoardETag(board) == unknownETag {
+		t.Fatal("display ID did not change ETag")
+	}
+	board.IssueDisplayIDs = nil
+	board.IssueTitles = nil
+	missing, err := json.Marshal(boardResponseFromDomain(board))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(missing), `"issue_display_id"`) || strings.Contains(string(missing), `"issue_title"`) {
+		t.Fatalf("unknown owner fields: %s", missing)
+	}
+}
+
+func TestIssueDetailJSONEffectiveStatusAndValidator(t *testing.T) {
+	detail := domain.IssueDetail{Issue: domain.Issue{ID: "one", Status: domain.StatusOpen}, RootIssueProjection: &domain.IssueProjection{Issue: domain.Issue{ID: "other"}, EffectiveStatus: domain.EffectiveStatusBlocked}, LiveEffectiveStatus: domain.EffectiveStatusReady, Graph: domain.GraphResult{RootIssueID: ptrStringForBoardTest("other")}, Reservations: domain.SummarizeReservations([]domain.Reservation{{DisplayValue: "visible", ComparisonValue: "secret-comparison"}})}
+	payload, etag, err := issueDetailJSON(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["effective_status"] != string(domain.EffectiveStatusReady) || decoded["Issue"] == nil || decoded["Graph"] == nil || decoded["LiveEffectiveStatus"] != nil || etag != semanticETag(payload) {
+		t.Fatalf("unexpected issue detail: %s", payload)
+	}
+	original, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oldKeys map[string]any
+	if err := json.Unmarshal(original, &oldKeys); err != nil {
+		t.Fatal(err)
+	}
+	for key, value := range oldKeys {
+		if !reflect.DeepEqual(decoded[key], value) {
+			t.Fatalf("legacy key %q changed: %#v != %#v", key, decoded[key], value)
+		}
+	}
+	if len(decoded) != len(oldKeys)+1 {
+		t.Fatalf("unexpected additional detail fields: %s", payload)
+	}
+	if strings.Contains(string(payload), "secret-comparison") || strings.Contains(string(payload), "ComparisonValue") {
+		t.Fatalf("reservation secret leaked: %s", payload)
+	}
+	handler := NewBoardHTTPHandler(&stubBoardService{detail: detail})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/issues/one", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != string(payload) || rec.Header().Get("ETag") != etag {
+		t.Fatalf("detail HTTP response = %d %q %s", rec.Code, rec.Header().Get("ETag"), rec.Body.String())
+	}
+	conditional := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/issues/one", nil)
+	req.Header.Set("If-None-Match", etag)
+	handler.ServeHTTP(conditional, req)
+	if conditional.Code != http.StatusNotModified || conditional.Body.Len() != 0 {
+		t.Fatalf("conditional detail = %d %s", conditional.Code, conditional.Body.String())
+	}
+}
+
+func TestBoardSearchOwnerProjection(t *testing.T) {
+	owner := "owner"
+	response := boardSearchResponseFromDomain(domain.SearchPage{Results: []domain.SearchResult{{IssueID: &owner, IssueDisplayID: "ISSUE-42"}, {IssueDisplayID: "ISSUE-99"}, {IssueID: &owner, IssueOwnerMissing: true}}})
+	results := response["results"].([]map[string]any)
+	if results[0]["issue_display_id"] != "ISSUE-42" || results[1]["issue_display_id"] != nil || results[1]["issue_id"] != nil || results[2]["issue_id"] != nil || results[2]["issue_display_id"] != nil {
+		t.Fatalf("unexpected owners: %#v", results)
+	}
+}
+
+func ptrStringForBoardTest(value string) *string { return &value }
+
+func TestBoardBootstrapInjectedRoutes(t *testing.T) {
+	hostile := `inert </template><script>sentinel</script> & \"`
+	board := boardResultFixture()
+	detail := domain.IssueDetail{Issue: domain.Issue{ID: "issue-1", DisplayID: "ISSUE-1", Title: hostile}}
+	service := &stubBoardService{board: board, detail: detail, searchPage: domain.SearchPage{Results: []domain.SearchResult{{EntityType: domain.SearchEntityTypeIssue, EntityID: "issue-1", Title: hostile, Snippet: hostile}}}}
+	handler := NewBoardHTTPHandler(service)
+	for _, tc := range []struct{ path, page string }{{"/", "board"}, {"/issues/ISSUE-1", "issue"}, {"/search?q=sentinel", "search"}} {
+		t.Run(tc.page, func(t *testing.T) {
+			before := service.calls
+			get := httptest.NewRecorder()
+			handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			if get.Code != 200 || service.calls != before+1 {
+				t.Fatalf("status %d, calls %d", get.Code, service.calls-before)
+			}
+			body := get.Body.String()
+			start := strings.Index(body, `<template id="board-bootstrap">`)
+			end := strings.Index(body, `</template>`)
+			if start < 0 || end < start {
+				t.Fatal("missing seed")
+			}
+			seed := html.UnescapeString(body[start+len(`<template id="board-bootstrap">`) : end])
+			var envelope struct {
+				Version int             `json:"v"`
+				Page    string          `json:"page"`
+				ETag    *string         `json:"etag"`
+				Data    json.RawMessage `json:"data"`
+			}
+			if err := json.Unmarshal([]byte(seed), &envelope); err != nil || envelope.Version != 1 || envelope.Page != tc.page {
+				t.Fatalf("invalid seed: %s %v", seed, err)
+			}
+			if strings.Contains(body, hostile) {
+				t.Fatal("hostile text escaped its inert context")
+			}
+			if tc.page != "board" && !strings.Contains(string(envelope.Data), `\u003c/template\u003e`) {
+				t.Fatal("missing JSON HTML escaping")
+			}
+			if strings.Contains(body, "__rhizomeBoardLiveClient") || strings.Contains(body, "data-board-search-script") {
+				t.Fatal("legacy script in preview")
+			}
+			head := httptest.NewRecorder()
+			handler.ServeHTTP(head, httptest.NewRequest(http.MethodHead, tc.path, nil))
+			if head.Code != 200 || head.Body.Len() != 0 {
+				t.Fatal("HEAD differs")
+			}
+			if tc.page == "board" {
+				cond := httptest.NewRequest(http.MethodGet, tc.path, nil)
+				cond.Header.Set("If-None-Match", get.Header().Get("ETag"))
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, cond)
+				if rec.Code != http.StatusNotModified {
+					t.Fatal("expected 304")
+				}
+			}
+			if tc.page == "search" && (envelope.ETag != nil || get.Header().Get("X-Board-ETag") == "") {
+				t.Fatal("search validator mismatch")
+			}
+			if tc.page == "board" || tc.page == "issue" {
+				apiPath := "/api/board"
+				if tc.page == "issue" {
+					apiPath = "/api/issues/ISSUE-1"
+				}
+				api := httptest.NewRecorder()
+				handler.ServeHTTP(api, httptest.NewRequest(http.MethodGet, apiPath, nil))
+				var apiData any
+				var seedData any
+				if err := json.Unmarshal(api.Body.Bytes(), &apiData); err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(envelope.Data, &seedData); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(apiData, seedData) || envelope.ETag == nil || *envelope.ETag != api.Header().Get("ETag") {
+					t.Fatal("bootstrap differs from API payload or validator")
+				}
+				if tc.page == "issue" && string(envelope.Data) != api.Body.String() {
+					t.Fatal("issue JSON bytes differ")
+				}
+			}
+			if tc.page == "search" {
+				api := httptest.NewRecorder()
+				handler.ServeHTTP(api, httptest.NewRequest(http.MethodGet, "/api/search?q=sentinel", nil))
+				var seedData map[string]any
+				var apiData map[string]any
+				if err := json.Unmarshal(envelope.Data, &seedData); err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(api.Body.Bytes(), &apiData); err != nil {
+					t.Fatal(err)
+				}
+				for _, key := range []string{"results", "next_cursor", "has_more"} {
+					if !reflect.DeepEqual(seedData[key], apiData[key]) {
+						t.Fatalf("search %s mismatch", key)
+					}
+				}
+			}
+		})
+	}
+	for _, route := range []string{"/", "/issues/ISSUE-1", "/search?q=sentinel"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+		if !strings.Contains(rec.Body.String(), `id="board-bootstrap"`) {
+			t.Fatalf("default handler %s missing board-bootstrap", route)
+		}
+	}
+}
+
+// TestBoardBootstrapExport renders the same injected handlers for browser tests.
+func TestBoardBootstrapExport(t *testing.T) {
+	dir := os.Getenv("BOARD_BOOTSTRAP_EXPORT")
+	if dir == "" {
+		t.Skip("browser fixture export not requested")
+	}
+	hostile := `inert </template><script>sentinel</script> & text`
+	projectID := "01ARZ3NDEKTSV4RRFFQ69G5FA0"
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	reviewID := "01ARZ3NDEKTSV4RRFFQ69G5FA2"
+	targetID := "01ARZ3NDEKTSV4RRFFQ69G5FA3"
+	resumeID := "01ARZ3NDEKTSV4RRFFQ69G5FA4"
+	now := time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC)
+	issue := domain.Issue{ID: issueID, DisplayID: "ISSUE-1", Title: hostile, Status: domain.StatusReview, Version: 2}
+	projection := domain.IssueProjection{Issue: issue, EffectiveStatus: domain.EffectiveStatusReview, IsClaimable: true}
+	req := domain.ReviewRequest{
+		ID: reviewID, IssueID: issueID, TargetID: targetID, Status: domain.ReviewRequestStatusOpen,
+		TargetIssueVersion: 2, TargetEventID: 12, Version: 1, CreatedAt: now,
+	}
+	board := boardResultFixture()
+	board.ProjectID = projectID
+	board.PlanningGraph.Nodes = []domain.IssueProjection{projection}
+	board.BlockedIssues = []domain.IssueProjection{projection}
+	board.ActiveAttempts = []domain.ActiveAttemptSummary{{AttemptID: resumeID, IssueID: issueID, IssueDisplayID: "ISSUE-1", IssueTitle: hostile}}
+	board.ActiveReservations = []domain.Reservation{{ID: "reservation-1", IssueID: issueID, AttemptID: resumeID, DisplayValue: "src"}}
+	board.ReviewRequests = []domain.ReviewRequest{req}
+	board.ReviewStates = map[string]domain.BoardReviewState{
+		reviewID: {TargetFreshness: domain.ReviewTargetFreshnessFresh, ReviewClaimable: true},
+	}
+	detail := domain.IssueDetail{
+		ProjectID: projectID,
+		PromptContext: &domain.IssuePromptContext{
+			IsClaimable: true,
+			IsBlocked:   false,
+			Review: &domain.IssuePromptReview{
+				Request:         req,
+				IssueDisplayID:  "ISSUE-1",
+				IssueTitle:      hostile,
+				TargetFreshness: domain.ReviewTargetFreshnessFresh,
+				ReviewClaimable: true,
+			},
+			ResumeAttemptID: &resumeID,
+		},
+		Issue:        issue,
+		OpenReview:   &req,
+		Graph:        domain.GraphResult{Nodes: []domain.IssueProjection{projection}},
+		Reservations: []domain.ReservationSummary{{ID: "reservation-1", IssueID: issueID, AttemptID: resumeID, DisplayValue: "src"}},
+	}
+	service := &stubBoardService{board: board, detail: detail, searchPage: domain.SearchPage{Results: []domain.SearchResult{{EntityType: domain.SearchEntityTypeIssue, EntityID: issueID, Title: hostile, Snippet: hostile}}}}
+	handler := NewBoardHTTPHandler(service)
+	for name, route := range map[string]string{"board": "/", "issue": "/issues/ISSUE-1", "search": "/search?q=sentinel"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d", name, rec.Code)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+".html"), rec.Body.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestBoardPromptContractETagAndRedaction(t *testing.T) {
+	projectID := "01ARZ3NDEKTSV4RRFFQ69G5FA0"
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	reviewID := "01ARZ3NDEKTSV4RRFFQ69G5FA2"
+	targetID := "01ARZ3NDEKTSV4RRFFQ69G5FA3"
+	resumeID := "01ARZ3NDEKTSV4RRFFQ69G5FA4"
+	now := time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC)
+
+	makeFixtures := func() (domain.BoardResult, domain.IssueDetail) {
+		req := domain.ReviewRequest{
+			ID: reviewID, IssueID: issueID, TargetID: targetID, Status: domain.ReviewRequestStatusOpen,
+			TargetIssueVersion: 3, TargetEventID: 17, Version: 1, CreatedAt: now,
+		}
+		board := boardResultFixture()
+		board.ProjectID = projectID
+		board.IssueDisplayIDs = map[string]string{issueID: "ISSUE-7"}
+		board.IssueTitles = map[string]string{issueID: "Prompt contract"}
+		board.ReviewRequests = []domain.ReviewRequest{req}
+		board.ReviewStates = map[string]domain.BoardReviewState{
+			reviewID: {TargetFreshness: domain.ReviewTargetFreshnessFresh, ReviewClaimable: true},
+		}
+		detail := domain.IssueDetail{
+			ProjectID: projectID,
+			Issue:     domain.Issue{ID: issueID, DisplayID: "ISSUE-7", Title: "Prompt contract", Status: domain.StatusReview, Version: 3},
+			OpenReview: &req,
+			PromptContext: &domain.IssuePromptContext{
+				IsClaimable: true,
+				IsBlocked:   false,
+				Review: &domain.IssuePromptReview{
+					Request:         req,
+					IssueDisplayID:  "ISSUE-7",
+					IssueTitle:      "Prompt contract",
+					TargetFreshness: domain.ReviewTargetFreshnessFresh,
+					ReviewClaimable: true,
+				},
+				ResumeAttemptID: &resumeID,
+			},
+		}
+		return board, detail
+	}
+
+	board, detail := makeFixtures()
+	service := &stubBoardService{board: board, detail: detail}
+	handler := NewBoardHTTPHandler(service)
+
+	extractSeed := func(t *testing.T, body string) map[string]any {
+		t.Helper()
+		const startTag = `<template id="board-bootstrap">`
+		const endTag = `</template>`
+		start := strings.Index(body, startTag)
+		if start < 0 {
+			t.Fatalf("missing bootstrap template in HTML")
+		}
+		rest := body[start+len(startTag):]
+		end := strings.Index(rest, endTag)
+		if end < 0 {
+			t.Fatalf("unterminated bootstrap template")
+		}
+		var env struct {
+			Data map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(html.UnescapeString(rest[:end])), &env); err != nil {
+			t.Fatalf("decode bootstrap seed: %v", err)
+		}
+		return env.Data
+	}
+
+	// Board seed vs API, GET vs HEAD, 304 when unchanged.
+	pageRec := httptest.NewRecorder()
+	handler.ServeHTTP(pageRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	apiRec := httptest.NewRecorder()
+	handler.ServeHTTP(apiRec, httptest.NewRequest(http.MethodGet, "/api/board", nil))
+	headRec := httptest.NewRecorder()
+	handler.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, "/api/board", nil))
+	if pageRec.Code != 200 || apiRec.Code != 200 || headRec.Code != 200 {
+		t.Fatalf("unexpected status codes: page=%d api=%d head=%d", pageRec.Code, apiRec.Code, headRec.Code)
+	}
+	if headRec.Body.Len() != 0 || headRec.Header().Get("Content-Length") != apiRec.Header().Get("Content-Length") {
+		t.Fatalf("HEAD /api/board mismatch: len=%d CL=%s vs GET CL=%s", headRec.Body.Len(), headRec.Header().Get("Content-Length"), apiRec.Header().Get("Content-Length"))
+	}
+	etag := apiRec.Header().Get("ETag")
+	if etag == "" || etag != pageRec.Header().Get("ETag") || etag != headRec.Header().Get("ETag") {
+		t.Fatalf("board ETag mismatch: api=%q page=%q head=%q", etag, pageRec.Header().Get("ETag"), headRec.Header().Get("ETag"))
+	}
+	notModReq := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	notModReq.Header.Set("If-None-Match", etag)
+	notModRec := httptest.NewRecorder()
+	handler.ServeHTTP(notModRec, notModReq)
+	if notModRec.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET /api/board status = %d, want 304", notModRec.Code)
+	}
+	var apiBoard map[string]any
+	if err := json.Unmarshal(apiRec.Body.Bytes(), &apiBoard); err != nil {
+		t.Fatal(err)
+	}
+	seedBoard := extractSeed(t, pageRec.Body.String())
+	if !reflect.DeepEqual(seedBoard, apiBoard) {
+		t.Fatalf("board seed != /api/board:\nseed=%#v\napi=%#v", seedBoard, apiBoard)
+	}
+	if apiBoard["project_id"] != projectID {
+		t.Fatalf("board project_id = %#v, want %q", apiBoard["project_id"], projectID)
+	}
+	for _, forbidden := range []string{"lease_token", "lease_token_hash", "comparison_value", "checkpoint_content"} {
+		if strings.Contains(apiRec.Body.String(), forbidden) {
+			t.Fatalf("/api/board leaked forbidden field %q", forbidden)
+		}
+	}
+
+	// Board ETag changes when project_id, freshness, claimability, or target_event_id changes.
+	mutatedETag := func(mutate func(*domain.BoardResult)) string {
+		b, _ := makeFixtures()
+		mutate(&b)
+		return semanticBoardETag(b)
+	}
+	for name, mutate := range map[string]func(*domain.BoardResult){
+		"project_id":       func(b *domain.BoardResult) { b.ProjectID = "01ARZ3NDEKTSV4RRFFQ69G5FA9" },
+		"target_freshness": func(b *domain.BoardResult) { b.ReviewStates[reviewID] = domain.BoardReviewState{TargetFreshness: domain.ReviewTargetFreshnessStale, ReviewClaimable: false} },
+		"review_claimable": func(b *domain.BoardResult) { b.ReviewStates[reviewID] = domain.BoardReviewState{TargetFreshness: domain.ReviewTargetFreshnessFresh, ReviewClaimable: false} },
+		"target_event_id":  func(b *domain.BoardResult) { b.ReviewRequests[0].TargetEventID = 99 },
+	} {
+		if got := mutatedETag(mutate); got == etag {
+			t.Fatalf("semanticBoardETag unchanged after mutating %s", name)
+		}
+	}
+
+	// Missing review state defaults to unknown and false.
+	missingStateBoard, _ := makeFixtures()
+	missingStateBoard.ReviewStates = nil
+	missingDTO := boardResponseFromDomain(missingStateBoard)
+	if missingDTO.ReviewRequests[0].TargetFreshness != "unknown" || missingDTO.ReviewRequests[0].ReviewClaimable {
+		t.Fatalf("missing ReviewStates produced %+v, want unknown/false", missingDTO.ReviewRequests[0])
+	}
+
+	// Issue detail seed vs API, GET vs HEAD, 304, legacy PascalCase OpenReview preserved.
+	detailPageRec := httptest.NewRecorder()
+	handler.ServeHTTP(detailPageRec, httptest.NewRequest(http.MethodGet, "/issues/ISSUE-7", nil))
+	detailAPIRec := httptest.NewRecorder()
+	handler.ServeHTTP(detailAPIRec, httptest.NewRequest(http.MethodGet, "/api/issues/ISSUE-7", nil))
+	detailHeadRec := httptest.NewRecorder()
+	handler.ServeHTTP(detailHeadRec, httptest.NewRequest(http.MethodHead, "/api/issues/ISSUE-7", nil))
+	if detailPageRec.Code != 200 || detailAPIRec.Code != 200 || detailHeadRec.Code != 200 {
+		t.Fatalf("detail status codes: page=%d api=%d head=%d", detailPageRec.Code, detailAPIRec.Code, detailHeadRec.Code)
+	}
+	if detailHeadRec.Body.Len() != 0 || detailHeadRec.Header().Get("Content-Length") != detailAPIRec.Header().Get("Content-Length") {
+		t.Fatalf("HEAD /api/issues/ISSUE-7 mismatch")
+	}
+	detailETag := detailAPIRec.Header().Get("ETag")
+	detailCondReq := httptest.NewRequest(http.MethodGet, "/api/issues/ISSUE-7", nil)
+	detailCondReq.Header.Set("If-None-Match", detailETag)
+	detailCondRec := httptest.NewRecorder()
+	handler.ServeHTTP(detailCondRec, detailCondReq)
+	if detailCondRec.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET /api/issues/ISSUE-7 status = %d, want 304", detailCondRec.Code)
+	}
+	var apiDetail map[string]any
+	if err := json.Unmarshal(detailAPIRec.Body.Bytes(), &apiDetail); err != nil {
+		t.Fatal(err)
+	}
+	seedDetail := extractSeed(t, detailPageRec.Body.String())
+	if !reflect.DeepEqual(seedDetail, apiDetail) {
+		t.Fatalf("detail seed != /api/issues/ISSUE-7")
+	}
+	if apiDetail["project_id"] != projectID || apiDetail["OpenReview"] == nil || apiDetail["prompt_context"] == nil {
+		t.Fatalf("detail missing expected fields: %#v", apiDetail)
+	}
+	pc := apiDetail["prompt_context"].(map[string]any)
+	rev := pc["review"].(map[string]any)
+	if rev["target_event_id"] != float64(17) || rev["target_freshness"] != "fresh" || rev["review_claimable"] != true || pc["resume_attempt_id"] != resumeID {
+		t.Fatalf("unexpected prompt_context: %#v", pc)
+	}
+	for _, forbidden := range []string{"lease_token", "lease_token_hash", "comparison_value", "checkpoint_content"} {
+		if strings.Contains(detailAPIRec.Body.String(), forbidden) {
+			t.Fatalf("/api/issues/ISSUE-7 leaked forbidden field %q", forbidden)
+		}
+	}
+
+	// Detail ETag changes when prompt context fields mutate individually.
+	for name, mutate := range map[string]func(*domain.IssueDetail){
+		"project_id":        func(d *domain.IssueDetail) { d.ProjectID = "01ARZ3NDEKTSV4RRFFQ69G5FA9" },
+		"is_claimable":      func(d *domain.IssueDetail) { d.PromptContext.IsClaimable = false },
+		"is_blocked":        func(d *domain.IssueDetail) { d.PromptContext.IsBlocked = true },
+		"target_freshness":  func(d *domain.IssueDetail) { d.PromptContext.Review.TargetFreshness = domain.ReviewTargetFreshnessStale },
+		"review_claimable":  func(d *domain.IssueDetail) { d.PromptContext.Review.ReviewClaimable = false },
+		"target_event_id":   func(d *domain.IssueDetail) { d.PromptContext.Review.Request.TargetEventID = 42 },
+		"resume_attempt_id": func(d *domain.IssueDetail) { d.PromptContext.ResumeAttemptID = nil },
+	} {
+		_, d := makeFixtures()
+		mutate(&d)
+		_, nextETag, err := issueDetailJSON(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nextETag == detailETag {
+			t.Fatalf("issueDetailJSON ETag unchanged after mutating %s", name)
+		}
+	}
+
+	// Offline static HTML export remains unchanged (no scripts, no prompt_context, no bootstrap seed).
+	staticHTML, err := renderBoardHTML(board)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"<script", "board-bootstrap", "prompt_context"} {
+		if strings.Contains(staticHTML, forbidden) {
+			t.Fatalf("offline static board HTML unexpectedly contains %q", forbidden)
+		}
+	}
+}
+
+type stubIssueListBoardService struct {
+	stubBoardService
+	lastInput domain.ListIssuesInput
+	page      domain.IssueList
+	err       error
+}
+
+func (s *stubIssueListBoardService) ListIssues(_ context.Context, input domain.ListIssuesInput) (domain.IssueList, error) {
+	s.lastInput = input
+	if s.err != nil {
+		return domain.IssueList{}, s.err
+	}
+	return s.page, nil
+}
+
+func TestBoardIssueListAPI(t *testing.T) {
+	now := time.Date(2026, 8, 6, 12, 0, 0, 0, time.UTC)
+	desc := "private description"
+	ac := "private acceptance criteria"
+	sess := "01ARZ3NDEKTSV4RRFFQ69G5FS0"
+	next := "cursor-page-2"
+
+	// 1. Service without BoardIssueListProvider returns 503; bare /api/issues and /issues stay 404.
+	baseHandler := NewBoardHTTPHandler(&stubBoardService{board: boardResultFixture()})
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   int
+	}{
+		{http.MethodGet, "/api/issue-list", http.StatusServiceUnavailable},
+		{http.MethodHead, "/api/issue-list", http.StatusServiceUnavailable},
+		{http.MethodGet, "/api/issues", http.StatusNotFound},
+		{http.MethodGet, "/issues", http.StatusNotFound},
+	} {
+		rec := httptest.NewRecorder()
+		baseHandler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		if rec.Code != tc.want {
+			t.Fatalf("%s %s without provider = %d, want %d", tc.method, tc.path, rec.Code, tc.want)
+		}
+		if tc.method == http.MethodHead && rec.Body.Len() != 0 {
+			t.Fatalf("HEAD %s unexpectedly returned body", tc.path)
+		}
+	}
+
+	// 2. Full provider: GET/HEAD parity, filters, 405, security headers, no private fields.
+	svc := &stubIssueListBoardService{
+		stubBoardService: stubBoardService{board: boardResultFixture()},
+		page: domain.IssueList{
+			Items: []domain.IssueProjection{
+				{
+					Issue: domain.Issue{
+						ID: "01ARZ3NDEKTSV4RRFFQ69G5FA1", DisplayID: "ISSUE-1", SequenceNo: 1,
+						Type: domain.TypeTask, Title: "Done task", Description: &desc,
+						AcceptanceCriteria: &ac, Status: domain.StatusDone, Priority: domain.PriorityHigh,
+						Version: 2, CreatedBySessionID: &sess, ArchivedBySessionID: &sess,
+						CreatedAt: now, UpdatedAt: now, ClosedAt: &now,
+						Labels: []domain.Label{{ID: "01ARZ3NDEKTSV4RRFFQ69G5FL1", Name: "backend"}},
+					},
+					EffectiveStatus: domain.EffectiveStatusDone,
+					IsClaimable:     false,
+					IsBlocked:       false,
+				},
+			},
+			NextCursor: &next,
+			HasMore:    true,
+		},
+	}
+	handler := NewBoardHTTPHandler(svc)
+
+	query := "/api/issue-list?effective_status=done&effective_status=cancelled&priority=high&type=task&label=backend&is_claimable=false&is_blocked=false&include_archived=true&sort=sequence_desc&limit=50&cursor=prev"
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, query, nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d, body = %s", query, getRec.Code, getRec.Body.String())
+	}
+	if ct := getRec.Header().Get("Content-Type"); ct != "application/json; charset=utf-8" {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	if svc.lastInput.Sort != domain.IssueSortSequenceDesc || !svc.lastInput.IncludeArchived || svc.lastInput.Limit != 50 || svc.lastInput.Cursor != "prev" {
+		t.Fatalf("unexpected parsed input: %+v", svc.lastInput)
+	}
+	if len(svc.lastInput.EffectiveStatuses) != 2 || len(svc.lastInput.Priorities) != 1 || len(svc.lastInput.Types) != 1 || len(svc.lastInput.Labels) != 1 {
+		t.Fatalf("unexpected parsed slices: %+v", svc.lastInput)
+	}
+	body := getRec.Body.String()
+	for _, forbidden := range []string{"description", "acceptance_criteria", "created_by_session_id", "archived_by_session_id", "lease_token", "comparison_value", "private description", "private acceptance criteria"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("/api/issue-list leaked forbidden field/value %q in %s", forbidden, body)
+		}
+	}
+	var resp BoardIssueListResponse
+	if err := json.Unmarshal(getRec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.HasMore || resp.NextCursor == nil || *resp.NextCursor != next || len(resp.Items) != 1 || resp.Items[0].EffectiveStatus != "done" {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+
+	headRec := httptest.NewRecorder()
+	handler.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, query, nil))
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("Content-Length") != getRec.Header().Get("Content-Length") {
+		t.Fatalf("HEAD /api/issue-list mismatch: code=%d len=%d CL=%s vs GET CL=%s", headRec.Code, headRec.Body.Len(), headRec.Header().Get("Content-Length"), getRec.Header().Get("Content-Length"))
+	}
+
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(method, "/api/issue-list", nil))
+		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
+			t.Fatalf("%s /api/issue-list = (%d, Allow=%q), want (405, GET, HEAD)", method, rec.Code, rec.Header().Get("Allow"))
+		}
+	}
+
+	// 3. Aligned boolean spellings succeed consistently.
+	for _, tc := range []struct {
+		query     string
+		claimable bool
+		blocked   bool
+		archived  bool
+	}{
+		{"/api/issue-list?is_claimable=1&is_blocked=0&include_archived=1", true, false, true},
+		{"/api/issue-list?is_claimable=TRUE&is_blocked=False&include_archived=0", true, false, false},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.query, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200 (body=%s)", tc.query, rec.Code, rec.Body.String())
+		}
+		if svc.lastInput.IsClaimable == nil || *svc.lastInput.IsClaimable != tc.claimable {
+			t.Fatalf("GET %s IsClaimable = %v, want %v", tc.query, svc.lastInput.IsClaimable, tc.claimable)
+		}
+		if svc.lastInput.IsBlocked == nil || *svc.lastInput.IsBlocked != tc.blocked {
+			t.Fatalf("GET %s IsBlocked = %v, want %v", tc.query, svc.lastInput.IsBlocked, tc.blocked)
+		}
+		if svc.lastInput.IncludeArchived != tc.archived {
+			t.Fatalf("GET %s IncludeArchived = %v, want %v", tc.query, svc.lastInput.IncludeArchived, tc.archived)
+		}
+	}
+
+	// 4. Malformed query strings return 400 JSON error for both GET and HEAD.
+	for _, malformed := range []string{
+		"/api/issue-list?priority=%ZZ",
+		"/api/issue-list?priority=high;type=task",
+	} {
+		getBad := httptest.NewRecorder()
+		handler.ServeHTTP(getBad, httptest.NewRequest(http.MethodGet, malformed, nil))
+		if getBad.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s status = %d, want 400 (body=%s)", malformed, getBad.Code, getBad.Body.String())
+		}
+		if !strings.Contains(getBad.Body.String(), `"invalid query string"`) {
+			t.Fatalf("GET %s body = %s, want invalid query string JSON error", malformed, getBad.Body.String())
+		}
+		headBad := httptest.NewRecorder()
+		handler.ServeHTTP(headBad, httptest.NewRequest(http.MethodHead, malformed, nil))
+		if headBad.Code != http.StatusBadRequest {
+			t.Fatalf("HEAD %s status = %d, want 400", malformed, headBad.Code)
+		}
+		if headBad.Body.Len() != 0 || headBad.Header().Get("Content-Length") != getBad.Header().Get("Content-Length") {
+			t.Fatalf("HEAD %s mismatch: len=%d CL=%s vs GET CL=%s", malformed, headBad.Body.Len(), headBad.Header().Get("Content-Length"), getBad.Header().Get("Content-Length"))
+		}
+	}
+
+	// 5. Invalid queries return 400 JSON error without internals.
+	for _, bad := range []string{
+		"/api/issue-list?foo=bar",
+		"/api/issue-list?effective_status=bogus",
+		"/api/issue-list?priority=urgent",
+		"/api/issue-list?type=story",
+		"/api/issue-list?sort=random",
+		"/api/issue-list?limit=-1",
+		"/api/issue-list?limit=101",
+		"/api/issue-list?limit=10&limit=20",
+		"/api/issue-list?is_claimable=maybe",
+		"/api/issue-list?is_claimable=t",
+		"/api/issue-list?is_claimable=",
+		"/api/issue-list?is_blocked=nope",
+		"/api/issue-list?is_blocked=f",
+		"/api/issue-list?include_archived=invalid",
+		"/api/issue-list?include_archived=T",
+		"/api/issue-list?effective_status=ready&effective_status=ready",
+		"/api/issue-list?effective_status=",
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bad, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s status = %d, want 400 (body=%s)", bad, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"error"`) {
+			t.Fatalf("GET %s body missing JSON error: %s", bad, rec.Body.String())
+		}
+	}
+
+	// 6. Bare /api/issues and /issues remain 404 even with provider attached.
+	for _, path := range []string{"/api/issues", "/issues"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s with provider = %d, want 404", path, rec.Code)
+		}
+	}
+}
+
+func TestBoardHTTPReviewFreshnessLifecycle(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	source := clock.NewFakeClock(now)
+	dbPath := filepath.Join(t.TempDir(), "board-review-freshness.db")
+	db, err := sqlite.Open(ctx, dbPath, sqlite.Options{})
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close(ctx) })
+	if _, err := migrations.Migrate(ctx, db, source); err != nil {
+		t.Fatalf("migrations.Migrate: %v", err)
+	}
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO projects(id, next_issue_number, created_at, updated_at) VALUES (?, 1, ?, ?)`,
+			"01ARZ3NDEKTSV4RRFFQ69G5FAV", sqlite.FormatStorageTime(now), sqlite.FormatStorageTime(now))
+		return err
+	}); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+
+	generator, err := ids.NewGenerator(source, rand.Reader)
+	if err != nil {
+		t.Fatalf("ids.NewGenerator: %v", err)
+	}
+	issueRepo, err := sqlite.NewIssueRepository(db)
+	if err != nil {
+		t.Fatalf("NewIssueRepository: %v", err)
+	}
+	commentRepo, err := sqlite.NewCommentRepository(db)
+	if err != nil {
+		t.Fatalf("NewCommentRepository: %v", err)
+	}
+	reviewRepo, err := sqlite.NewReviewRepository(db)
+	if err != nil {
+		t.Fatalf("NewReviewRepository: %v", err)
+	}
+	snapshotRepo, err := sqlite.NewBoardSnapshotRepository(db)
+	if err != nil {
+		t.Fatalf("NewBoardSnapshotRepository: %v", err)
+	}
+
+	issueService, err := application.NewIssueService(issueRepo, source, generator)
+	if err != nil {
+		t.Fatalf("NewIssueService: %v", err)
+	}
+	commentService, err := application.NewCommentService(commentRepo, source, generator)
+	if err != nil {
+		t.Fatalf("NewCommentService: %v", err)
+	}
+	reviewService, err := application.NewReviewService(reviewRepo, issueRepo, source, generator)
+	if err != nil {
+		t.Fatalf("NewReviewService: %v", err)
+	}
+	boardService, err := application.NewBoardService(snapshotRepo, snapshotRepo, source)
+	if err != nil {
+		t.Fatalf("NewBoardService: %v", err)
+	}
+	handler := NewBoardHTTPHandler(stubBoardServiceWithBoardService{boardService: boardService})
+
+	latestEventID := func() int64 {
+		t.Helper()
+		var eventID int64
+		if err := db.Read(ctx, func(ctx context.Context, tx sqlite.Queryer) error {
+			return tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(id), 0) FROM issue_events`).Scan(&eventID)
+		}); err != nil {
+			t.Fatalf("read latest event id: %v", err)
+		}
+		return eventID
+	}
+
+	fetchBoard := func() (BoardResponse, string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/board", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/board status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp BoardResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal /api/board: %v", err)
+		}
+		return resp, rec.Header().Get("ETag")
+	}
+
+	issue, err := issueService.CreateIssue(ctx, domain.CreateIssueInput{
+		Type:     domain.TypeTask,
+		Title:    "Review target freshness lifecycle",
+		Status:   domain.StatusReview,
+		Priority: domain.PriorityMedium,
+	})
+	if err != nil {
+		t.Fatalf("CreateIssue: %v", err)
+	}
+
+	created, err := reviewService.CreateReviewRequest(ctx, application.CreateReviewRequestInput{
+		IssueID:            issue.ID,
+		TargetIssueVersion: issue.Issue.Version,
+		TargetEventID:      latestEventID(),
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewRequest: %v", err)
+	}
+
+	// 1. Fresh open review request.
+	b1, e1 := fetchBoard()
+	if len(b1.ReviewRequests) != 1 || b1.ReviewRequests[0].TargetFreshness != "fresh" || !b1.ReviewRequests[0].ReviewClaimable {
+		t.Fatalf("step 1 fresh review = %+v", b1.ReviewRequests)
+	}
+
+	// 2. Priority-only update bumps issue version without invalidating freshness.
+	updated, err := issueService.UpdateIssue(ctx, domain.UpdateIssueInput{
+		IssueID:         issue.ID,
+		ExpectedVersion: issue.Issue.Version,
+		Changes: domain.IssuePatch{
+			Priority: domain.OptionalValue[domain.Priority]{Set: true, Value: domain.PriorityHigh},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateIssue(priority): %v", err)
+	}
+	if updated.Issue.Version <= issue.Issue.Version {
+		t.Fatalf("expected version bump on priority update: %d -> %d", issue.Issue.Version, updated.Issue.Version)
+	}
+	b2, e2 := fetchBoard()
+	if len(b2.ReviewRequests) != 1 || b2.ReviewRequests[0].TargetFreshness != "fresh" || !b2.ReviewRequests[0].ReviewClaimable {
+		t.Fatalf("step 2 priority-only update unexpectedly marked stale: %+v", b2.ReviewRequests)
+	}
+	if e2 != e1 {
+		// Note: planning_graph node priority changed, so e2 may differ; freshness must stay fresh.
+		_ = e2
+	}
+
+	// 3. Adding a comment leaves issue version unchanged but turns target_freshness stale.
+	if _, err := commentService.AddComment(ctx, domain.AddCommentInput{
+		IssueID: issue.ID,
+		Content: "Substantive review note without version bump",
+	}); err != nil {
+		t.Fatalf("AddComment: %v", err)
+	}
+	afterComment, err := issueService.GetIssue(ctx, issue.ID)
+	if err != nil {
+		t.Fatalf("GetIssue: %v", err)
+	}
+	if afterComment.Version != updated.Issue.Version {
+		t.Fatalf("comment unexpectedly changed version: %d -> %d", updated.Issue.Version, afterComment.Version)
+	}
+	b3, e3 := fetchBoard()
+	if len(b3.ReviewRequests) != 1 || b3.ReviewRequests[0].TargetFreshness != "stale" || b3.ReviewRequests[0].ReviewClaimable {
+		t.Fatalf("step 3 stale-at-equal-version review = %+v", b3.ReviewRequests)
+	}
+	if e3 == e2 {
+		t.Fatalf("ETag unchanged after review turned stale: %q", e3)
+	}
+
+	// 4. Replacing the stale request hides the superseded one and shows the fresh successor.
+	replaced, err := reviewService.ReplaceReviewRequest(ctx, application.ReplaceReviewRequestInput{
+		PredecessorRequestID:       created.Request.ID,
+		PredecessorExpectedVersion: created.Request.Version,
+		TargetIssueVersion:         afterComment.Version,
+		TargetEventID:              latestEventID(),
+		IdempotencyKey:             "replace-freshness-test",
+	})
+	if err != nil {
+		t.Fatalf("ReplaceReviewRequest: %v", err)
+	}
+	b4, e4 := fetchBoard()
+	if len(b4.ReviewRequests) != 1 || b4.ReviewRequests[0].ID != replaced.Successor.ID || b4.ReviewRequests[0].TargetFreshness != "fresh" || !b4.ReviewRequests[0].ReviewClaimable {
+		t.Fatalf("step 4 replaced review = %+v, want successor %s fresh", b4.ReviewRequests, replaced.Successor.ID)
+	}
+	if e4 == e3 {
+		t.Fatalf("ETag unchanged after replacing review: %q", e4)
+	}
+
+	// 5. Cancelling/closing the request removes it from open review_requests[].
+	if _, err := reviewService.CancelReviewRequest(ctx, application.ReviewMutationInput{
+		RequestID:       replaced.Successor.ID,
+		ExpectedVersion: replaced.Successor.Version,
+	}); err != nil {
+		t.Fatalf("CancelReviewRequest: %v", err)
+	}
+	b5, e5 := fetchBoard()
+	if len(b5.ReviewRequests) != 0 {
+		t.Fatalf("step 5 closed review still listed: %+v", b5.ReviewRequests)
+	}
+	if e5 == e4 {
+		t.Fatalf("ETag unchanged after closing review: %q", e5)
+	}
+}
+
+type stubBoardServiceWithBoardService struct {
+	boardService *application.BoardService
+}
+
+func (s stubBoardServiceWithBoardService) GetBoard(ctx context.Context) (domain.BoardResult, error) {
+	return s.boardService.GetBoard(ctx)
+}
+
+func (s stubBoardServiceWithBoardService) GetIssueDetail(context.Context, string) (domain.IssueDetail, error) {
+	return domain.IssueDetail{}, domain.NewError(domain.CodeIssueNotFound, "not implemented", false)
+}
+
+func (s stubBoardServiceWithBoardService) Search(context.Context, domain.SearchInput) (domain.SearchPage, error) {
+	return domain.SearchPage{}, nil
+}
+
+type stubChangesBoardService struct {
+	stubBoardService
+	lastInput domain.GetChangesInput
+	page      domain.ChangesPage
+	err       error
+}
+
+func (s *stubChangesBoardService) GetChanges(_ context.Context, input domain.GetChangesInput) (domain.ChangesPage, error) {
+	s.lastInput = input
+	if s.err != nil {
+		return domain.ChangesPage{}, s.err
+	}
+	return s.page, nil
+}
+
+func TestBoardChangesAPI(t *testing.T) {
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	attemptID := "01ARZ3NDEKTSV4RRFFQ69G5FA2"
+	sessionID := "01ARZ3NDEKTSV4RRFFQ69G5FS0"
+
+	// 1. Service without BoardChangesProvider returns 503.
+	baseHandler := NewBoardHTTPHandler(&stubBoardService{board: boardResultFixture()})
+	rec503 := httptest.NewRecorder()
+	baseHandler.ServeHTTP(rec503, httptest.NewRequest(http.MethodGet, "/api/changes", nil))
+	if rec503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("GET /api/changes without provider = %d, want 503", rec503.Code)
+	}
+
+	svc := &stubChangesBoardService{
+		stubBoardService: stubBoardService{board: boardResultFixture()},
+		page: domain.ChangesPage{
+			Events: []domain.IssueEvent{
+				{
+					ID: 11, IssueID: &issueID, AttemptID: &attemptID, SessionID: &sessionID,
+					EventType: "attempt_completed",
+					Payload:   json.RawMessage(`{"target_issue_status":"review","secret_checkpoint":"DO_NOT_LEAK","lease_token":"tok"}`),
+					CreatedAt: now,
+				},
+				{
+					ID: 12, IssueID: &issueID, SessionID: &sessionID,
+					EventType: "relation_added",
+					Payload:   json.RawMessage(`{"relation_type":"blocks","description":"SECRET DESC"}`),
+					CreatedAt: now,
+				},
+			},
+			LatestEventID: 15,
+			NextEventID:   12,
+			HasMore:       true,
+		},
+	}
+	handler := NewBoardHTTPHandler(svc)
+
+	// 2. GET/HEAD parity, category mapping, and strict redaction.
+	query := "/api/changes?since_event_id=10&limit=25&category=highlights"
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, query, nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d, body = %s", query, getRec.Code, getRec.Body.String())
+	}
+	if svc.lastInput.SinceEventID != 10 || svc.lastInput.Limit != 25 || len(svc.lastInput.EventTypes) == 0 {
+		t.Fatalf("unexpected GetChanges input: %+v", svc.lastInput)
+	}
+	body := getRec.Body.String()
+	for _, forbidden := range []string{"session_id", "payload", "lease_token", "DO_NOT_LEAK", "SECRET DESC", "comparison_value", sessionID} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("/api/changes leaked forbidden data %q in %s", forbidden, body)
+		}
+	}
+	var resp BoardChangesResponse
+	if err := json.Unmarshal(getRec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Events) != 2 || !resp.HasMore || resp.CursorReset || resp.LatestEventID != 15 || resp.NextEventID != 12 {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	if resp.Events[0].Summary != "Attempt completed (to review)" || resp.Events[1].Summary != "Relation added (blocks)" {
+		t.Fatalf("unexpected summaries: %+v", resp.Events)
+	}
+
+	headRec := httptest.NewRecorder()
+	handler.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, query, nil))
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("Content-Length") != getRec.Header().Get("Content-Length") {
+		t.Fatalf("HEAD /api/changes mismatch: code=%d len=%d CL=%s vs GET CL=%s", headRec.Code, headRec.Body.Len(), headRec.Header().Get("Content-Length"), getRec.Header().Get("Content-Length"))
+	}
+
+	// 3. 405 Method Not Allowed.
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, httptest.NewRequest(http.MethodPost, "/api/changes", nil))
+	if postRec.Code != http.StatusMethodNotAllowed || postRec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST /api/changes = (%d, Allow=%q), want (405, GET, HEAD)", postRec.Code, postRec.Header().Get("Allow"))
+	}
+
+	// 4. Cursor expiration returns cursor_reset: true with empty events.
+	resetRec := httptest.NewRecorder()
+	handler.ServeHTTP(resetRec, httptest.NewRequest(http.MethodGet, "/api/changes?since_event_id=999", nil))
+	if resetRec.Code != http.StatusOK {
+		t.Fatalf("GET cursor reset status = %d", resetRec.Code)
+	}
+	var resetResp BoardChangesResponse
+	if err := json.Unmarshal(resetRec.Body.Bytes(), &resetResp); err != nil {
+		t.Fatal(err)
+	}
+	if !resetResp.CursorReset || len(resetResp.Events) != 0 || resetResp.HasMore || resetResp.LatestEventID != 15 {
+		t.Fatalf("unexpected cursor_reset response: %+v", resetResp)
+	}
+
+	// 5. Invalid and malformed queries return 400 JSON error.
+	for _, bad := range []string{
+		"/api/changes?foo=bar",
+		"/api/changes?since_event_id=-1",
+		"/api/changes?since_event_id=abc",
+		"/api/changes?since_event_id=1&since_event_id=2",
+		"/api/changes?limit=-1",
+		"/api/changes?limit=101",
+		"/api/changes?category=bogus",
+		"/api/changes?event_type=",
+		"/api/changes?category=%ZZ",
+		"/api/changes?category=all;limit=10",
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bad, nil))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"error"`) {
+			t.Fatalf("GET %s = (%d, %s), want 400 JSON error", bad, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+type stubHistoryBoardService struct {
+	stubBoardService
+	activityPage     domain.IssueActivity
+	activityErr      error
+	reservationsPage domain.ReservationList
+	reservationsErr  error
+	lastActivity     domain.GetIssueActivityInput
+	lastReservations domain.ListResourceReservationsInput
+}
+
+func (s *stubHistoryBoardService) GetIssueActivity(_ context.Context, input domain.GetIssueActivityInput) (domain.IssueActivity, error) {
+	s.lastActivity = input
+	if s.activityErr != nil {
+		return domain.IssueActivity{}, s.activityErr
+	}
+	return s.activityPage, nil
+}
+
+func (s *stubHistoryBoardService) ListReservations(_ context.Context, input domain.ListResourceReservationsInput) (domain.ReservationList, error) {
+	s.lastReservations = input
+	if s.reservationsErr != nil {
+		return domain.ReservationList{}, s.reservationsErr
+	}
+	return s.reservationsPage, nil
+}
+
+func TestBoardIssueHistoryAPI(t *testing.T) {
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	attemptID := "01ARZ3NDEKTSV4RRFFQ69G5FA2"
+	resID := "01ARZ3NDEKTSV4RRFFQ69G5FR1"
+	nextAct := "act-cursor-2"
+	nextRes := "res-cursor-2"
+	reason := domain.ReservationReleaseReasonCompleted
+
+	// 1. Missing providers return 503.
+	baseHandler := NewBoardHTTPHandler(&stubBoardService{board: boardResultFixture()})
+	for _, path := range []string{"/api/issues/ISSUE-1/activity", "/api/issues/ISSUE-1/reservations"} {
+		rec := httptest.NewRecorder()
+		baseHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("GET %s without provider = %d, want 503", path, rec.Code)
+		}
+	}
+
+	svc := &stubHistoryBoardService{
+		stubBoardService: stubBoardService{board: boardResultFixture()},
+		activityPage: domain.IssueActivity{
+			Items: []domain.ActivityItem{
+				{
+					EntityType: domain.ActivityEntityTypeComment,
+					EntityID:   "01ARZ3NDEKTSV4RRFFQ69G5FC1",
+					IssueID:    issueID,
+					OccurredAt: now,
+					Comment:    &domain.Comment{Content: "Activity entry 1"},
+				},
+			},
+			NextCursor: &nextAct,
+			HasMore:    true,
+		},
+		reservationsPage: domain.ReservationList{
+			Items: []domain.Reservation{
+				{
+					ID: resID, IssueID: issueID, AttemptID: attemptID,
+					Kind: domain.ResourceKindFile, DisplayValue: "internal/foo.go",
+					ComparisonValue: "SECRET_COMPARISON_VALUE",
+					Status:          domain.ReservationStatusReleased,
+					CreatedAt:       now, ReleasedAt: &now, ReleaseReason: &reason,
+				},
+			},
+			NextCursor: &nextRes,
+			HasMore:    true,
+		},
+	}
+	handler := NewBoardHTTPHandler(svc)
+
+	// 2. GET/HEAD parity and strict redaction on both routes.
+	for _, tc := range []struct {
+		path      string
+		forbidden []string
+	}{
+		{"/api/issues/ISSUE-1/activity?limit=15&order=newest_first&cursor=prev", []string{"ComparisonValue", "comparison_value", "lease_token", "session_id"}},
+		{"/api/issues/ISSUE-1/reservations?limit=15&status=released&cursor=prev", []string{"SECRET_COMPARISON_VALUE", "comparison_value", "lease_token", "session_id"}},
+	} {
+		getRec := httptest.NewRecorder()
+		handler.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, body = %s", tc.path, getRec.Code, getRec.Body.String())
+		}
+		for _, bad := range tc.forbidden {
+			if strings.Contains(getRec.Body.String(), bad) {
+				t.Fatalf("GET %s leaked %q in %s", tc.path, bad, getRec.Body.String())
+			}
+		}
+		headRec := httptest.NewRecorder()
+		handler.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, tc.path, nil))
+		if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("Content-Length") != getRec.Header().Get("Content-Length") {
+			t.Fatalf("HEAD %s mismatch", tc.path)
+		}
+	}
+
+	// 3. Method 405, unknown subresource 404, invalid queries 400.
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, httptest.NewRequest(http.MethodPost, "/api/issues/ISSUE-1/activity", nil))
+	if postRec.Code != http.StatusMethodNotAllowed || postRec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST activity = (%d, %q), want (405, GET, HEAD)", postRec.Code, postRec.Header().Get("Allow"))
+	}
+	notFoundRec := httptest.NewRecorder()
+	handler.ServeHTTP(notFoundRec, httptest.NewRequest(http.MethodGet, "/api/issues/ISSUE-1/unknown", nil))
+	if notFoundRec.Code != http.StatusNotFound {
+		t.Fatalf("GET unknown subresource = %d, want 404", notFoundRec.Code)
+	}
+	for _, bad := range []string{
+		"/api/issues/ISSUE-1/activity?limit=101",
+		"/api/issues/ISSUE-1/activity?order=oldest_first",
+		"/api/issues/ISSUE-1/activity?foo=bar",
+		"/api/issues/ISSUE-1/activity?cursor=%ZZ",
+		"/api/issues/ISSUE-1/reservations?limit=101",
+		"/api/issues/ISSUE-1/reservations?status=bogus",
+		"/api/issues/ISSUE-1/reservations?status=active&status=released",
+		"/api/issues/ISSUE-1/reservations?status=all;limit=5",
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bad, nil))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"error"`) {
+			t.Fatalf("GET %s = (%d, %s), want 400 JSON error", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Missing issue maps CodeIssueNotFound -> 404.
+	svc.activityErr = domain.NewError(domain.CodeIssueNotFound, "issue not found", false)
+	svc.reservationsErr = domain.NewError(domain.CodeIssueNotFound, "issue not found", false)
+	for _, path := range []string{"/api/issues/ISSUE-999/activity", "/api/issues/ISSUE-999/reservations"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s missing issue = %d, want 404", path, rec.Code)
+		}
+	}
 }

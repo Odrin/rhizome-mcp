@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 
@@ -85,12 +86,12 @@ func (repository *SearchRepository) Search(ctx context.Context, command ports.Se
 
 		statement := `WITH matches AS MATERIALIZED (
 			SELECT search_index.rowid AS fts_rowid, search_index.entity_type, search_index.entity_id,
-				bm25(search_index) AS score
+				issues.sequence_no, bm25(search_index) AS score
 			FROM search_index
 			LEFT JOIN issues ON issues.id = search_index.issue_id
 			WHERE ` + strings.Join(where, " AND ") + `
 		), page AS MATERIALIZED (
-		SELECT fts_rowid, entity_type, entity_id, score
+		SELECT fts_rowid, entity_type, entity_id, sequence_no, score
 		FROM matches`
 		queryArgs := make([]any, 0, len(args)+6)
 		queryArgs = append(queryArgs, args...)
@@ -102,7 +103,7 @@ func (repository *SearchRepository) Search(ctx context.Context, command ports.Se
 		statement += ` ORDER BY score ASC, entity_type ASC, entity_id ASC LIMIT ?
 		)
 		SELECT page.entity_type, page.entity_id, search_index.issue_id, search_index.title,
-			substr(snippet(search_index, -1, '[', ']', '...', 64), 1, ?) AS snippet, page.score
+			substr(snippet(search_index, -1, '[', ']', '...', 64), 1, ?) AS snippet, page.score, page.sequence_no
 		FROM page CROSS JOIN search_index
 		WHERE search_index.rowid = page.fts_rowid AND search_index MATCH ?
 		ORDER BY page.score ASC, page.entity_type ASC, page.entity_id ASC`
@@ -249,7 +250,8 @@ func scanSearchResult(scanner scanner) (domain.SearchResult, error) {
 	var entityType, entityID, title, snippet string
 	var issueID sql.NullString
 	var score float64
-	if err := scanner.Scan(&entityType, &entityID, &issueID, &title, &snippet, &score); err != nil {
+	var sequenceNo sql.NullInt64
+	if err := scanner.Scan(&entityType, &entityID, &issueID, &title, &snippet, &score, &sequenceNo); err != nil {
 		return domain.SearchResult{}, searchCorrupt(err)
 	}
 	kind := domain.SearchEntityType(entityType)
@@ -282,7 +284,12 @@ func scanSearchResult(scanner scanner) (domain.SearchResult, error) {
 	if math.IsNaN(score) || math.IsInf(score, 0) {
 		return domain.SearchResult{}, searchCorruptField(nil, "score", "INVALID_VALUE")
 	}
+	displayID := ""
+	if issueID.Valid && sequenceNo.Valid && sequenceNo.Int64 > 0 {
+		displayID = fmt.Sprintf("ISSUE-%d", sequenceNo.Int64)
+	}
 	return domain.SearchResult{
+		IssueDisplayID: displayID, IssueOwnerMissing: issueID.Valid && !sequenceNo.Valid,
 		EntityType: kind, EntityID: entityID, IssueID: nullableStringPointer(issueID),
 		Title: title, Snippet: snippet, Score: score,
 	}, nil

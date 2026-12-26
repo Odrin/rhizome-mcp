@@ -896,6 +896,7 @@ func TestBoardServiceWithSnapshotLoaderDelegatesToSingleSnapshot(t *testing.T) {
 	fakeClock := clock.NewFakeClock(localNow)
 
 	want := domain.BoardResult{
+		ProjectID:   "01ARZ3NDEKTSV4RRFFQ69G5FA0",
 		GeneratedAt: expectedNow,
 		StatusCounts: []domain.EffectiveStatusCount{
 			{EffectiveStatus: domain.EffectiveStatusReady, Count: 3},
@@ -905,7 +906,10 @@ func TestBoardServiceWithSnapshotLoaderDelegatesToSingleSnapshot(t *testing.T) {
 		ActiveReservations: []domain.Reservation{},
 		BlockedIssues:      []domain.IssueProjection{},
 		ReviewRequests:     []domain.ReviewRequest{},
-		PlanningGraph:      domain.GraphResult{Nodes: []domain.IssueProjection{}, Edges: []domain.GraphEdge{}},
+		ReviewStates: map[string]domain.BoardReviewState{
+			"01ARZ3NDEKTSV4RRFFQ69G5FA1": {TargetFreshness: domain.ReviewTargetFreshnessFresh, ReviewClaimable: true},
+		},
+		PlanningGraph: domain.GraphResult{Nodes: []domain.IssueProjection{}, Edges: []domain.GraphEdge{}},
 	}
 	loader := &stubBoardSnapshotLoader{result: want}
 	if _, err := NewBoardService(nil, nil, fakeClock); !errors.Is(err, &domain.Error{Code: domain.CodeInvalidArgument}) {
@@ -956,6 +960,18 @@ func TestBoardServiceWithSnapshotLoaderDelegatesToSingleSnapshot(t *testing.T) {
 	d1, err := fallbackService.GetBoardWatermark(context.Background())
 	if err != nil || d1 != d0 {
 		t.Fatalf("fallback watermark drifted across GeneratedAt change: %q vs %q, err=%v", d1, d0, err)
+	}
+	loader.result.ProjectID = "01ARZ3NDEKTSV4RRFFQ69G5FA9"
+	d2, err := fallbackService.GetBoardWatermark(context.Background())
+	if err != nil || d2 == d0 {
+		t.Fatalf("fallback watermark failed to change on ProjectID update: %q vs %q, err=%v", d2, d0, err)
+	}
+	loader.result.ReviewStates = map[string]domain.BoardReviewState{
+		"01ARZ3NDEKTSV4RRFFQ69G5FA1": {TargetFreshness: domain.ReviewTargetFreshnessStale, ReviewClaimable: false},
+	}
+	d3, err := fallbackService.GetBoardWatermark(context.Background())
+	if err != nil || d3 == d2 {
+		t.Fatalf("fallback watermark failed to change on ReviewStates update: %q vs %q, err=%v", d3, d2, err)
 	}
 
 	loader.err = errors.New("snapshot failure")

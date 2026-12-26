@@ -110,6 +110,11 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 			repository.afterFirstReadForTest()
 		}
 
+		projectID, err := readBoardProjectID(ctx, query)
+		if err != nil {
+			return err
+		}
+
 		blockedIssues, hasMoreBlocked, err := loadBoardBlockedIssues(ctx, query, now)
 		if err != nil {
 			return err
@@ -130,11 +135,11 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 			return err
 		}
 
-		reviewRequests, hasMoreReviews, err := loadOpenReviewRequestsSnapshot(ctx, query, domain.MaxBoardCollectionLimit)
+		reviewRequests, reviewStates, hasMoreReviews, err := loadOpenReviewRequestsWithStatesSnapshot(ctx, query, domain.MaxBoardCollectionLimit, now)
 		if err != nil {
 			return err
 		}
-		issueDisplayIDs, err := loadBoardIssueDisplayIDs(ctx, query, reviewRequests, activeReservations)
+		issueDisplayIDs, issueTitles, err := loadBoardIssueDisplayIDs(ctx, query, reviewRequests, activeReservations)
 		if err != nil {
 			return err
 		}
@@ -145,6 +150,7 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 		}
 
 		result = domain.BoardResult{
+			ProjectID:          projectID,
 			GeneratedAt:        now,
 			StatusCounts:       statusCounts,
 			ActiveAttempts:     activeAttempts.Items,
@@ -152,8 +158,10 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 			ActiveReservations: activeReservations,
 			BlockedIssues:      blockedIssues,
 			ReviewRequests:     reviewRequests,
+			ReviewStates:       reviewStates,
 			PlanningGraph:      planningGraph,
 			IssueDisplayIDs:    issueDisplayIDs,
+			IssueTitles:        issueTitles,
 			Truncation: domain.BoardTruncation{
 				BlockedIssues:      hasMoreBlocked,
 				ActiveAttempts:     activeAttempts.HasMore,
@@ -192,6 +200,11 @@ func (repository *BoardSnapshotRepository) LoadIssueDetailSnapshot(ctx context.C
 			return err
 		}
 
+		projectID, err := readBoardProjectID(ctx, query)
+		if err != nil {
+			return err
+		}
+
 		graph, err := loadIssueDetailGraphSnapshot(ctx, query, issue, now)
 		if err != nil {
 			return err
@@ -220,10 +233,17 @@ func (repository *BoardSnapshotRepository) LoadIssueDetailSnapshot(ctx context.C
 			return err
 		}
 
+		promptContext, err := loadIssuePromptContextSnapshot(ctx, query, issue, now)
+		if err != nil {
+			return err
+		}
+
 		assembled, err := domain.AssembleIssueDetail(issue, graph, activity, reservationRows, hasMoreReservations, gates)
 		if err != nil {
 			return err
 		}
+		assembled.ProjectID = projectID
+		assembled.PromptContext = promptContext
 		detail = assembled
 		return nil
 	})
@@ -530,7 +550,7 @@ func cloneWorkContextGateSummary(summary domain.WorkContextGateSummary) domain.W
 	return cloned
 }
 
-func loadOpenReviewRequestsSnapshot(ctx context.Context, query Queryer, limit int) ([]domain.ReviewRequest, bool, error) {
+func queryOpenReviewRequestsSnapshot(ctx context.Context, query Queryer, limit int) ([]domain.ReviewRequest, bool, error) {
 	rows, err := query.QueryContext(ctx, `SELECT `+reviewRequestColumnsQualified+`
 		FROM review_requests
 		WHERE review_requests.status = 'open'
@@ -561,14 +581,35 @@ func loadOpenReviewRequestsSnapshot(ctx context.Context, query Queryer, limit in
 	if hasMore {
 		items = items[:limit]
 	}
+	return items, hasMore, nil
+}
+
+func loadOpenReviewRequestsSnapshot(ctx context.Context, query Queryer, limit int) ([]domain.ReviewRequest, bool, error) {
+	items, hasMore, err := queryOpenReviewRequestsSnapshot(ctx, query, limit)
+	if err != nil {
+		return nil, false, err
+	}
 	if err := validateBatchReviewTargets(ctx, query, items); err != nil {
 		return nil, false, err
 	}
 	return items, hasMore, nil
 }
 
-func loadBoardIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests []domain.ReviewRequest, reservations []domain.Reservation) (map[string]string, error) {
+func loadOpenReviewRequestsWithStatesSnapshot(ctx context.Context, query Queryer, limit int, now time.Time) ([]domain.ReviewRequest, map[string]domain.BoardReviewState, bool, error) {
+	items, hasMore, err := queryOpenReviewRequestsSnapshot(ctx, query, limit)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	reviewStates, err := evaluateBoardReviewRequests(ctx, query, items, now)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return items, reviewStates, hasMore, nil
+}
+
+func loadBoardIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests []domain.ReviewRequest, reservations []domain.Reservation) (map[string]string, map[string]string, error) {
 	mapping := make(map[string]string)
+	titles := make(map[string]string)
 	issueIDs := make([]string, 0, len(reviewRequests)+len(reservations))
 	seen := make(map[string]struct{}, cap(issueIDs))
 	addIssue := func(id string) {
@@ -584,7 +625,7 @@ func loadBoardIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests
 		addIssue(reservation.IssueID)
 	}
 	if len(issueIDs) == 0 {
-		return mapping, nil
+		return mapping, titles, nil
 	}
 
 	args := make([]any, len(issueIDs))
@@ -593,30 +634,31 @@ func loadBoardIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests
 	}
 	rows, err := query.QueryContext(
 		ctx,
-		`SELECT id, sequence_no FROM issues WHERE id IN (`+graphPlaceholders(len(issueIDs))+`)`,
+		`SELECT id, sequence_no, title FROM issues WHERE id IN (`+graphPlaceholders(len(issueIDs))+`)`,
 		args...,
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 
 	for rows.Next() {
-		var issueID string
+		var issueID, title string
 		var sequenceNo int64
-		if err := rows.Scan(&issueID, &sequenceNo); err != nil {
-			return nil, err
+		if err := rows.Scan(&issueID, &sequenceNo, &title); err != nil {
+			return nil, nil, err
 		}
 		identifier, err := domain.ParseIssueIdentifier(fmt.Sprintf("ISSUE-%d", sequenceNo))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		mapping[issueID] = identifier.Value
+		titles[issueID] = title
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return mapping, nil
+	return mapping, titles, nil
 }
 
 func loadBoardPlanningGraphSnapshot(ctx context.Context, query Queryer, now time.Time) (domain.GraphResult, error) {

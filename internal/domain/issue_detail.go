@@ -1,5 +1,25 @@
 package domain
 
+// IssuePromptReview holds the current open review request and computed
+// target freshness/claimability for an issue's prompt context.
+type IssuePromptReview struct {
+	Request         ReviewRequest
+	IssueDisplayID  string
+	IssueTitle      string
+	TargetFreshness ReviewTargetFreshness
+	ReviewClaimable bool
+}
+
+// IssuePromptContext holds safe, server-computed eligibility inputs for
+// contextual agent prompts on the issue detail surface. It carries no
+// checkpoint or attempt note bodies and no lease tokens.
+type IssuePromptContext struct {
+	IsClaimable     bool
+	IsBlocked       bool
+	Review          *IssuePromptReview
+	ResumeAttemptID *string
+}
+
 // IssueDetail is a bounded, documented projection for one served issue page.
 //
 // Reservations is the issue's own reservations, current (active) and
@@ -10,6 +30,8 @@ package domain
 // with no further per-field conversion -- Reservation's ComparisonValue
 // must never reach that response.
 type IssueDetail struct {
+	ProjectID           string              `json:"-"`
+	PromptContext       *IssuePromptContext `json:"-"`
 	Issue               Issue
 	RootIssueProjection *IssueProjection
 	LiveEffectiveStatus EffectiveStatus `json:"-"`
