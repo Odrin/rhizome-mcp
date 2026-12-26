@@ -2,9 +2,23 @@
 import type { NormalizedActivityItem } from "../api/issue";
 import EmptyState from "./EmptyState.vue";
 
-defineProps<{
-  items: NormalizedActivityItem[];
-  hasMore: boolean;
+withDefaults(
+  defineProps<{
+    items: NormalizedActivityItem[];
+    hasMore: boolean;
+    canLoadMore?: boolean;
+    loadingMore?: boolean;
+    loadMoreError?: string | null;
+  }>(),
+  {
+    canLoadMore: false,
+    loadingMore: false,
+    loadMoreError: null,
+  },
+);
+
+const emit = defineEmits<{
+  (event: "load-more"): void;
 }>();
 </script>
 
@@ -27,9 +41,33 @@ defineProps<{
         >
       </li>
     </ul>
-    <p v-if="hasMore" class="activity-more">
+    <p v-if="hasMore && !canLoadMore" class="activity-more">
       More activity exists beyond this view.
     </p>
+    <div
+      v-if="(hasMore && canLoadMore) || loadMoreError"
+      class="activity-footer"
+    >
+      <p v-if="loadMoreError" class="history-error" role="alert" data-activity-error>
+        {{ loadMoreError }}
+      </p>
+      <button
+        v-if="hasMore && canLoadMore"
+        type="button"
+        class="history-btn"
+        :disabled="loadingMore"
+        data-load-older-activity
+        @click="emit('load-more')"
+      >
+        {{
+          loadingMore
+            ? "Loading…"
+            : loadMoreError
+              ? "Retry loading activity"
+              : "Load older activity"
+        }}
+      </button>
+    </div>
     <slot name="footer-actions" />
   </div>
 </template>
@@ -73,5 +111,32 @@ defineProps<{
   margin: 0;
   font: var(--small);
   color: var(--muted);
+}
+.activity-footer {
+  display: grid;
+  justify-items: start;
+  gap: var(--s2);
+  padding: var(--s3) var(--s5);
+  border-top: 1px solid var(--line);
+}
+.history-error {
+  margin: 0;
+  font: var(--small);
+  color: var(--blocked);
+}
+.history-btn {
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--subtle);
+  color: var(--ink);
+  font: var(--small);
+  font-weight: 500;
+  cursor: pointer;
+}
+.history-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 </style>

@@ -43,6 +43,8 @@ type boardServeService struct {
 	issueService       *application.IssueService
 	issueDetailService *application.IssueDetailService
 	searchService      *application.SearchService
+	activityService    *application.ActivityService
+	reservationService *application.ReservationService
 }
 
 func boardServeURL(listener net.Listener) string {
@@ -96,4 +98,18 @@ func (service boardServeService) GetChanges(ctx context.Context, input domain.Ge
 		return domain.ChangesPage{}, errors.New("search service is not configured")
 	}
 	return service.searchService.GetChanges(ctx, input)
+}
+
+func (service boardServeService) GetIssueActivity(ctx context.Context, input domain.GetIssueActivityInput) (domain.IssueActivity, error) {
+	if service.activityService == nil {
+		return domain.IssueActivity{}, errors.New("activity service is not configured")
+	}
+	return service.activityService.GetIssueActivity(ctx, input)
+}
+
+func (service boardServeService) ListReservations(ctx context.Context, input domain.ListResourceReservationsInput) (domain.ReservationList, error) {
+	if service.reservationService == nil {
+		return domain.ReservationList{}, errors.New("reservation service is not configured")
+	}
+	return service.reservationService.ListReservations(ctx, input)
 }

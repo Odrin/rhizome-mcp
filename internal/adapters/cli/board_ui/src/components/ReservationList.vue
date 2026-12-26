@@ -2,9 +2,23 @@
 import type { NormalizedReservation } from "../api/issue";
 import EmptyState from "./EmptyState.vue";
 
-defineProps<{
-  reservations: NormalizedReservation[];
-  hasMore: boolean;
+withDefaults(
+  defineProps<{
+    reservations: NormalizedReservation[];
+    hasMore: boolean;
+    canLoadMore?: boolean;
+    loadingMore?: boolean;
+    loadMoreError?: string | null;
+  }>(),
+  {
+    canLoadMore: false,
+    loadingMore: false,
+    loadMoreError: null,
+  },
+);
+
+const emit = defineEmits<{
+  (event: "load-more"): void;
 }>();
 </script>
 
@@ -30,9 +44,38 @@ defineProps<{
         </div>
       </li>
     </ul>
-    <p v-if="hasMore" class="reservation-more">
+    <p v-if="hasMore && !canLoadMore" class="reservation-more">
       More reservations exist beyond this view.
     </p>
+    <div
+      v-if="(hasMore && canLoadMore) || loadMoreError"
+      class="reservation-footer"
+    >
+      <p
+        v-if="loadMoreError"
+        class="history-error"
+        role="alert"
+        data-reservations-error
+      >
+        {{ loadMoreError }}
+      </p>
+      <button
+        v-if="hasMore && canLoadMore"
+        type="button"
+        class="history-btn"
+        :disabled="loadingMore"
+        data-load-older-reservations
+        @click="emit('load-more')"
+      >
+        {{
+          loadingMore
+            ? "Loading…"
+            : loadMoreError
+              ? "Retry loading reservations"
+              : "Load older reservations"
+        }}
+      </button>
+    </div>
     <slot name="footer-actions" />
   </div>
 </template>
@@ -86,5 +129,30 @@ defineProps<{
   margin: 0;
   font: var(--small);
   color: var(--muted);
+}
+.reservation-footer {
+  display: grid;
+  justify-items: start;
+  gap: var(--s2);
+}
+.history-error {
+  margin: 0;
+  font: var(--small);
+  color: var(--blocked);
+}
+.history-btn {
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--subtle);
+  color: var(--ink);
+  font: var(--small);
+  font-weight: 500;
+  cursor: pointer;
+}
+.history-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 </style>

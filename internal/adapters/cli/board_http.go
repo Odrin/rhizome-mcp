@@ -44,6 +44,18 @@ type BoardChangesProvider interface {
 	GetChanges(context.Context, domain.GetChangesInput) (domain.ChangesPage, error)
 }
 
+// BoardIssueActivityProvider is optionally implemented by board services that
+// expose cursor-paginated issue activity history.
+type BoardIssueActivityProvider interface {
+	GetIssueActivity(context.Context, domain.GetIssueActivityInput) (domain.IssueActivity, error)
+}
+
+// BoardIssueReservationsProvider is optionally implemented by board services
+// that expose cursor-paginated issue reservation history.
+type BoardIssueReservationsProvider interface {
+	ListReservations(context.Context, domain.ListResourceReservationsInput) (domain.ReservationList, error)
+}
+
 const (
 	defaultBoardSSEPollInterval      = 500 * time.Millisecond
 	defaultBoardSSEKeepaliveInterval = 15 * time.Second
@@ -128,6 +140,16 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 			serveSearchPage(w, request.Method, boardService, request.Context(), request.URL)
 		case firstOK && first == "issues":
 			serveIssueDetailPage(w, request.Method, boardService, request.Context(), request.URL.EscapedPath())
+		case firstOK && first == "api" && secondOK && second == "issues" && len(rawSegments) == 4:
+			identifier, idOK := decodeSegment(2)
+			subresource, subOK := decodeSegment(3)
+			if idOK && subOK && subresource == "activity" {
+				serveIssueActivityAPI(w, request.Method, boardService, request.Context(), identifier, request.URL)
+			} else if idOK && subOK && subresource == "reservations" {
+				serveIssueReservationsAPI(w, request.Method, boardService, request.Context(), identifier, request.URL)
+			} else {
+				writeBoardHTTPResponse(w, http.StatusNotFound, "text/plain; charset=utf-8", []byte(http.StatusText(http.StatusNotFound)), true)
+			}
 		case firstOK && first == "api" && secondOK && second == "issues":
 			serveIssueDetailAPI(w, request.Method, boardService, request.Context(), combinedIfNoneMatch(request.Header), request.URL.EscapedPath())
 		default:

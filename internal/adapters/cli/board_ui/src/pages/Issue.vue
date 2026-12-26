@@ -1,7 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import type { IssueDTO } from "../api/decoders";
-import { consumeSearchReturnMarker, normalizeIssueDetail } from "../api/issue";
+import {
+  fetchIssueActivityPage,
+  fetchIssueReservationsPage,
+} from "../api/history";
+import {
+  consumeSearchReturnMarker,
+  normalizeIssueDetail,
+  type NormalizedActivityItem,
+  type NormalizedReservation,
+} from "../api/issue";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
 import { normalizeIssueGraph } from "../graph/layout";
 import { selectIssuePromptActions } from "../prompts/selectPromptActions";
@@ -58,6 +67,232 @@ const leaseLeft = computed(() => {
 const searchReturnPath = ref<string | null>(null);
 const expandedSections = ref<Record<string, boolean>>({});
 const gateTarget = ref<ParsedGateHash | null>(null);
+
+// Independent pagination state for activity and reservations (never mutates /api/issues/{id} ETag).
+const olderActivity = ref<NormalizedActivityItem[]>([]);
+const activityCursor = ref<string | null>(null);
+const activityHasMore = ref<boolean>(false);
+const activityLoadedExtra = ref(false);
+const loadingActivity = ref(false);
+const activityError = ref<string | null>(null);
+
+const olderReservations = ref<NormalizedReservation[]>([]);
+const reservationsCursor = ref<string | null>(null);
+const reservationsHasMore = ref<boolean>(false);
+const reservationsLoadedExtra = ref(false);
+const loadingReservations = ref(false);
+const reservationsError = ref<string | null>(null);
+
+let activitySeq = 0;
+let reservationsSeq = 0;
+let lastActivityHead: NormalizedActivityItem[] = [];
+let lastReservationsHead: NormalizedReservation[] = [];
+
+function resetHistoryPagination(): void {
+  activitySeq++;
+  reservationsSeq++;
+  olderActivity.value = [];
+  activityCursor.value =
+    typeof props.data.Activity?.NextCursor === "string"
+      ? props.data.Activity.NextCursor
+      : null;
+  activityHasMore.value = Boolean(props.data.Activity?.HasMore);
+  activityLoadedExtra.value = false;
+  loadingActivity.value = false;
+  activityError.value = null;
+
+  olderReservations.value = [];
+  reservationsCursor.value = null;
+  reservationsHasMore.value = Boolean(props.data.HasMoreReservations);
+  reservationsLoadedExtra.value = false;
+  loadingReservations.value = false;
+  reservationsError.value = null;
+  lastActivityHead = [...detail.value.activity];
+  lastReservationsHead = [...detail.value.reservations];
+}
+
+resetHistoryPagination();
+
+watch(
+  () => props.data.Issue.ID,
+  (nextId, prevId) => {
+    if (nextId !== prevId) {
+      resetHistoryPagination();
+    }
+  },
+);
+
+// Preserve any items displaced out of the live 20-item head window so concurrent
+// SSE updates never leave a gap between live head and already-loaded older pages.
+watch(
+  () => detail.value.activity,
+  (nextHead) => {
+    if (activityLoadedExtra.value && lastActivityHead.length > 0) {
+      const nextKeys = new Set(
+        nextHead.map((i) => `${i.entityType}::${i.entityId}`),
+      );
+      const olderKeys = new Set(
+        olderActivity.value.map((i) => `${i.entityType}::${i.entityId}`),
+      );
+      const displaced = lastActivityHead.filter((item) => {
+        const k = `${item.entityType}::${item.entityId}`;
+        return !nextKeys.has(k) && !olderKeys.has(k);
+      });
+      if (displaced.length > 0) {
+        olderActivity.value = [...displaced, ...olderActivity.value];
+      }
+    }
+    lastActivityHead = [...nextHead];
+  },
+);
+
+watch(
+  () => detail.value.reservations,
+  (nextHead) => {
+    if (reservationsLoadedExtra.value && lastReservationsHead.length > 0) {
+      const nextKeys = new Set(nextHead.map((i) => i.id));
+      const olderKeys = new Set(olderReservations.value.map((i) => i.id));
+      const displaced = lastReservationsHead.filter(
+        (item) => !nextKeys.has(item.id) && !olderKeys.has(item.id),
+      );
+      if (displaced.length > 0) {
+        olderReservations.value = [...displaced, ...olderReservations.value];
+      }
+    }
+    lastReservationsHead = [...nextHead];
+  },
+);
+
+const mergedActivity = computed<NormalizedActivityItem[]>(() => {
+  const seen = new Set<string>();
+  const merged: NormalizedActivityItem[] = [];
+  for (const item of detail.value.activity) {
+    const idKey = `${item.entityType}::${item.entityId}`;
+    if (seen.has(idKey)) continue;
+    seen.add(idKey);
+    merged.push(item);
+  }
+  for (const item of olderActivity.value) {
+    const idKey = `${item.entityType}::${item.entityId}`;
+    if (seen.has(idKey)) continue;
+    seen.add(idKey);
+    merged.push(item);
+  }
+  return merged;
+});
+
+const effectiveActivityHasMore = computed(() =>
+  activityLoadedExtra.value
+    ? activityHasMore.value
+    : Boolean(detail.value.hasMoreActivity),
+);
+
+const mergedReservations = computed<NormalizedReservation[]>(() => {
+  const seen = new Set<string>();
+  const merged: NormalizedReservation[] = [];
+  for (const item of detail.value.reservations) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item);
+  }
+  for (const item of olderReservations.value) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    merged.push(item);
+  }
+  return merged;
+});
+
+const effectiveReservationsHasMore = computed(() =>
+  reservationsLoadedExtra.value
+    ? reservationsHasMore.value
+    : Boolean(detail.value.hasMoreReservations),
+);
+
+async function loadOlderActivity(): Promise<void> {
+  if (loadingActivity.value) return;
+  const cursor = activityLoadedExtra.value
+    ? activityCursor.value
+    : typeof props.data.Activity?.NextCursor === "string"
+      ? props.data.Activity.NextCursor
+      : null;
+  if (!cursor && activityLoadedExtra.value) return;
+
+  const seq = ++activitySeq;
+  const scrollY = window.scrollY;
+  loadingActivity.value = true;
+  activityError.value = null;
+  try {
+    const page = await fetchIssueActivityPage(detail.value.id, {
+      cursor,
+      limit: cursor ? 20 : 40,
+    });
+    if (seq !== activitySeq) return;
+    const seen = new Set(
+      olderActivity.value.map((i) => `${i.entityType}::${i.entityId}`),
+    );
+    for (const item of page.items) {
+      const k = `${item.entityType}::${item.entityId}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        olderActivity.value.push(item);
+      }
+    }
+    activityCursor.value = page.nextCursor;
+    activityHasMore.value = page.hasMore;
+    activityLoadedExtra.value = true;
+    requestAnimationFrame(() => window.scrollTo(window.scrollX, scrollY));
+  } catch (err) {
+    if (seq !== activitySeq) return;
+    activityError.value =
+      err instanceof Error && err.message.trim()
+        ? err.message.trim()
+        : "Failed to load older activity.";
+  } finally {
+    if (seq === activitySeq) {
+      loadingActivity.value = false;
+    }
+  }
+}
+
+async function loadOlderReservations(): Promise<void> {
+  if (loadingReservations.value) return;
+  const cursor = reservationsLoadedExtra.value ? reservationsCursor.value : null;
+  if (!cursor && reservationsLoadedExtra.value) return;
+
+  const seq = ++reservationsSeq;
+  const scrollY = window.scrollY;
+  loadingReservations.value = true;
+  reservationsError.value = null;
+  try {
+    const page = await fetchIssueReservationsPage(detail.value.id, {
+      cursor,
+      limit: cursor ? 20 : 40,
+    });
+    if (seq !== reservationsSeq) return;
+    const seen = new Set(olderReservations.value.map((i) => i.id));
+    for (const item of page.items) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        olderReservations.value.push(item);
+      }
+    }
+    reservationsCursor.value = page.nextCursor;
+    reservationsHasMore.value = page.hasMore;
+    reservationsLoadedExtra.value = true;
+    requestAnimationFrame(() => window.scrollTo(window.scrollX, scrollY));
+  } catch (err) {
+    if (seq !== reservationsSeq) return;
+    reservationsError.value =
+      err instanceof Error && err.message.trim()
+        ? err.message.trim()
+        : "Failed to load older reservations.";
+  } finally {
+    if (seq === reservationsSeq) {
+      loadingReservations.value = false;
+    }
+  }
+}
 
 function syncGateTargetFromHash() {
   gateTarget.value =
@@ -221,12 +456,16 @@ function setExpanded(key: string, event: Event) {
 
         <SectionPanel
           title="Recent activity"
-          :count="detail.activity.length"
+          :count="mergedActivity.length"
           class="activity-panel"
         >
           <ActivityList
-            :items="detail.activity"
-            :has-more="detail.hasMoreActivity"
+            :items="mergedActivity"
+            :has-more="effectiveActivityHasMore"
+            :can-load-more="true"
+            :loading-more="loadingActivity"
+            :load-more-error="activityError"
+            @load-more="loadOlderActivity"
           />
         </SectionPanel>
       </div>
@@ -391,10 +630,14 @@ function setExpanded(key: string, event: Event) {
           </p>
         </SectionPanel>
 
-        <SectionPanel title="Reservations" :count="detail.reservations.length">
+        <SectionPanel title="Reservations" :count="mergedReservations.length">
           <ReservationList
-            :reservations="detail.reservations"
-            :has-more="detail.hasMoreReservations"
+            :reservations="mergedReservations"
+            :has-more="effectiveReservationsHasMore"
+            :can-load-more="true"
+            :loading-more="loadingReservations"
+            :load-more-error="reservationsError"
+            @load-more="loadOlderReservations"
           />
         </SectionPanel>
 

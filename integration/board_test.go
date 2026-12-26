@@ -2139,3 +2139,146 @@ func TestIntegrationBoardServeChanges(t *testing.T) {
 		t.Fatalf("cursor reset response = %+v, want reset with empty events", resetPage)
 	}
 }
+
+func TestIntegrationBoardServeIssueHistory(t *testing.T) {
+	t.Parallel()
+	env := newIntegrationEnvironment(t)
+	session := env.connect(t)
+
+	issue := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "History pagination issue", "status": "ready",
+	})
+	for i := 0; i < 24; i++ {
+		if res := callIntegrationTool(t, session, "add_comment", map[string]any{
+			"issue_id": issue.DisplayID,
+			"content":  fmt.Sprintf("Comment %02d", i+1),
+		}); res.IsError {
+			t.Fatalf("add_comment %d failed: %#v", i, res)
+		}
+	}
+	claimRes := callIntegrationTool(t, session, "claim_issue", map[string]any{
+		"issue_id":      issue.DisplayID,
+		"lease_seconds": 600,
+	})
+	var claim struct {
+		Attempt struct {
+			ID string `json:"id"`
+		} `json:"attempt"`
+		LeaseToken string `json:"lease_token"`
+	}
+	decodeIntegrationResult(t, claimRes, &claim)
+	resources := make([]map[string]any, 0, 22)
+	for i := 0; i < 22; i++ {
+		resources = append(resources, map[string]any{
+			"kind": "file",
+			"path": fmt.Sprintf("pkg/file_%02d.go", i+1),
+		})
+	}
+	if res := callIntegrationTool(t, session, "reserve_resources", map[string]any{
+		"attempt_id":  claim.Attempt.ID,
+		"lease_token": claim.LeaseToken,
+		"resources":   resources,
+	}); res.IsError {
+		t.Fatalf("reserve_resources failed: %#v", res)
+	}
+	if res := callIntegrationTool(t, session, "finish_attempt", map[string]any{
+		"attempt_id":          claim.Attempt.ID,
+		"lease_token":         claim.LeaseToken,
+		"outcome":             "completed",
+		"target_issue_status": "done",
+		"result_summary":      "done",
+	}); res.IsError {
+		t.Fatalf("finish_attempt failed: %#v", res)
+	}
+
+	server := launchIntegrationBoardServer(t, env, "127.0.0.1:0")
+	t.Cleanup(func() { stopIntegrationBoardServer(t, server) })
+	endpoint := strings.TrimSuffix(server.waitForEndpoint(t), "/")
+	client := &http.Client{Timeout: integrationTimeout}
+
+	// Paginate activity beyond initial 20 items.
+	actResp1, err := client.Get(endpoint + "/api/issues/" + issue.DisplayID + "/activity?limit=20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var act1 struct {
+		Items      []struct{ EntityID string `json:"entity_id"` } `json:"items"`
+		NextCursor *string `json:"next_cursor"`
+		HasMore    bool    `json:"has_more"`
+	}
+	if err := json.NewDecoder(actResp1.Body).Decode(&act1); err != nil {
+		t.Fatal(err)
+	}
+	actResp1.Body.Close()
+	if actResp1.StatusCode != http.StatusOK || len(act1.Items) != 20 || !act1.HasMore || act1.NextCursor == nil {
+		t.Fatalf("activity page 1 = (status=%d len=%d hasMore=%v cursor=%v)", actResp1.StatusCode, len(act1.Items), act1.HasMore, act1.NextCursor)
+	}
+	actResp2, err := client.Get(endpoint + "/api/issues/" + issue.DisplayID + "/activity?limit=20&cursor=" + url.QueryEscape(*act1.NextCursor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var act2 struct {
+		Items []struct{ EntityID string `json:"entity_id"` } `json:"items"`
+	}
+	if err := json.NewDecoder(actResp2.Body).Decode(&act2); err != nil {
+		t.Fatal(err)
+	}
+	actResp2.Body.Close()
+	if actResp2.StatusCode != http.StatusOK || len(act2.Items) == 0 {
+		t.Fatalf("activity page 2 = (status=%d len=%d)", actResp2.StatusCode, len(act2.Items))
+	}
+
+	// Paginate reservations beyond 20 items and verify no comparison_value leakage.
+	resResp1, err := client.Get(endpoint + "/api/issues/" + issue.DisplayID + "/reservations?limit=20&status=released")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resBody1, _ := io.ReadAll(resResp1.Body)
+	resResp1.Body.Close()
+	if strings.Contains(string(resBody1), "comparison_value") || strings.Contains(string(resBody1), "lease_token") {
+		t.Fatalf("reservations leaked private field: %s", resBody1)
+	}
+	var res1 struct {
+		Items      []struct{ ID string `json:"id"` } `json:"items"`
+		NextCursor *string `json:"next_cursor"`
+		HasMore    bool    `json:"has_more"`
+	}
+	if err := json.Unmarshal(resBody1, &res1); err != nil {
+		t.Fatal(err)
+	}
+	if resResp1.StatusCode != http.StatusOK || len(res1.Items) != 20 || !res1.HasMore || res1.NextCursor == nil {
+		t.Fatalf("reservations page 1 = (status=%d len=%d hasMore=%v cursor=%v)", resResp1.StatusCode, len(res1.Items), res1.HasMore, res1.NextCursor)
+	}
+	resResp2, err := client.Get(endpoint + "/api/issues/" + issue.DisplayID + "/reservations?limit=20&status=released&cursor=" + url.QueryEscape(*res1.NextCursor))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res2 struct {
+		Items []struct{ ID string `json:"id"` } `json:"items"`
+	}
+	if err := json.NewDecoder(resResp2.Body).Decode(&res2); err != nil {
+		t.Fatal(err)
+	}
+	resResp2.Body.Close()
+	if resResp2.StatusCode != http.StatusOK || len(res2.Items) != 2 {
+		t.Fatalf("reservations page 2 = (status=%d len=%d), want 2", resResp2.StatusCode, len(res2.Items))
+	}
+
+	// Missing issue returns 404; malformed cursor returns 400.
+	missResp, err := client.Get(endpoint + "/api/issues/ISSUE-99999/reservations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	missResp.Body.Close()
+	if missResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing issue reservations = %d, want 404", missResp.StatusCode)
+	}
+	badCursorResp, err := client.Get(endpoint + "/api/issues/" + issue.DisplayID + "/activity?cursor=not-a-valid-cursor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	badCursorResp.Body.Close()
+	if badCursorResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid cursor activity = %d, want 400", badCursorResp.StatusCode)
+	}
+}

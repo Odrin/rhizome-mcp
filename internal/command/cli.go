@@ -170,6 +170,8 @@ func (app process) runCLI(ctx context.Context, cfg *config.Config, stdout, stder
 			issueService:       b.IssueService,
 			issueDetailService: b.IssueDetailService,
 			searchService:      b.SearchService,
+			activityService:    b.ActivityService,
+			reservationService: b.ReservationService,
 		})
 	}
 	backupHandler := func(ctx context.Context, output string) (cliadapter.BackupReport, error) {

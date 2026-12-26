@@ -3576,3 +3576,144 @@ func TestBoardChangesAPI(t *testing.T) {
 		}
 	}
 }
+
+type stubHistoryBoardService struct {
+	stubBoardService
+	activityPage     domain.IssueActivity
+	activityErr      error
+	reservationsPage domain.ReservationList
+	reservationsErr  error
+	lastActivity     domain.GetIssueActivityInput
+	lastReservations domain.ListResourceReservationsInput
+}
+
+func (s *stubHistoryBoardService) GetIssueActivity(_ context.Context, input domain.GetIssueActivityInput) (domain.IssueActivity, error) {
+	s.lastActivity = input
+	if s.activityErr != nil {
+		return domain.IssueActivity{}, s.activityErr
+	}
+	return s.activityPage, nil
+}
+
+func (s *stubHistoryBoardService) ListReservations(_ context.Context, input domain.ListResourceReservationsInput) (domain.ReservationList, error) {
+	s.lastReservations = input
+	if s.reservationsErr != nil {
+		return domain.ReservationList{}, s.reservationsErr
+	}
+	return s.reservationsPage, nil
+}
+
+func TestBoardIssueHistoryAPI(t *testing.T) {
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	attemptID := "01ARZ3NDEKTSV4RRFFQ69G5FA2"
+	resID := "01ARZ3NDEKTSV4RRFFQ69G5FR1"
+	nextAct := "act-cursor-2"
+	nextRes := "res-cursor-2"
+	reason := domain.ReservationReleaseReasonCompleted
+
+	// 1. Missing providers return 503.
+	baseHandler := NewBoardHTTPHandler(&stubBoardService{board: boardResultFixture()})
+	for _, path := range []string{"/api/issues/ISSUE-1/activity", "/api/issues/ISSUE-1/reservations"} {
+		rec := httptest.NewRecorder()
+		baseHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("GET %s without provider = %d, want 503", path, rec.Code)
+		}
+	}
+
+	svc := &stubHistoryBoardService{
+		stubBoardService: stubBoardService{board: boardResultFixture()},
+		activityPage: domain.IssueActivity{
+			Items: []domain.ActivityItem{
+				{
+					EntityType: domain.ActivityEntityTypeComment,
+					EntityID:   "01ARZ3NDEKTSV4RRFFQ69G5FC1",
+					IssueID:    issueID,
+					OccurredAt: now,
+					Comment:    &domain.Comment{Content: "Activity entry 1"},
+				},
+			},
+			NextCursor: &nextAct,
+			HasMore:    true,
+		},
+		reservationsPage: domain.ReservationList{
+			Items: []domain.Reservation{
+				{
+					ID: resID, IssueID: issueID, AttemptID: attemptID,
+					Kind: domain.ResourceKindFile, DisplayValue: "internal/foo.go",
+					ComparisonValue: "SECRET_COMPARISON_VALUE",
+					Status:          domain.ReservationStatusReleased,
+					CreatedAt:       now, ReleasedAt: &now, ReleaseReason: &reason,
+				},
+			},
+			NextCursor: &nextRes,
+			HasMore:    true,
+		},
+	}
+	handler := NewBoardHTTPHandler(svc)
+
+	// 2. GET/HEAD parity and strict redaction on both routes.
+	for _, tc := range []struct {
+		path      string
+		forbidden []string
+	}{
+		{"/api/issues/ISSUE-1/activity?limit=15&order=newest_first&cursor=prev", []string{"ComparisonValue", "comparison_value", "lease_token", "session_id"}},
+		{"/api/issues/ISSUE-1/reservations?limit=15&status=released&cursor=prev", []string{"SECRET_COMPARISON_VALUE", "comparison_value", "lease_token", "session_id"}},
+	} {
+		getRec := httptest.NewRecorder()
+		handler.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d, body = %s", tc.path, getRec.Code, getRec.Body.String())
+		}
+		for _, bad := range tc.forbidden {
+			if strings.Contains(getRec.Body.String(), bad) {
+				t.Fatalf("GET %s leaked %q in %s", tc.path, bad, getRec.Body.String())
+			}
+		}
+		headRec := httptest.NewRecorder()
+		handler.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, tc.path, nil))
+		if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("Content-Length") != getRec.Header().Get("Content-Length") {
+			t.Fatalf("HEAD %s mismatch", tc.path)
+		}
+	}
+
+	// 3. Method 405, unknown subresource 404, invalid queries 400.
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, httptest.NewRequest(http.MethodPost, "/api/issues/ISSUE-1/activity", nil))
+	if postRec.Code != http.StatusMethodNotAllowed || postRec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST activity = (%d, %q), want (405, GET, HEAD)", postRec.Code, postRec.Header().Get("Allow"))
+	}
+	notFoundRec := httptest.NewRecorder()
+	handler.ServeHTTP(notFoundRec, httptest.NewRequest(http.MethodGet, "/api/issues/ISSUE-1/unknown", nil))
+	if notFoundRec.Code != http.StatusNotFound {
+		t.Fatalf("GET unknown subresource = %d, want 404", notFoundRec.Code)
+	}
+	for _, bad := range []string{
+		"/api/issues/ISSUE-1/activity?limit=101",
+		"/api/issues/ISSUE-1/activity?order=oldest_first",
+		"/api/issues/ISSUE-1/activity?foo=bar",
+		"/api/issues/ISSUE-1/activity?cursor=%ZZ",
+		"/api/issues/ISSUE-1/reservations?limit=101",
+		"/api/issues/ISSUE-1/reservations?status=bogus",
+		"/api/issues/ISSUE-1/reservations?status=active&status=released",
+		"/api/issues/ISSUE-1/reservations?status=all;limit=5",
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bad, nil))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"error"`) {
+			t.Fatalf("GET %s = (%d, %s), want 400 JSON error", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Missing issue maps CodeIssueNotFound -> 404.
+	svc.activityErr = domain.NewError(domain.CodeIssueNotFound, "issue not found", false)
+	svc.reservationsErr = domain.NewError(domain.CodeIssueNotFound, "issue not found", false)
+	for _, path := range []string{"/api/issues/ISSUE-999/activity", "/api/issues/ISSUE-999/reservations"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s missing issue = %d, want 404", path, rec.Code)
+		}
+	}
+}
