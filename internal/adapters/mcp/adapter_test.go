@@ -2556,7 +2556,11 @@ func TestRunCancellationWithIOTransport(t *testing.T) {
 	}
 	pipeReader, writer := io.Pipe()
 	defer writer.Close()
-	reader := &signalingReader{ReadCloser: pipeReader, started: make(chan struct{})}
+	reader := &signalingReader{
+		ReadCloser: pipeReader,
+		started:    make(chan struct{}),
+		readDone:   make(chan struct{}),
+	}
 	transport := failingCloseTransport{
 		Transport: &sdkmcp.IOTransport{Reader: reader, Writer: nopWriteCloser{Writer: io.Discard}},
 		connected: make(chan struct{}),
@@ -2582,13 +2586,30 @@ func (nopWriteCloser) Close() error { return nil }
 
 type signalingReader struct {
 	io.ReadCloser
-	started chan struct{}
-	once    sync.Once
+	started  chan struct{}
+	readDone chan struct{}
+	once     sync.Once
+	doneOnce sync.Once
 }
 
 func (reader *signalingReader) Read(p []byte) (int, error) {
 	reader.once.Do(func() { close(reader.started) })
-	return reader.ReadCloser.Read(p)
+	n, err := reader.ReadCloser.Read(p)
+	if reader.readDone != nil {
+		reader.doneOnce.Do(func() { close(reader.readDone) })
+	}
+	return n, err
+}
+
+func (reader *signalingReader) Close() error {
+	err := reader.ReadCloser.Close()
+	if reader.readDone != nil {
+		select {
+		case <-reader.readDone:
+		case <-time.After(time.Second):
+		}
+	}
+	return err
 }
 
 func TestNewServerRequiresActivityService(t *testing.T) {
