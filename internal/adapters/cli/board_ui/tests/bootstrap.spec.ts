@@ -115,8 +115,10 @@ test('decodes additive prompt metadata safely across old, partial, hostile, and 
     };
     const board = seed(pages.board!);
     const issue = seed(pages.issue!);
+    const search = seed(pages.search!);
     const okBoard = api.decodeBootstrap(board).data;
     const okIssue = api.decodeBootstrap(issue).data;
+    const okSearch = api.decodeBootstrap(search).data;
 
     // 1. Valid Go-exported fields round trip intact.
     if (okBoard.project_id !== '01ARZ3NDEKTSV4RRFFQ69G5FA0') return 'bad-board-project-id';
@@ -126,6 +128,7 @@ test('decodes additive prompt metadata safely across old, partial, hostile, and 
     if (okIssue.project_id !== '01ARZ3NDEKTSV4RRFFQ69G5FA0') return 'bad-issue-project-id';
     if (okIssue.prompt_context?.review?.target_event_id !== 12) return 'bad-issue-review';
     if (okIssue.prompt_context?.resume_attempt_id !== '01ARZ3NDEKTSV4RRFFQ69G5FA4') return 'bad-resume-id';
+    if (okSearch.project_id !== '01ARZ3NDEKTSV4RRFFQ69G5FA0') return 'bad-search-project-id';
 
     // 2. Old payloads without additive fields still decode safely.
     const oldBoard = structuredClone(board);
@@ -143,6 +146,10 @@ test('decodes additive prompt metadata safely across old, partial, hostile, and 
     delete oldIssue.data.prompt_context;
     const decodedOldIssue = api.decodeBootstrap(oldIssue).data;
     if (decodedOldIssue.project_id !== undefined || decodedOldIssue.prompt_context !== undefined) return 'old-issue';
+
+    const oldSearch = structuredClone(search);
+    delete oldSearch.data.project_id;
+    if (api.decodeBootstrap(oldSearch).data.project_id !== undefined) return 'old-search-project-id';
 
     // 3. Hostile / malformed metadata degrades without throwing.
     const hostileBoard = structuredClone(board);
@@ -162,6 +169,10 @@ test('decodes additive prompt metadata safely across old, partial, hostile, and 
     if (decodedHostileIssue.project_id !== undefined) return 'hostile-issue-proj';
     if (decodedHostileIssue.prompt_context?.review !== null) return 'hostile-issue-mismatch';
     if (decodedHostileIssue.prompt_context?.resume_attempt_id !== null) return 'hostile-issue-resume';
+
+    const hostileSearch = structuredClone(search);
+    hostileSearch.data.project_id = '<script>x</script>';
+    if (api.decodeBootstrap(hostileSearch).data.project_id !== undefined) return 'hostile-search-proj';
 
     // 4. Malformed prompt_context object degrades safely.
     const badPC = structuredClone(issue);

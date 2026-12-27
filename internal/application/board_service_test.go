@@ -2,8 +2,10 @@ package application
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -972,6 +974,29 @@ func TestBoardServiceWithSnapshotLoaderDelegatesToSingleSnapshot(t *testing.T) {
 	d3, err := fallbackService.GetBoardWatermark(context.Background())
 	if err != nil || d3 == d2 {
 		t.Fatalf("fallback watermark failed to change on ReviewStates update: %q vs %q, err=%v", d3, d2, err)
+	}
+	loader.result.IssueTitles = map[string]string{
+		"01ARZ3NDEKTSV4RRFFQ69G5FA1": "Renamed off-graph review owner",
+	}
+	d4, err := fallbackService.GetBoardWatermark(context.Background())
+	if err != nil || d4 == d3 {
+		t.Fatalf("fallback watermark failed to change on IssueTitles update: %q vs %q, err=%v", d4, d3, err)
+	}
+	loader.result.IssueDisplayIDs = map[string]string{
+		"01ARZ3NDEKTSV4RRFFQ69G5FA1": "ISSUE-42",
+	}
+	d5, err := fallbackService.GetBoardWatermark(context.Background())
+	if err != nil || d5 == d4 {
+		t.Fatalf("fallback watermark failed to change on IssueDisplayIDs update: %q vs %q, err=%v", d5, d4, err)
+	}
+	publicJSON, err := json.Marshal(loader.result)
+	if err != nil {
+		t.Fatalf("json.Marshal(BoardResult) error = %v", err)
+	}
+	for _, forbidden := range []string{"IssueTitles", "issue_titles", "IssueDisplayIDs", "issue_display_ids"} {
+		if strings.Contains(string(publicJSON), forbidden) {
+			t.Fatalf("public BoardResult JSON unexpectedly contains %q: %s", forbidden, publicJSON)
+		}
 	}
 
 	loader.err = errors.New("snapshot failure")

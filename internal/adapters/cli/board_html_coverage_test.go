@@ -2,7 +2,9 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -657,5 +659,82 @@ func TestRenderScopedBoardHTMLRedactionAndEscaping(t *testing.T) {
 	}
 	if strings.Contains(defaultOut, "scope-notice") || strings.Contains(defaultOut, "Scoped offline export") {
 		t.Fatalf("default unscoped HTML unexpectedly contained scope notice: %s", defaultOut)
+	}
+}
+
+func TestBuildScopedBoardSnapshotDerivesScopeCollectionsAndTruncation(t *testing.T) {
+	epicID := "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	readyID := "01ARZ3NDEKTSV4RRFFQ69G5FA2"
+	blockedID := "01ARZ3NDEKTSV4RRFFQ69G5FA3"
+	doneID := "01ARZ3NDEKTSV4RRFFQ69G5FA4"
+
+	epicIssue := domain.Issue{ID: epicID, DisplayID: "ISSUE-1", Type: domain.TypeEpic, Status: domain.StatusOpen, Title: "Epic"}
+	epicProj := domain.IssueProjection{Issue: epicIssue, EffectiveStatus: domain.EffectiveStatusOpen}
+	readyProj := domain.IssueProjection{
+		Issue:           domain.Issue{ID: readyID, DisplayID: "ISSUE-2", Type: domain.TypeTask, Status: domain.StatusReady, Title: "Ready"},
+		EffectiveStatus: domain.EffectiveStatusReady,
+		IsClaimable:     true,
+	}
+	blockedProj := domain.IssueProjection{
+		Issue:           domain.Issue{ID: blockedID, DisplayID: "ISSUE-3", Type: domain.TypeTask, Status: domain.StatusBlocked, Title: "Blocked"},
+		EffectiveStatus: domain.EffectiveStatusBlocked,
+		IsBlocked:       true,
+	}
+	doneProj := domain.IssueProjection{
+		Issue:           domain.Issue{ID: doneID, DisplayID: "ISSUE-4", Type: domain.TypeTask, Status: domain.StatusDone, Title: "Done"},
+		EffectiveStatus: domain.EffectiveStatusDone,
+		IsClaimable:     true, // defensive: done must still be excluded from entry points
+	}
+
+	issueStub := &stubIssueService{
+		showIssue:      epicIssue,
+		showProjection: epicProj,
+		listPage:       domain.IssueList{Items: []domain.IssueProjection{readyProj, blockedProj, doneProj}},
+	}
+	graphStub := &stubGraphService{
+		graph: domain.GraphResult{
+			Nodes:     []domain.IssueProjection{epicProj, readyProj, blockedProj, doneProj},
+			Truncated: true,
+		},
+	}
+	cli := New(Services{IssueService: issueStub, GraphService: graphStub}, io.Discard, io.Discard, nil, nil)
+
+	// Base board simulates project-wide truncation with empty BlockedIssues and EntryPoints.
+	base := domain.BoardResult{
+		ProjectID:     "01ARZ3NDEKTSV4RRFFQ69G5FA0",
+		BlockedIssues: nil,
+		PlanningGraph: domain.GraphResult{EntryPoints: nil},
+		Truncation: domain.BoardTruncation{
+			BlockedIssues:      false,
+			ActiveAttempts:     true,
+			ActiveReservations: true,
+			ReviewRequests:     true,
+		},
+	}
+
+	scoped, scope, err := cli.buildScopedBoardSnapshot(context.Background(), base, boardScopeOptions{EpicID: epicID})
+	if err != nil {
+		t.Fatalf("buildScopedBoardSnapshot() error = %v", err)
+	}
+	if !scope.Truncated {
+		t.Fatalf("scope.Truncated = false, want true")
+	}
+	if len(scoped.BlockedIssues) != 1 || scoped.BlockedIssues[0].ID != blockedID {
+		t.Fatalf("scoped.BlockedIssues = %#v, want [%s]", scoped.BlockedIssues, blockedID)
+	}
+	if len(scoped.PlanningGraph.EntryPoints) != 1 || scoped.PlanningGraph.EntryPoints[0] != readyID {
+		t.Fatalf("scoped.PlanningGraph.EntryPoints = %v, want [%s]", scoped.PlanningGraph.EntryPoints, readyID)
+	}
+	if scoped.PlanningGraph.Summary.EntryPointCount != 1 {
+		t.Fatalf("EntryPointCount = %d, want 1", scoped.PlanningGraph.Summary.EntryPointCount)
+	}
+	wantTrunc := domain.BoardTruncation{
+		BlockedIssues:      true,
+		ActiveAttempts:     true,
+		ActiveReservations: true,
+		ReviewRequests:     true,
+	}
+	if scoped.Truncation != wantTrunc {
+		t.Fatalf("scoped.Truncation = %+v, want %+v", scoped.Truncation, wantTrunc)
 	}
 }

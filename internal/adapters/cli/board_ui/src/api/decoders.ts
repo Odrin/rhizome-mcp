@@ -82,6 +82,7 @@ export type IssueDTO = RecordValue & {
   effective_status: string;
 };
 export type SearchDTO = RecordValue & {
+  project_id?: string;
   query: string;
   entity_types: string[];
   include_archived: boolean;
@@ -416,6 +417,12 @@ export function decodeIssue(value: unknown): IssueDTO {
 }
 export function decodeSearch(value: unknown): SearchDTO {
   const row = object(structuredClone(value));
+  const projectId = optionalCanonicalULID(row.project_id);
+  if (projectId !== undefined) {
+    row.project_id = projectId;
+  } else {
+    delete row.project_id;
+  }
   string(row.query);
   list(row, 'entity_types', string);
   fields(row, 'include_archived has_more', boolean);

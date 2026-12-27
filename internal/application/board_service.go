@@ -61,7 +61,15 @@ func (service *BoardService) GetBoardWatermark(ctx context.Context) (string, err
 		return "", err
 	}
 	result.GeneratedAt = time.Time{}
-	payload, err := json.Marshal(result)
+	payload, err := json.Marshal(struct {
+		domain.BoardResult
+		IssueDisplayIDs map[string]string `json:"issue_display_ids,omitempty"`
+		IssueTitles     map[string]string `json:"issue_titles,omitempty"`
+	}{
+		BoardResult:     result,
+		IssueDisplayIDs: result.IssueDisplayIDs,
+		IssueTitles:     result.IssueTitles,
+	})
 	if err != nil {
 		return "", err
 	}

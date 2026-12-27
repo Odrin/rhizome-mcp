@@ -112,6 +112,13 @@ const boardRevision = computed(() => {
   return `${boardLive.data.value.generated_at}|${boardLive.lastSuccess.value?.getTime() ?? 0}`;
 });
 
+const shellProjectId = computed(() => {
+  if (boardLive) return boardLive.data.value.project_id;
+  if (issueLive) return issueLive.data.value.project_id;
+  if (props.seed.page === "search") return props.seed.data.project_id;
+  return undefined;
+});
+
 const issueDisplayById = computed<Map<string, string>>(() => {
   const map = new Map<string, string>();
   if (!boardLive) return map;
@@ -145,7 +152,7 @@ const issueDisplayById = computed<Map<string, string>>(() => {
     :page="seed.page"
     :connection="shellConnection"
     :last-success="formattedLastSuccess"
-    :project-id="boardLive?.data.value.project_id"
+    :project-id="shellProjectId"
     :board-revision="boardRevision"
     :issue-display-by-id="issueDisplayById"
   >

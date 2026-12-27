@@ -3042,6 +3042,57 @@ func TestBoardPromptContractETagAndRedaction(t *testing.T) {
 	}
 }
 
+func TestSearchBootstrapIncludesProjectID(t *testing.T) {
+	projectID := "01ARZ3NDEKTSV4RRFFQ69G5FA0"
+	extractSeed := func(t *testing.T, body string) map[string]any {
+		t.Helper()
+		const startTag = `<template id="board-bootstrap">`
+		const endTag = `</template>`
+		start := strings.Index(body, startTag)
+		if start < 0 {
+			t.Fatalf("missing bootstrap template in HTML")
+		}
+		rest := body[start+len(startTag):]
+		end := strings.Index(rest, endTag)
+		if end < 0 {
+			t.Fatalf("unterminated bootstrap template")
+		}
+		var env struct {
+			Data map[string]any `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(html.UnescapeString(rest[:end])), &env); err != nil {
+			t.Fatalf("decode bootstrap seed: %v", err)
+		}
+		return env.Data
+	}
+
+	boardWithProject := boardResultFixture()
+	boardWithProject.ProjectID = projectID
+	handler := NewBoardHTTPHandler(&stubBoardService{board: boardWithProject})
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/search?q=alpha", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /search status = %d, want 200", rec.Code)
+	}
+	seed := extractSeed(t, rec.Body.String())
+	if seed["project_id"] != projectID {
+		t.Fatalf("search bootstrap project_id = %#v, want %q", seed["project_id"], projectID)
+	}
+
+	boardWithoutProject := boardResultFixture()
+	boardWithoutProject.ProjectID = ""
+	handlerNoProject := NewBoardHTTPHandler(&stubBoardService{board: boardWithoutProject})
+	recNoProject := httptest.NewRecorder()
+	handlerNoProject.ServeHTTP(recNoProject, httptest.NewRequest(http.MethodGet, "/search?q=alpha", nil))
+	if recNoProject.Code != http.StatusOK {
+		t.Fatalf("GET /search (no project) status = %d, want 200", recNoProject.Code)
+	}
+	seedNoProject := extractSeed(t, recNoProject.Body.String())
+	if _, exists := seedNoProject["project_id"]; exists {
+		t.Fatalf("search bootstrap unexpectedly included project_id: %#v", seedNoProject["project_id"])
+	}
+}
+
 type stubIssueListBoardService struct {
 	stubBoardService
 	lastInput domain.ListIssuesInput

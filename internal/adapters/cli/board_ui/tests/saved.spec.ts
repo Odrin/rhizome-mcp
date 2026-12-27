@@ -138,3 +138,65 @@ test("rejects unsafe URLs, isolates projects, handles unavailable storage, and f
     await fixture.close();
   }
 });
+
+test("direct /search visit uses canonical bootstrap project_id and ignores stale sessionStorage project ID", async ({
+  binary,
+  browser,
+}) => {
+  const fixture = await BoardFixture.create(binary, "empty");
+  try {
+    await fixture.plan(
+      [
+        { ref: "t1", type: "task", title: "Alpha search scope task", status: "ready", priority: "high" },
+      ],
+      [],
+    );
+
+    const storageKey = `rhizome.board.savedViews.v1.${fixture.projectId}`;
+    const staleProjectId = "01ARZ3NDEKTSV4RRFFQ69G5FA9";
+    const staleKey = `rhizome.board.savedViews.v1.${staleProjectId}`;
+
+    // 1. Direct visit to /search in a brand-new context (no prior visit to /).
+    const ctx1 = await browser.newContext();
+    const page1 = await ctx1.newPage();
+    await page1.goto(`${fixture.url}/search?q=Alpha`);
+    await page1.locator("[data-saved-views-toggle]").click();
+    const panel1 = page1.locator("[data-saved-views]");
+    await panel1.getByLabel("View name").fill("Direct search view");
+    await panel1.locator("[data-save-view-btn]").click();
+    await expect(panel1.locator('[data-saved-view-name="Direct search view"]')).toBeVisible();
+
+    const stored1 = await page1.evaluate((k) => window.localStorage.getItem(k), storageKey);
+    expect(stored1).not.toBeNull();
+    expect(
+      await page1.evaluate(() => window.localStorage.getItem("rhizome.board.savedViews.v1.session-local")),
+    ).toBeNull();
+
+    await page1.goto(`${fixture.url}/`);
+    await page1.locator("[data-saved-views-toggle]").click();
+    await expect(page1.locator('[data-saved-view-name="Direct search view"]')).toBeVisible();
+    await ctx1.close();
+
+    // 2. Direct visit to /search when sessionStorage holds a stale project ID.
+    const ctx2 = await browser.newContext();
+    const page2 = await ctx2.newPage();
+    await page2.addInitScript((staleId) => {
+      window.sessionStorage.setItem("rhizome.board.activeProjectId", staleId);
+    }, staleProjectId);
+    await page2.goto(`${fixture.url}/search?q=Alpha`);
+    await page2.locator("[data-saved-views-toggle]").click();
+    const panel2 = page2.locator("[data-saved-views]");
+    await panel2.getByLabel("View name").fill("Canonical override");
+    await panel2.locator("[data-save-view-btn]").click();
+    await expect(panel2.locator('[data-saved-view-name="Canonical override"]')).toBeVisible();
+
+    expect(await page2.evaluate((k) => window.localStorage.getItem(k), storageKey)).not.toBeNull();
+    expect(await page2.evaluate((k) => window.localStorage.getItem(k), staleKey)).toBeNull();
+    expect(
+      await page2.evaluate(() => window.sessionStorage.getItem("rhizome.board.activeProjectId")),
+    ).toBe(fixture.projectId);
+    await ctx2.close();
+  } finally {
+    await fixture.close();
+  }
+});

@@ -606,9 +606,9 @@ func (c *CLI) buildScopedBoardSnapshot(ctx context.Context, base domain.BoardRes
 		}
 	}
 	scopedBlocked := make([]domain.IssueProjection, 0)
-	for _, iss := range base.BlockedIssues {
-		if _, ok := inScope[iss.ID]; ok {
-			scopedBlocked = append(scopedBlocked, iss)
+	for _, node := range dedupNodes {
+		if node.IsBlocked {
+			scopedBlocked = append(scopedBlocked, node)
 		}
 	}
 	scopedReviews := make([]domain.ReviewRequest, 0)
@@ -622,9 +622,9 @@ func (c *CLI) buildScopedBoardSnapshot(ctx context.Context, base domain.BoardRes
 		}
 	}
 	entryPoints := make([]string, 0)
-	for _, id := range base.PlanningGraph.EntryPoints {
-		if _, ok := inScope[id]; ok {
-			entryPoints = append(entryPoints, id)
+	for _, node := range dedupNodes {
+		if node.IsClaimable && node.Status != domain.StatusDone && node.Status != domain.StatusCancelled {
+			entryPoints = append(entryPoints, node.ID)
 		}
 	}
 	blockingNodes := make([]string, 0)
@@ -665,7 +665,12 @@ func (c *CLI) buildScopedBoardSnapshot(ctx context.Context, base domain.BoardRes
 				BlockingNodeCount: len(blockingNodes),
 			},
 		},
-		Truncation: domain.BoardTruncation{},
+		Truncation: domain.BoardTruncation{
+			BlockedIssues:      truncated,
+			ActiveAttempts:     base.Truncation.ActiveAttempts,
+			ActiveReservations: base.Truncation.ActiveReservations,
+			ReviewRequests:     base.Truncation.ReviewRequests,
+		},
 	}
 
 	scope := boardExportScope{

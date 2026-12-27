@@ -70,5 +70,8 @@ func renderSearchPageAppHTML(result domain.BoardResult, input domain.SearchInput
 		types = []domain.SearchEntityType{}
 	}
 	data := map[string]any{"query": state.Query, "entity_types": types, "include_archived": input.IncludeArchived, "limit": input.Limit, "snippet_length": input.SnippetLength, "cursor": input.Cursor, "state": kind, "message": state.StatusMessage, "results": output["results"], "next_cursor": output["next_cursor"], "has_more": output["has_more"]}
+	if result.ProjectID != "" {
+		data["project_id"] = result.ProjectID
+	}
 	return renderBoardAppShell("search", data, nil, view, view.Title, view.Style, "/api/board", "/search", etag)
 }
