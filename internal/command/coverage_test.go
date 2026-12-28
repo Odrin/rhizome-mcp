@@ -341,11 +341,19 @@ func TestRunBoardServeStartsLoopbackServerAndStopsOnCancel(t *testing.T) {
 		t.Fatalf("listener URL = %q, want loopback URL", listenerURL)
 	}
 
-	resp, err := http.Get(listenerURL)
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := client.Get(listenerURL)
 	if err != nil {
 		t.Fatalf("GET %s: %v", listenerURL, err)
 	}
-	defer resp.Body.Close()
+	_, copyErr := io.Copy(io.Discard, resp.Body)
+	closeErr := resp.Body.Close()
+	if copyErr != nil {
+		t.Fatalf("read %s body: %v", listenerURL, copyErr)
+	}
+	if closeErr != nil {
+		t.Fatalf("close %s body: %v", listenerURL, closeErr)
+	}
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET %s status = %d, want %d", listenerURL, resp.StatusCode, http.StatusOK)
 	}
