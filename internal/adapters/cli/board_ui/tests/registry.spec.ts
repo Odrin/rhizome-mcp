@@ -125,6 +125,18 @@ test("status counts open filtered issue registry including done/cancelled with d
     await expect(
       app.locator(`[data-display-id="${depTarget.display_id}"] .meta-chip.blocked`),
     ).toHaveCount(1);
+
+    // Registry rows expose compact Copy ID + safe prompt actions without per-row fetches.
+    const readyRow = app.locator('[data-display-id="ISSUE-1"]');
+    await expect(readyRow.getByRole("button", { name: "Copy ID ISSUE-1" })).toBeVisible();
+    await expect(readyRow.getByRole("button", { name: "Copy implementation prompt" })).toBeVisible();
+    const doneRow = app.locator('[data-display-id="ISSUE-2"]');
+    await expect(doneRow.getByRole("button", { name: "Copy ID ISSUE-2" })).toBeVisible();
+    await expect(doneRow.getByRole("button", { name: "Copy context prompt" })).toBeVisible();
+    await app.getByLabel("Include archived").check();
+    const archivedRow = app.locator('[data-display-id="ISSUE-4"]');
+    await expect(archivedRow.getByRole("button", { name: "Copy ID ISSUE-4" })).toBeVisible();
+    await expect(archivedRow.locator("[data-prompt-control]")).toHaveCount(0);
   } finally {
     await fixture.close();
   }

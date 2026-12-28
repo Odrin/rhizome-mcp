@@ -15,18 +15,26 @@ import {
   type IssueListSort,
 } from "../api/issues";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
+import {
+  selectRegistryIssuePromptActions,
+  type RegistryIssuePromptSelection,
+} from "../prompts/selectPromptActions";
+import CopyButton from "../components/CopyButton.vue";
+import CopyPromptButton from "../components/CopyPromptButton.vue";
 import EmptyState from "../components/EmptyState.vue";
 import IssueLink from "../components/IssueLink.vue";
 import StatusLabel from "../components/StatusLabel.vue";
 
 const props = withDefaults(
   defineProps<{
+    projectId?: string;
     status: LiveResourceStatus;
     lastSuccess: Date | null;
     boardRevision?: string;
     dataGeneratedAt?: string;
   }>(),
   {
+    projectId: undefined,
     boardRevision: "",
     dataGeneratedAt: "",
   },
@@ -75,6 +83,24 @@ const countSummary = computed(() => {
     ? `Showing ${items.value.length}+ ${noun}`
     : `Showing ${items.value.length} ${noun}`;
 });
+
+const promptsById = computed(() => {
+  const map = new Map<string, RegistryIssuePromptSelection>();
+  for (const item of items.value) {
+    map.set(
+      item.id,
+      selectRegistryIssuePromptActions(props.projectId, item, props.status),
+    );
+  }
+  return map;
+});
+
+function promptFor(item: IssueListItemDTO): RegistryIssuePromptSelection {
+  return (
+    promptsById.value.get(item.id) ??
+    selectRegistryIssuePromptActions(props.projectId, item, props.status)
+  );
+}
 
 const selectedStatus = computed(() =>
   filters.value.effectiveStatuses.length === 1
@@ -534,8 +560,27 @@ onUnmounted(() => {
               :data-display-id="item.display_id"
             >
               <div class="registry-row-main">
-                <IssueLink :display-id="item.display_id" :id="item.id" />
-                <span class="registry-title">{{ item.title }}</span>
+                <div class="registry-row-title-wrap">
+                  <IssueLink :display-id="item.display_id" :id="item.id" />
+                  <span class="registry-title">{{ item.title }}</span>
+                </div>
+                <div class="registry-row-actions">
+                  <CopyButton
+                    v-if="promptFor(item).copyIssueId"
+                    compact
+                    :text="promptFor(item).copyIssueId!"
+                    :label="`Copy ID ${promptFor(item).copyIssueId}`"
+                    :target-key="item.id"
+                  />
+                  <CopyPromptButton
+                    v-if="
+                      promptFor(item).descriptors.length > 0 ||
+                      (promptFor(item).unavailableReason && !item.archived_at)
+                    "
+                    :descriptors="promptFor(item).descriptors"
+                    :disabled-reason="promptFor(item).unavailableReason ?? undefined"
+                  />
+                </div>
               </div>
               <div class="registry-row-meta">
                 <StatusLabel :status="item.effective_status" />
@@ -769,12 +814,28 @@ onUnmounted(() => {
 .registry-row-main {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: var(--s2);
   min-width: 0;
 }
-.registry-row-main :deep(a) {
+.registry-row-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s2);
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.registry-row-title-wrap :deep(a) {
   font: var(--code);
+}
+.registry-row-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1);
+  margin-left: auto;
+  max-width: 100%;
 }
 .registry-title {
   color: var(--ink);
@@ -837,6 +898,9 @@ onUnmounted(() => {
 @media (max-width: 640px) {
   .filter-labels {
     grid-column: 1 / -1;
+  }
+  .registry-row-actions {
+    margin-left: 0;
   }
   .registry-updated {
     margin-left: 0;

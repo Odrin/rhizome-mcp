@@ -27,25 +27,55 @@ test("seeded overview separates blocked status from blocked rows, groups attempt
     await expect(app.locator('[data-status="blocked"] .status-count-value')).toHaveText("1");
     await expect(app.locator(".attempt-row")).toHaveCount(2);
 
-    // No per-row fetches; only /api/board!
-    expect(apiRequests.every((p) => p === "/api/board")).toBe(true);
+    // No per-row fetches; only /api/board and eager /api/changes badge check!
+    expect(apiRequests.every((p) => p === "/api/board" || p === "/api/changes")).toBe(true);
     expect(sseRequests).toHaveLength(1);
+
+    // Entry points sit immediately below Active attempts, above Blocked issues and Review requests.
+    const panelOrder = await app.locator(".overview-stack > *").evaluateAll((els) =>
+      els.map((el) => {
+        if (el.hasAttribute("data-entry-points-panel")) return "entry-points";
+        if (el.hasAttribute("data-resource-lookup-details")) return "resource-lookup";
+        return el.querySelector("h2")?.textContent?.trim() ?? "";
+      }),
+    );
+    const attemptsIdx = panelOrder.findIndex((label) => label.startsWith("Active attempts"));
+    const entryIdx = panelOrder.indexOf("entry-points");
+    const blockedIdx = panelOrder.findIndex((label) => label.startsWith("Blocked issues"));
+    const reviewsIdx = panelOrder.findIndex((label) => label.startsWith("Review requests"));
+    expect(attemptsIdx).toBeGreaterThanOrEqual(0);
+    expect(entryIdx).toBe(attemptsIdx + 1);
+    expect(blockedIdx).toBeGreaterThan(entryIdx);
+    expect(reviewsIdx).toBeGreaterThan(entryIdx);
+
+    // Header project identity fallback shows short project_id when project_name is unset.
+    await expect(app.locator("[data-project-identity]")).toHaveText(
+      fixture.projectId.slice(0, 8),
+    );
+    await expect(page).toHaveTitle("Overview — Rhizome");
 
     // Expand ISSUE-2 disclosure and verify grouped reservation path.
     await app.getByRole("button", { name: "Expand ISSUE-2" }).click();
     await expect(app.locator(".res-path")).toContainText("internal/payments");
 
-    // Hash toggle to #graph keeps single /api/events SSE stream mounted.
+    // Hash toggle to #graph keeps single /api/events SSE stream mounted and updates title.
     await app.getByRole("link", { name: "Graph", exact: true }).click();
     await expect(
       app.getByRole("heading", { name: "Planning graph", exact: true }),
     ).toBeVisible();
+    await expect(page).toHaveTitle("Graph — Rhizome");
     await expect(app.locator(".graph-node-row")).toHaveCount(6);
     expect(sseRequests).toHaveLength(1);
 
+    // Hash toggle to #issues updates title too.
+    await app.getByRole("link", { name: "Issues", exact: true }).click();
+    await expect(page).toHaveTitle("Issues — Rhizome");
+
     // Pure hash change back to Overview (note: BoardShell's href="/" triggers a document reload).
     await page.goBack();
+    await page.goBack();
     await expect(app.getByRole("heading", { name: "Status board" })).toBeVisible();
+    await expect(page).toHaveTitle("Overview — Rhizome");
     expect(sseRequests).toHaveLength(1);
 
     const duplicateIds = await page.evaluate(() => {
@@ -53,6 +83,85 @@ test("seeded overview separates blocked status from blocked rows, groups attempt
       return ids.length - new Set(ids).size;
     });
     expect(duplicateIds).toBe(0);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("header displays project_name and syncs document.title across all views with overflow protection", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "seeded");
+  const app = page.locator("#board-app");
+  const longName = "Rhizome Extremely Long Workspace Name For Truncation Check";
+  try {
+    await page.route("**/api/board", async (route) => {
+      if (route.request().resourceType() !== "fetch") {
+        await route.continue();
+        return;
+      }
+      const headers = { ...route.request().headers() };
+      delete headers["if-none-match"];
+      const resp = await route.fetch({ headers });
+      if (resp.status() !== 200) {
+        await route.fulfill({ response: resp });
+        return;
+      }
+      const body = await resp.json();
+      body.project_name = longName;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json; charset=utf-8",
+        headers: { ETag: '"synthetic-project-name"', "cache-control": "no-store" },
+        body: JSON.stringify(body),
+      });
+    });
+    await page.route("**/api/issues/ISSUE-2", async (route) => {
+      if (route.request().resourceType() !== "fetch") {
+        await route.continue();
+        return;
+      }
+      const headers = { ...route.request().headers() };
+      delete headers["if-none-match"];
+      const resp = await route.fetch({ headers });
+      if (resp.status() !== 200) {
+        await route.fulfill({ response: resp });
+        return;
+      }
+      const body = await resp.json();
+      body.project_name = longName;
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json; charset=utf-8",
+        headers: { ETag: '"synthetic-issue-project-name"', "cache-control": "no-store" },
+        body: JSON.stringify(body),
+      });
+    });
+
+    await page.goto(fixture.url);
+    await expect(app.locator(".connection")).toHaveText("Live");
+    const identity = app.locator("[data-project-identity]");
+    await expect(identity).toHaveText(longName);
+    await expect(identity).toHaveAttribute("title", `${longName} (${fixture.projectId})`);
+    await expect(page).toHaveTitle(`${longName} · Overview — Rhizome`);
+
+    await app.getByRole("link", { name: "Issues", exact: true }).click();
+    await expect(page).toHaveTitle(`${longName} · Issues — Rhizome`);
+
+    await app.getByRole("link", { name: "Graph", exact: true }).click();
+    await expect(page).toHaveTitle(`${longName} · Graph — Rhizome`);
+
+    await page.goto(`${fixture.url}/issues/ISSUE-2`);
+    await expect(app.locator(".connection")).toHaveText("Live");
+    await expect(page).toHaveTitle(`ISSUE-2 · ${longName} — Rhizome`);
+
+    await page.setViewportSize({ width: 320, height: 900 });
+    await page.goto(fixture.url);
+    await expect(identity).toHaveText(longName);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+    ).toBe(true);
   } finally {
     await fixture.close();
   }

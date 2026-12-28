@@ -14,6 +14,7 @@ const props = withDefaults(
     lastSuccess?: string;
     initialHash?: string;
     projectId?: string;
+    projectName?: string;
     boardRevision?: string;
     issueDisplayById?: ReadonlyMap<string, string>;
     changesEnabled?: boolean;
@@ -23,6 +24,17 @@ const props = withDefaults(
   },
 );
 const showProjectTools = computed(() => Boolean(props.projectId?.trim()));
+const trimmedProjectName = computed(() => props.projectName?.trim() || "");
+const trimmedProjectId = computed(() => props.projectId?.trim() || "");
+const shortProjectId = computed(() =>
+  trimmedProjectId.value ? trimmedProjectId.value.slice(0, 8) : "",
+);
+const projectTooltip = computed(() => {
+  if (trimmedProjectName.value && trimmedProjectId.value) {
+    return `${trimmedProjectName.value} (${trimmedProjectId.value})`;
+  }
+  return trimmedProjectName.value || trimmedProjectId.value || undefined;
+});
 const changesOpen = ref(false);
 const changesMounted = ref(false);
 const savedViewsOpen = ref(false);
@@ -66,29 +78,43 @@ const active = computed(() =>
   <div class="rhizome-board">
     <header class="board-header">
       <div class="board-wrap board-header-inner">
-        <a href="/" class="board-logo"
-          ><svg
-            width="32"
-            height="34"
-            viewBox="0 0 32 34"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2.4"
-            stroke-linecap="round"
-            aria-hidden="true"
+        <div class="board-brand">
+          <a href="/" class="board-logo"
+            ><svg
+              width="32"
+              height="34"
+              viewBox="0 0 32 34"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.4"
+              stroke-linecap="round"
+              aria-hidden="true"
+            >
+              <path
+                d="M16 7v8m-11-5 8 7m14-7-8 7M16 22v9m-2-10-9 7m13-7 9 7M13 15H3m16 0h10"
+              />
+              <circle cx="16" cy="18" r="4" fill="var(--panel)" />
+              <g stroke="var(--accent)">
+                <circle cx="16" cy="4" r="2.6" />
+                <circle cx="4" cy="8" r="2.5" />
+                <circle cx="28" cy="8" r="2.5" />
+              </g>
+            </svg>
+            Rhizome</a
+          ><span
+            v-if="trimmedProjectName"
+            class="board-project-name"
+            :title="projectTooltip"
+            data-project-identity
+            >{{ trimmedProjectName }}</span
+          ><span
+            v-else-if="shortProjectId"
+            class="board-project-id"
+            :title="projectTooltip"
+            data-project-identity
+            >{{ shortProjectId }}</span
           >
-            <path
-              d="M16 7v8m-11-5 8 7m14-7-8 7M16 22v9m-2-10-9 7m13-7 9 7M13 15H3m16 0h10"
-            />
-            <circle cx="16" cy="18" r="4" fill="var(--panel)" />
-            <g stroke="var(--accent)">
-              <circle cx="16" cy="4" r="2.6" />
-              <circle cx="4" cy="8" r="2.5" />
-              <circle cx="28" cy="8" r="2.5" />
-            </g>
-          </svg>
-          Rhizome</a
-        >
+        </div>
         <nav aria-label="Main navigation">
           <a href="/" :aria-current="active === 'overview' ? 'page' : undefined"
             ><svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -187,13 +213,56 @@ const active = computed(() =>
 </template>
 
 <style scoped>
+.board-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+}
+.board-brand .board-logo {
+  flex: none;
+}
+.board-project-name {
+  min-width: 0;
+  max-width: 24ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-left: 1px solid var(--line);
+  color: var(--muted);
+  font: var(--small);
+  font-weight: 500;
+}
+.board-project-id {
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--subtle);
+  color: var(--muted);
+  font: var(--code);
+  font-size: 11px;
+  white-space: nowrap;
+}
 .board-actions {
   max-width: 100%;
   min-width: 0;
 }
 @media (max-width: 720px) {
+  .board-project-name {
+    max-width: 14ch;
+  }
   .board-actions {
     gap: var(--s2);
+  }
+}
+@media (max-width: 380px) {
+  .board-project-name {
+    max-width: 10ch;
+    padding-left: 6px;
   }
 }
 .changes-toggle-btn {

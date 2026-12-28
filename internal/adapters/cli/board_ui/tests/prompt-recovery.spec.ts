@@ -155,6 +155,16 @@ test("served overview blocker rows and detail expose read-only blocker and gate 
     await page.goto(fixture.url);
     await expect(app.locator(".connection")).toHaveText("Live");
 
+    // Active attempt row for ISSUE-5 shows checkpoint count and read-only Copy gate analysis prompt.
+    const attempt5 = app.locator(".attempt-row").filter({ hasText: "ISSUE-5" });
+    await expect(attempt5.locator("[data-checkpoint-progress]")).toContainText("0 checkpoints");
+    const attemptGateBtn = attempt5.getByRole("button", { name: "Copy gate analysis prompt" });
+    await expect(attemptGateBtn).toBeVisible();
+    await attemptGateBtn.click();
+    const attemptGateCopied: string = await page.evaluate(() => (window as any).__writes.at(-1));
+    expect(attemptGateCopied).toContain("`analysis_mode`: `gates`");
+    expect(attemptGateCopied).toContain("grants no takeover");
+
     // Overview BlockerRows expose Copy analysis prompt without per-row /api/issues fetches.
     const blockerButtons = app.locator(".blocker-row").getByRole("button", { name: "Copy analysis prompt" });
     await expect(blockerButtons).toHaveCount(3);
@@ -168,7 +178,7 @@ test("served overview blocker rows and detail expose read-only blocker and gate 
     expect(
       requests
         .filter((r) => r.path.startsWith("/api/"))
-        .every((r) => r.path === "/api/board" || r.path === "/api/events"),
+        .every((r) => r.path === "/api/board" || r.path === "/api/events" || r.path === "/api/changes"),
     ).toBe(true);
 
     // Active task with unmet gate shows Copy gate analysis prompt (no resume/takeover).

@@ -54,6 +54,8 @@ export const attemptFixtures: Record<string, AttemptFixtureData> = {
       session_label: "agent-alpha",
       started_at: "2026-12-24T09:00:00Z",
       lease_expires_at: "2026-12-24T09:30:00Z",
+      checkpoint_count: 3,
+      last_checkpoint_at: "2026-12-24T09:13:00Z",
     },
     gate: {
       attempt_id: "01ATT00000000000000000001",
@@ -115,6 +117,8 @@ export const attemptFixtures: Record<string, AttemptFixtureData> = {
       session_label: "reviewer-1",
       started_at: "2026-12-24T09:10:00Z",
       lease_expires_at: "2026-12-24T09:40:00Z",
+      checkpoint_count: 1,
+      last_checkpoint_at: "2026-12-24T09:14:00Z",
     },
     gate: null,
     reservations: [],
@@ -229,6 +233,8 @@ export const reviewFixtures: Record<string, ReviewItem> = {
   },
 };
 
+export const PLAYGROUND_PROJECT_ID = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+
 export function makeOverviewListFixture(truncated: boolean): BoardDTO {
   const attempts: AttemptItem[] = Array.from({ length: 100 }, (_, i) => ({
     attempt_id: `01ATT-${String(i + 1).padStart(3, "0")}`,
@@ -240,8 +246,12 @@ export function makeOverviewListFixture(truncated: boolean): BoardDTO {
     session_label: i % 2 === 0 ? "agent-alpha" : null,
     started_at: "2026-12-24T09:00:00Z",
     lease_expires_at: "2026-12-24T09:30:00Z",
+    checkpoint_count: i % 3 === 0 ? 2 : 0,
+    ...(i % 3 === 0 ? { last_checkpoint_at: "2026-12-24T09:13:00Z" } : {}),
   }));
   return {
+    project_id: PLAYGROUND_PROJECT_ID,
+    project_name: "Playground Demo",
     generated_at: "2026-12-24T09:15:00Z",
     status_counts: [{ effective_status: "in_progress", count: truncated ? 101 : 100 }],
     active_attempts: attempts,

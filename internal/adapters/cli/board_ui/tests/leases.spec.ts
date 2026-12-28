@@ -48,8 +48,13 @@ test("sorts active attempts by expiry, calibrates skew, warns at 2m, coalesces z
         const issue6Expiry = new Date(baseMs + 600_000).toISOString();
         // Deliberately send ISSUE-6 first so UI must sort by expiry.
         body.active_attempts = [
-          { ...issue6, lease_expires_at: issue6Expiry },
-          { ...issue2, lease_expires_at: issue2Expiry },
+          { ...issue6, lease_expires_at: issue6Expiry, checkpoint_count: 0 },
+          {
+            ...issue2,
+            lease_expires_at: issue2Expiry,
+            checkpoint_count: 2,
+            last_checkpoint_at: new Date(baseMs - 120_000).toISOString(),
+          },
         ];
         await route.fulfill({
           status: 200,
@@ -100,6 +105,12 @@ test("sorts active attempts by expiry, calibrates skew, warns at 2m, coalesces z
     // Normal state (> 2m) with calibrated time remaining despite +5m client skew.
     const firstRow = rows.nth(0);
     await expect(firstRow).toHaveAttribute("data-lease-state", "normal");
+    await expect(firstRow.locator("[data-checkpoint-progress]")).toContainText(
+      "2 checkpoints · last 2m ago",
+    );
+    await expect(rows.nth(1).locator("[data-checkpoint-progress]")).toContainText(
+      "0 checkpoints",
+    );
     await expect(firstRow.locator(".attempt-lease time")).toHaveText("2m 30s");
     await expect(firstRow.locator(".attempt-lease time")).toHaveAttribute(
       "title",

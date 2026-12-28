@@ -349,12 +349,32 @@ func newBoardServedPageViewModel(result domain.BoardResult, state servedBoardSea
 	return newBoardServedPageViewModelWithETag(result, state, "")
 }
 
+func boardPageTitle(projectName *string, view string) string {
+	if projectName != nil {
+		if name := strings.TrimSpace(*projectName); name != "" {
+			return name + " · " + view + " — Rhizome"
+		}
+	}
+	return view + " — Rhizome"
+}
+
+func issuePageTitle(identifier string, projectName *string) string {
+	if projectName != nil {
+		if name := strings.TrimSpace(*projectName); name != "" {
+			return identifier + " · " + name + " — Rhizome"
+		}
+	}
+	return identifier + " — Rhizome"
+}
+
 func newBoardServedPageViewModelWithETag(result domain.BoardResult, state servedBoardSearchState, etag string) boardServedPageViewModel {
 	if etag == "" {
 		etag = semanticBoardETag(result)
 	}
+	common := newBoardCommonViewModel(result, true)
+	common.Title = boardPageTitle(result.ProjectName, "Overview")
 	vm := boardServedPageViewModel{
-		boardCommonViewModel: newBoardCommonViewModel(result, true),
+		boardCommonViewModel: common,
 		BoardETag:            etag,
 		SearchQuery:          state.Query,
 		SelectedEntityType:   state.EntityType,
@@ -394,7 +414,7 @@ func newIssueDetailPageViewModel(detail domain.IssueDetail) issueDetailPageViewM
 		identifier = detail.Issue.ID
 	}
 	vm := issueDetailPageViewModel{
-		Title:              "Rhizome issue detail",
+		Title:              issuePageTitle(identifier, detail.ProjectName),
 		Identifier:         identifier,
 		BoardEndpoint:      "/api/issues/" + identifier,
 		BoardRoute:         "/issues/" + identifier,

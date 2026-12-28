@@ -35,6 +35,8 @@ interface SessionGroup {
   nextExpiryMs: number;
   nextExpiryUTC: string;
   nextExpiryEval: LeaseEvaluation;
+  totalCheckpoints: number;
+  lastCheckpointUTC: string | null;
 }
 
 const props = defineProps<{
@@ -139,11 +141,25 @@ const groups = computed<SessionGroup[]>(() => {
 
     let nextExpiryIso: string | null = null;
     let nextExpiryMs = Number.POSITIVE_INFINITY;
+    let totalCheckpoints = 0;
+    let latestCheckpointMs = Number.NEGATIVE_INFINITY;
+    let latestCheckpointIso: string | null = null;
     for (const attempt of sortedAttempts) {
       const ms = Date.parse(attempt.lease_expires_at);
       if (Number.isFinite(ms) && ms < nextExpiryMs) {
         nextExpiryMs = ms;
         nextExpiryIso = attempt.lease_expires_at;
+      }
+      const rawCp = attempt.checkpoint_count;
+      if (typeof rawCp === "number" && Number.isSafeInteger(rawCp) && rawCp > 0) {
+        totalCheckpoints += rawCp;
+      }
+      if (typeof attempt.last_checkpoint_at === "string" && attempt.last_checkpoint_at.trim()) {
+        const cpMs = Date.parse(attempt.last_checkpoint_at);
+        if (Number.isFinite(cpMs) && cpMs > latestCheckpointMs) {
+          latestCheckpointMs = cpMs;
+          latestCheckpointIso = attempt.last_checkpoint_at.trim();
+        }
       }
     }
 
@@ -162,6 +178,8 @@ const groups = computed<SessionGroup[]>(() => {
       nextExpiryMs,
       nextExpiryUTC: nextExpiryIso ? formatUTC(nextExpiryIso) : "Unavailable",
       nextExpiryEval,
+      totalCheckpoints,
+      lastCheckpointUTC: latestCheckpointIso ? formatUTC(latestCheckpointIso) : null,
     });
   }
 
@@ -197,6 +215,18 @@ const groups = computed<SessionGroup[]>(() => {
             <span class="session-count">
               {{ group.attempts.length }}
               {{ group.attempts.length === 1 ? "attempt" : "attempts" }}
+            </span>
+            <span
+              class="session-count"
+              data-session-checkpoints
+              :title="
+                group.totalCheckpoints > 0 && group.lastCheckpointUTC
+                  ? `Last checkpoint ${group.lastCheckpointUTC}`
+                  : undefined
+              "
+            >
+              {{ group.totalCheckpoints }}
+              {{ group.totalCheckpoints === 1 ? "checkpoint" : "checkpoints" }}
             </span>
           </div>
           <div class="session-id-row">

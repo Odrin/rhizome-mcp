@@ -189,6 +189,13 @@ test("served overview and issue detail expose exact implementation/review prompt
     await page.goto(fixture.url);
     await expect(app.locator(".connection")).toHaveText("Live");
 
+    // EntryPoints row for ready ISSUE-1 exposes exact implementation prompt + Copy ID directly on Overview.
+    const ep1 = app.locator(`[data-entry-points-panel] [data-entry-id="${data.i1Id}"]`);
+    await ep1.getByRole("button", { name: "Copy ID ISSUE-1" }).click();
+    expect(await page.evaluate(() => (window as any).__writes.at(-1))).toBe("ISSUE-1");
+    await ep1.getByRole("button", { name: "Copy implementation prompt" }).click();
+    expect(await page.evaluate(() => (window as any).__writes.at(-1))).toBe(wantImpl1);
+
     const row5 = app.locator(`[data-review-id="${data.r5Id}"]`);
     const copyBtn5 = row5.getByRole("button", { name: "Copy review prompt" });
     await copyBtn5.focus();
@@ -214,7 +221,7 @@ test("served overview and issue detail expose exact implementation/review prompt
     expect(
       requests
         .filter((r) => r.path.startsWith("/api/"))
-        .every((r) => r.path === "/api/board" || r.path === "/api/events"),
+        .every((r) => r.path === "/api/board" || r.path === "/api/events" || r.path === "/api/changes"),
     ).toBe(true);
 
     // Clicking ISSUE-5 link navigates to detail and renders byte-identical review prompt text.

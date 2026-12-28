@@ -575,7 +575,7 @@ func TestRenderIssueDetailHTMLCoverage(t *testing.T) {
 		if err != nil {
 			t.Fatalf("renderIssueDetailHTML: %v", err)
 		}
-		for _, want := range []string{"ISSUE-301", "Not archived.", "No labels assigned.", "No description provided.", "No acceptance criteria provided.", "No blocked reason provided.", "No activity recorded yet.", "No current or historical reservations.", "Rhizome issue detail"} {
+		for _, want := range []string{"ISSUE-301", "Not archived.", "No labels assigned.", "No description provided.", "No acceptance criteria provided.", "No blocked reason provided.", "No activity recorded yet.", "No current or historical reservations.", "ISSUE-301 — Rhizome"} {
 			if !strings.Contains(html, want) {
 				t.Fatalf("sparse detail missing %q:\n%s", want, html)
 			}

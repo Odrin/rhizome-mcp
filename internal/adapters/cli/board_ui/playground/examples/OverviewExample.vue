@@ -10,9 +10,12 @@ import {
   attemptFixtures,
   blockerFixtures,
   makeOverviewListFixture,
+  PLAYGROUND_PROJECT_ID,
   reviewFixtures,
   statusCountsFixtures,
 } from "../fixtures/overview";
+import { buildPrompt } from "../../src/prompts/buildPrompt";
+import type { PromptDescriptor } from "../../src/prompts/types";
 
 defineProps<{
   section:
@@ -25,6 +28,18 @@ defineProps<{
 }>();
 
 const expanded = ref(false);
+
+function sampleGatePrompt(variant: string): PromptDescriptor | null {
+  const fixture = attemptFixtures[variant] ?? attemptFixtures.active!;
+  if (!fixture.gate?.unmet?.length) return null;
+  return buildPrompt({
+    kind: "analysis",
+    mode: "gates",
+    projectId: PLAYGROUND_PROJECT_ID,
+    issueId: "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+    displayId: fixture.attempt.issue_display_id,
+  });
+}
 </script>
 
 <template>
@@ -40,6 +55,8 @@ const expanded = ref(false);
         :attempt="(attemptFixtures[variant] ?? attemptFixtures.active!).attempt"
         :gate="(attemptFixtures[variant] ?? attemptFixtures.active!).gate"
         :reservations="(attemptFixtures[variant] ?? attemptFixtures.active!).reservations"
+        snapshot-at="2026-12-24T09:15:00Z"
+        :gate-prompt-action="sampleGatePrompt(variant)"
         :expanded="expanded"
         @toggle="expanded = !expanded"
       />

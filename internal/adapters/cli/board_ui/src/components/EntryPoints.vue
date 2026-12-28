@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
 import type { BoardDTO } from "../api/decoders";
+import type { LiveResourceStatus } from "../composables/useLiveResource";
+import {
+  selectEntryPointPromptActions,
+  type EntryPointPromptSelection,
+} from "../prompts/selectPromptActions";
+import CopyButton from "./CopyButton.vue";
+import CopyPromptButton from "./CopyPromptButton.vue";
 import EmptyState from "./EmptyState.vue";
 import IssueLink from "./IssueLink.vue";
 
@@ -13,6 +20,8 @@ interface EntryPointItem {
   title: string | null;
   priority: EntryPriority;
   workKind: EntryWorkKind;
+  effectiveStatus: string | null;
+  issueType: string | null;
   sequenceNo: number;
   missingMetadata: boolean;
 }
@@ -48,8 +57,11 @@ const WORK_KIND_LABEL: Record<EntryWorkKind, string> = {
 };
 
 const props = defineProps<{
-  graph: BoardDTO["planning_graph"];
+  board: BoardDTO;
+  status: LiveResourceStatus;
 }>();
+
+const graph = computed(() => props.board.planning_graph);
 
 const expandedGroups = ref<Record<string, boolean>>({});
 
@@ -80,14 +92,14 @@ const derived = computed(() => {
     string,
     BoardDTO["planning_graph"]["nodes"][number]
   >();
-  for (const node of props.graph.nodes) {
+  for (const node of graph.value.nodes) {
     const id = typeof node.id === "string" ? node.id.trim() : "";
     if (id) nodeById.set(id, node);
   }
 
   const seen = new Set<string>();
   const items: EntryPointItem[] = [];
-  for (const rawId of props.graph.entry_points) {
+  for (const rawId of graph.value.entry_points) {
     const id = typeof rawId === "string" ? rawId.trim() : "";
     if (!id || seen.has(id)) continue;
     seen.add(id);
@@ -100,6 +112,8 @@ const derived = computed(() => {
         title: null,
         priority: "unknown",
         workKind: "unknown",
+        effectiveStatus: null,
+        issueType: null,
         sequenceNo: Number.POSITIVE_INFINITY,
         missingMetadata: true,
       });
@@ -114,6 +128,14 @@ const derived = computed(() => {
       typeof node.title === "string" && node.title.trim()
         ? node.title.trim()
         : null;
+    const effectiveStatus =
+      typeof (node.effective_status ?? node.status) === "string"
+        ? String(node.effective_status ?? node.status).trim().toLowerCase()
+        : null;
+    const issueType =
+      typeof node.type === "string" && node.type.trim()
+        ? node.type.trim().toLowerCase()
+        : null;
     const sequenceNo =
       typeof node.sequence_no === "number" && Number.isFinite(node.sequence_no)
         ? node.sequence_no
@@ -125,6 +147,8 @@ const derived = computed(() => {
       title,
       priority: normalizePriority(node.priority),
       workKind: normalizeWorkKind(node.effective_status ?? node.status),
+      effectiveStatus,
+      issueType,
       sequenceNo,
       missingMetadata: false,
     });
@@ -160,7 +184,7 @@ const derived = computed(() => {
     });
   }
 
-  const rawTotal = Number(props.graph.summary?.entry_point_count ?? 0);
+  const rawTotal = Number(graph.value.summary?.entry_point_count ?? 0);
   const totalCount = Number.isFinite(rawTotal)
     ? Math.max(0, Math.floor(rawTotal))
     : 0;
@@ -184,6 +208,26 @@ function visibleGroupItems(group: EntryGroup): EntryPointItem[] {
 
 function toggleGroup(key: string) {
   expandedGroups.value[key] = !expandedGroups.value[key];
+}
+
+const promptsById = computed(() => {
+  const map = new Map<string, EntryPointPromptSelection>();
+  for (const group of derived.value.groups) {
+    for (const item of group.items) {
+      map.set(
+        item.id,
+        selectEntryPointPromptActions(props.board, item, props.status),
+      );
+    }
+  }
+  return map;
+});
+
+function promptFor(item: EntryPointItem): EntryPointPromptSelection {
+  return (
+    promptsById.value.get(item.id) ??
+    selectEntryPointPromptActions(props.board, item, props.status)
+  );
 }
 </script>
 
@@ -232,13 +276,32 @@ function toggleGroup(key: string) {
                   {{ item.title ?? "Metadata outside retained graph snapshot" }}
                 </span>
               </div>
-              <div class="ep-badges">
-                <span class="ep-badge" :class="`priority-${item.priority}`">
-                  {{ PRIORITY_LABEL[item.priority] }}
-                </span>
-                <span class="ep-badge" :class="`kind-${item.workKind}`">
-                  {{ WORK_KIND_LABEL[item.workKind] }}
-                </span>
+              <div class="ep-side">
+                <div class="ep-badges">
+                  <span class="ep-badge" :class="`priority-${item.priority}`">
+                    {{ PRIORITY_LABEL[item.priority] }}
+                  </span>
+                  <span class="ep-badge" :class="`kind-${item.workKind}`">
+                    {{ WORK_KIND_LABEL[item.workKind] }}
+                  </span>
+                </div>
+                <div class="ep-actions">
+                  <CopyButton
+                    v-if="promptFor(item).copyIssueId"
+                    compact
+                    :text="promptFor(item).copyIssueId!"
+                    :label="`Copy ID ${promptFor(item).copyIssueId}`"
+                    :target-key="item.id"
+                  />
+                  <CopyPromptButton
+                    v-if="
+                      promptFor(item).descriptors.length > 0 ||
+                      promptFor(item).unavailableReason
+                    "
+                    :descriptors="promptFor(item).descriptors"
+                    :disabled-reason="promptFor(item).unavailableReason ?? undefined"
+                  />
+                </div>
               </div>
             </li>
           </ul>
@@ -355,11 +418,26 @@ function toggleGroup(key: string) {
   color: var(--muted);
   font-weight: 400;
 }
+.ep-side {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--s2);
+  min-width: 0;
+}
 .ep-badges {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--s1);
+}
+.ep-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1);
+  max-width: 100%;
 }
 .ep-badge {
   font: var(--small);
@@ -419,6 +497,7 @@ function toggleGroup(key: string) {
   .ep-row {
     grid-template-columns: minmax(0, 1fr);
   }
+  .ep-side,
   .ep-badges {
     justify-content: flex-start;
   }

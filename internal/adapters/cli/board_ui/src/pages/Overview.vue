@@ -5,8 +5,10 @@ import type { LiveResourceStatus } from "../composables/useLiveResource";
 import { useLeaseClock } from "../composables/useLeaseClock";
 import { normalizeBoardGraph, selectPreviewGraph } from "../graph/layout";
 import {
+  selectActiveAttemptGatePromptAction,
   selectOverviewBlockerPromptAction,
   selectOverviewReviewPromptAction,
+  type ActiveAttemptGatePromptSelection,
   type OverviewBlockerPromptSelection,
   type OverviewReviewPromptSelection,
 } from "../prompts/selectPromptActions";
@@ -56,8 +58,25 @@ const attemptsView = ref<"attempt" | "session">("attempt");
 const reviewsSort = ref<"oldest" | "newest">("oldest");
 const expandedAttempts = ref<Record<string, boolean>>({});
 const expandedReviews = ref<Record<string, boolean>>({});
+const resourceLookupOpen = ref(props.data.active_reservations.length > 0);
 const focusedAttemptId = ref<string | null>(null);
 const focusedReviewId = ref<string | null>(null);
+
+watch(
+  () => props.data.active_reservations.length,
+  (nextLen, prevLen) => {
+    if (prevLen === 0 && nextLen > 0) {
+      resourceLookupOpen.value = true;
+    }
+  },
+);
+
+function onResourceLookupToggle(event: Event): void {
+  const target = event.target as HTMLDetailsElement | null;
+  if (target) {
+    resourceLookupOpen.value = target.open;
+  }
+}
 
 const attemptsHeading = ref<HTMLElement | null>(null);
 const reviewsHeading = ref<HTMLElement | null>(null);
@@ -234,6 +253,23 @@ const reviewPromptsById = computed(() => {
   return map;
 });
 
+const attemptGatePromptsById = computed(() => {
+  const map = new Map<string, ActiveAttemptGatePromptSelection>();
+  for (const attempt of props.data.active_attempts) {
+    const gate = indexed.value.gatesByAttempt.get(attempt.attempt_id) ?? null;
+    map.set(
+      attempt.attempt_id,
+      selectActiveAttemptGatePromptAction(
+        props.data,
+        attempt,
+        gate,
+        props.status,
+      ),
+    );
+  }
+  return map;
+});
+
 function countLabel(count: number, truncated: boolean): string {
   return truncated ? `${count}+` : String(count);
 }
@@ -395,6 +431,10 @@ watch(
                   :reservations="
                     indexed.reservationsByAttempt.get(attempt.attempt_id) ?? []
                   "
+                  :gate-prompt-action="
+                    attemptGatePromptsById.get(attempt.attempt_id)?.descriptor ??
+                    null
+                  "
                   :expanded="Boolean(expandedAttempts[attempt.attempt_id])"
                   @toggle="toggleAttempt(attempt.attempt_id)"
                 />
@@ -421,62 +461,7 @@ watch(
           </div>
         </section>
 
-        <section class="board-panel">
-          <h2 tabindex="-1">
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M3 6h7l2 2h9v10H3z" />
-            </svg>
-            Resource lookup
-            <small>{{
-              countLabel(
-                data.active_reservations.length,
-                data.truncation.active_reservations,
-              )
-            }}</small
-            ><slot name="header-actions" panel="resources" />
-          </h2>
-          <div class="board-panel-body">
-            <ResourceLookup
-              :reservations="data.active_reservations"
-              :attempts="data.active_attempts"
-              :now-ms="leaseClock.calibratedNowMs.value"
-              :connection-status="status"
-              :reservations-truncated="data.truncation.active_reservations"
-              :attempts-truncated="data.truncation.active_attempts"
-            />
-          </div>
-        </section>
-
-        <section v-if="indexed.unlistedGroups.length" class="board-panel">
-          <h2 tabindex="-1">
-            Unlisted reservation holders
-            <small>{{ indexed.unlistedGroups.length }}</small
-            ><slot name="header-actions" panel="unlisted" />
-          </h2>
-          <div class="board-panel-body">
-            <ul class="unlisted-list">
-              <li
-                v-for="group in indexed.unlistedGroups"
-                :key="group.attemptId"
-                class="unlisted-group"
-              >
-                <div class="unlisted-head">
-                  <IssueLink
-                    :display-id="group.issueDisplayId"
-                    :id="group.issueId"
-                  />
-                  <code class="mono break-all">{{ group.attemptId }}</code>
-                </div>
-                <ul class="unlisted-res">
-                  <li v-for="res in group.items" :key="res.id">
-                    <span class="res-kind">{{ res.kind }}</span>
-                    <code class="mono break-all">{{ res.display_value }}</code>
-                  </li>
-                </ul>
-              </li>
-            </ul>
-          </div>
-        </section>
+        <EntryPoints :board="data" :status="status" />
 
         <section class="board-panel">
           <h2 tabindex="-1">
@@ -625,7 +610,72 @@ watch(
           </div>
         </section>
 
-        <EntryPoints :graph="data.planning_graph" />
+        <details
+          class="board-panel resource-lookup-details"
+          :open="resourceLookupOpen"
+          data-resource-lookup-details
+          @toggle="onResourceLookupToggle"
+        >
+          <summary class="resource-lookup-summary">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 6h7l2 2h9v10H3z" />
+            </svg>
+            <template v-if="data.active_reservations.length === 0">
+              Resource lookup — No active reservations
+            </template>
+            <template v-else>
+              Resource lookup
+              <small>{{
+                countLabel(
+                  data.active_reservations.length,
+                  data.truncation.active_reservations,
+                )
+              }}</small>
+            </template>
+            <slot name="header-actions" panel="resources" />
+          </summary>
+          <div class="board-panel-body">
+            <ResourceLookup
+              :reservations="data.active_reservations"
+              :attempts="data.active_attempts"
+              :now-ms="leaseClock.calibratedNowMs.value"
+              :connection-status="status"
+              :reservations-truncated="data.truncation.active_reservations"
+              :attempts-truncated="data.truncation.active_attempts"
+            />
+          </div>
+        </details>
+
+        <section v-if="indexed.unlistedGroups.length" class="board-panel">
+          <h2 tabindex="-1">
+            Unlisted reservation holders
+            <small>{{ indexed.unlistedGroups.length }}</small
+            ><slot name="header-actions" panel="unlisted" />
+          </h2>
+          <div class="board-panel-body">
+            <ul class="unlisted-list">
+              <li
+                v-for="group in indexed.unlistedGroups"
+                :key="group.attemptId"
+                class="unlisted-group"
+              >
+                <div class="unlisted-head">
+                  <IssueLink
+                    :display-id="group.issueDisplayId"
+                    :id="group.issueId"
+                  />
+                  <code class="mono break-all">{{ group.attemptId }}</code>
+                </div>
+                <ul class="unlisted-res">
+                  <li v-for="res in group.items" :key="res.id">
+                    <span class="res-kind">{{ res.kind }}</span>
+                    <code class="mono break-all">{{ res.display_value }}</code>
+                  </li>
+                </ul>
+              </li>
+            </ul>
+          </div>
+        </section>
       </div>
       <section class="board-panel overview-preview">
         <h2 tabindex="-1">
@@ -777,6 +827,45 @@ watch(
 .row-list {
   margin: 0;
   padding: 0;
+}
+.resource-lookup-details {
+  overflow: hidden;
+}
+.resource-lookup-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  padding: var(--s3) var(--s4);
+  font: var(--section);
+  font-weight: 620;
+  color: var(--ink);
+  cursor: pointer;
+  list-style: none;
+}
+.resource-lookup-summary::-webkit-details-marker {
+  display: none;
+}
+.resource-lookup-summary::after {
+  content: "▾";
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 13px;
+}
+.resource-lookup-details[open] > .resource-lookup-summary {
+  border-bottom: 1px solid var(--line);
+}
+.resource-lookup-details[open] > .resource-lookup-summary::after {
+  content: "▴";
+}
+.resource-lookup-summary small {
+  font: var(--small);
+  color: var(--muted);
+  font-weight: 500;
+}
+.resource-lookup-summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 .view-toggle {
   margin-left: auto;

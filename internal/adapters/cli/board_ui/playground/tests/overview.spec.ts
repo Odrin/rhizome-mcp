@@ -25,6 +25,16 @@ test("status-counts, attempt-row, blocker-row, and review-row cover all required
 
   // Keyboard disclosure on attempt-row
   await page.goto("/playground/?example=attempt-row&variant=active");
+  await expect(page.locator("[data-checkpoint-progress]")).toContainText(
+    "3 checkpoints · last 2m ago",
+  );
+  await expect(page.locator("[data-checkpoint-progress] time")).toHaveAttribute(
+    "title",
+    "Last checkpoint 2026-12-24 09:13:00 UTC",
+  );
+  await expect(
+    page.getByRole("button", { name: "Copy gate analysis prompt" }),
+  ).toBeVisible();
   const toggle = page.getByRole("button", { name: /Expand ISSUE-2/ });
   await toggle.focus();
   await page.keyboard.press("Enter");
@@ -35,10 +45,19 @@ test("status-counts, attempt-row, blocker-row, and review-row cover all required
   await page.goto("/playground/?example=attempt-row&variant=unnamed");
   await expect(page.getByText("Unnamed session")).toBeVisible();
   await expect(page.getByText("None apply")).toBeVisible();
+  await expect(page.locator("[data-checkpoint-progress]")).toContainText(
+    "0 checkpoints",
+  );
+  await expect(
+    page.getByRole("button", { name: "Copy gate analysis prompt" }),
+  ).toHaveCount(0);
 
-  // Missing gate row
+  // Missing gate row + singular checkpoint label
   await page.goto("/playground/?example=attempt-row&variant=missing-gates");
   await expect(page.getByText("Unavailable")).toBeVisible();
+  await expect(page.locator("[data-checkpoint-progress]")).toContainText(
+    "1 checkpoint · last 1m ago",
+  );
 
   // Combined blocker shows both manual reason and dependency count
   await page.goto("/playground/?example=blocker-row&variant=combined");
@@ -58,6 +77,30 @@ test("overview list-100 and list-101 render exactly 100 rows; only list-101 show
   await page.goto("/playground/?example=overview&variant=list-100");
   await expect(page.locator(".attempt-row")).toHaveCount(100);
   await expect(page.getByText("Showing the first 100 active attempts.")).toHaveCount(0);
+
+  // Entry points are immediately below Active attempts, above Blocked issues & Review requests.
+  const panelOrder = await page.locator(".overview-stack > *").evaluateAll((els) =>
+    els.map((el) => {
+      if (el.hasAttribute("data-entry-points-panel")) return "entry-points";
+      if (el.hasAttribute("data-resource-lookup-details")) return "resource-lookup";
+      return el.querySelector("h2")?.textContent?.trim() ?? "";
+    }),
+  );
+  const attemptsIdx = panelOrder.findIndex((label) => label.startsWith("Active attempts"));
+  const entryIdx = panelOrder.indexOf("entry-points");
+  const blockedIdx = panelOrder.findIndex((label) => label.startsWith("Blocked issues"));
+  const reviewsIdx = panelOrder.findIndex((label) => label.startsWith("Review requests"));
+  expect(attemptsIdx).toBeGreaterThanOrEqual(0);
+  expect(entryIdx).toBe(attemptsIdx + 1);
+  expect(blockedIdx).toBeGreaterThan(entryIdx);
+  expect(reviewsIdx).toBeGreaterThan(entryIdx);
+
+  // Empty Resource lookup starts collapsed with explicit summary.
+  const lookupDetails = page.locator("[data-resource-lookup-details]");
+  await expect(lookupDetails).not.toHaveAttribute("open", /.*/);
+  await expect(lookupDetails.locator("summary")).toContainText(
+    "Resource lookup — No active reservations",
+  );
 
   await page.goto("/playground/?example=overview&variant=list-101");
   await expect(page.locator(".attempt-row")).toHaveCount(100);

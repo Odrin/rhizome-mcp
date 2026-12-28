@@ -6,6 +6,8 @@ import {
   type LeaseState,
 } from "../composables/useLeaseClock";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
+import type { PromptDescriptor } from "../prompts/types";
+import CopyPromptButton from "./CopyPromptButton.vue";
 import IssueLink from "./IssueLink.vue";
 import { buildGateHref } from "./GateProgress.vue";
 
@@ -22,6 +24,7 @@ const props = defineProps<{
   leaseWarning?: boolean;
   nowMs?: number;
   connectionStatus?: LiveResourceStatus;
+  gatePromptAction?: PromptDescriptor | null;
 }>();
 
 const emit = defineEmits<{
@@ -116,6 +119,43 @@ const leaseNote = computed<string | null>(() => {
   if (leaseState.value === "stale") return "Uncertain";
   return null;
 });
+
+const checkpointCount = computed(() => {
+  const raw = props.attempt.checkpoint_count;
+  return typeof raw === "number" && Number.isSafeInteger(raw) && raw > 0
+    ? raw
+    : 0;
+});
+
+const checkpointLabel = computed(
+  () =>
+    `${checkpointCount.value} ${checkpointCount.value === 1 ? "checkpoint" : "checkpoints"}`,
+);
+
+const lastCheckpointAt = computed(() => {
+  const raw = props.attempt.last_checkpoint_at;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+});
+
+const lastCheckpointUTC = computed(() =>
+  lastCheckpointAt.value ? formatUTC(lastCheckpointAt.value) : null,
+);
+
+function formatRelativeAgo(iso: string, nowMs: number): string | null {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts) || !Number.isFinite(nowMs)) return null;
+  const seconds = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (seconds < 60) return `${seconds}s ago`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
+  return `${Math.floor(seconds / 86400)}d ago`;
+}
+
+const lastCheckpointAgo = computed(() =>
+  lastCheckpointAt.value
+    ? formatRelativeAgo(lastCheckpointAt.value, refNowMs.value)
+    : null,
+);
 </script>
 
 <template>
@@ -144,6 +184,17 @@ const leaseNote = computed<string | null>(() => {
               +{{ reservations.length - 1 }}</template
             ></span
           >
+          <span class="checkpoint-meta" data-checkpoint-progress>
+            {{ checkpointLabel
+            }}<template v-if="checkpointCount > 0 && lastCheckpointAt">
+              · last
+              <time
+                :datetime="lastCheckpointAt"
+                :title="`Last checkpoint ${lastCheckpointUTC}`"
+                >{{ lastCheckpointAgo ?? lastCheckpointUTC }}</time
+              ></template
+            >
+          </span>
         </div>
       </div>
 
@@ -215,6 +266,9 @@ const leaseNote = computed<string | null>(() => {
       </div>
     </div>
 
+    <div v-if="gatePromptAction" class="attempt-actions-bar">
+      <CopyPromptButton :descriptors="[gatePromptAction]" />
+    </div>
     <slot name="actions" />
     <div v-if="expanded" class="attempt-details">
       <dl class="detail-grid">
@@ -235,6 +289,13 @@ const leaseNote = computed<string | null>(() => {
         <dd class="mono">{{ startedUTC }}</dd>
         <dt>Lease expires</dt>
         <dd class="mono">{{ expiresUTC }}</dd>
+        <dt>Checkpoints</dt>
+        <dd>
+          {{ checkpointLabel
+          }}<template v-if="checkpointCount > 0 && lastCheckpointUTC">
+            · last <span class="mono">{{ lastCheckpointUTC }}</span></template
+          >
+        </dd>
       </dl>
 
       <div v-if="reservations.length" class="detail-group">
@@ -325,6 +386,18 @@ const leaseNote = computed<string | null>(() => {
   color: var(--muted);
   font: var(--small);
   overflow-wrap: anywhere;
+}
+.checkpoint-meta {
+  color: var(--muted);
+  font: var(--small);
+  overflow-wrap: anywhere;
+}
+.attempt-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  margin-top: var(--s2);
 }
 .warning {
   color: var(--running);

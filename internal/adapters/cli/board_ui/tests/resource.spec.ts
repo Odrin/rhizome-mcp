@@ -49,6 +49,8 @@ test("searches displayed directory/file reservations, long paths, and unnamed se
 
     await page.goto(fixture.url);
     await expect(app.locator(".connection")).toHaveText("Live");
+    const details = app.locator("[data-resource-lookup-details]");
+    await expect(details).toHaveAttribute("open", /.*/);
 
     // Verify API payload never exposes comparison_value.
     const apiBody = await page.evaluate(async () =>
@@ -119,6 +121,53 @@ test("searches displayed directory/file reservations, long paths, and unnamed se
     );
     expect(apiRequests).toEqual([]);
     expect(await lookup.innerText()).not.toContain("comparison_value");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("empty resource lookup starts collapsed, expands on click, and auto-opens when reservations appear", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "empty");
+  const app = page.locator("#board-app");
+  try {
+    await page.goto(fixture.url);
+    await expect(app.locator(".connection")).toHaveText("Live");
+
+    const details = app.locator("[data-resource-lookup-details]");
+    await expect(details).not.toHaveAttribute("open", /.*/);
+    await expect(details.locator("summary")).toContainText(
+      "Resource lookup — No active reservations",
+    );
+
+    // Manual expand reveals lookup controls.
+    await details.locator("summary").click();
+    await expect(details).toHaveAttribute("open", /.*/);
+    await expect(details.locator("[data-resource-lookup-status]")).toContainText(
+      "No active reservations are currently displayed.",
+    );
+
+    // Collapse again, then claim an issue with a reservation -> auto-opens on live SSE update.
+    await details.locator("summary").click();
+    await expect(details).not.toHaveAttribute("open", /.*/);
+
+    const created = await fixture.call("create_issue", {
+      type: "task",
+      title: "Reservation auto-open check",
+      status: "ready",
+    });
+    const issueId = created.display_id ?? created.issue?.display_id ?? created.id;
+    await fixture.call("claim_issue", {
+      issue_id: issueId,
+      lease_seconds: 900,
+      resources: [{ kind: "file", path: "internal/auto_open.go" }],
+    });
+    await expect(details).toHaveAttribute("open", /.*/, { timeout: 10_000 });
+    await expect(details.locator("[data-resource-lookup-status]")).toContainText(
+      "1 displayed reservation",
+    );
   } finally {
     await fixture.close();
   }

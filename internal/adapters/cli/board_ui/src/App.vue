@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watchEffect } from "vue";
 import BoardShell from "./components/BoardShell.vue";
 import Search from "./pages/Search.vue";
 import Issue from "./pages/Issue.vue";
@@ -8,6 +8,8 @@ import Graph from "./pages/Graph.vue";
 import Issues from "./pages/Issues.vue";
 import type { Bootstrap } from "./api/bootstrap";
 import { decodeBoard, type BoardDTO, type IssueDTO } from "./api/decoders";
+import { isIssuesHash } from "./api/issues";
+import { isGraphHash } from "./graph/focus";
 import {
   BOARD_RESOURCE_PATH,
   decodeExpectedIssue,
@@ -112,7 +114,12 @@ function searchVisibility() {
   if (document.visibilityState === "hidden") stopSearchEvents();
   else startSearchEvents();
 }
+const currentHash = ref(location.hash);
+function syncHash() {
+  currentHash.value = location.hash;
+}
 onMounted(() => {
+  window.addEventListener("hashchange", syncHash);
   if (props.seed.page !== "search") return;
   startSearchEvents();
   document.addEventListener("visibilitychange", searchVisibility);
@@ -120,6 +127,7 @@ onMounted(() => {
   window.addEventListener("pageshow", startSearchEvents);
 });
 onUnmounted(() => {
+  window.removeEventListener("hashchange", syncHash);
   stopSearchEvents();
   document.removeEventListener("visibilitychange", searchVisibility);
   window.removeEventListener("pagehide", stopSearchEvents);
@@ -160,6 +168,47 @@ const shellProjectId = computed(() => {
   return undefined;
 });
 
+const shellProjectName = computed(() => {
+  if (boardLive) return boardLive.data.value.project_name;
+  if (issueLive) return issueLive.data.value.project_name;
+  if (props.seed.page === "search") return props.seed.data.project_name;
+  return undefined;
+});
+
+const activePageView = computed<
+  "overview" | "issues" | "graph" | "search" | "issue"
+>(() => {
+  if (props.seed.page === "search") return "search";
+  if (props.seed.page === "issue") return "issue";
+  if (isIssuesHash(currentHash.value)) return "issues";
+  if (isGraphHash(currentHash.value)) return "graph";
+  return "overview";
+});
+
+const documentTitle = computed(() => {
+  const project = shellProjectName.value?.trim() || "";
+  if (activePageView.value === "issue" && issueLive) {
+    const issueId =
+      issueLive.data.value.Issue.DisplayID || issueLive.data.value.Issue.ID;
+    return project
+      ? `${issueId} · ${project} — Rhizome`
+      : `${issueId} — Rhizome`;
+  }
+  const viewLabel =
+    activePageView.value === "issues"
+      ? "Issues"
+      : activePageView.value === "graph"
+        ? "Graph"
+        : activePageView.value === "search"
+          ? "Search"
+          : "Overview";
+  return project ? `${project} · ${viewLabel} — Rhizome` : `${viewLabel} — Rhizome`;
+});
+
+watchEffect(() => {
+  document.title = documentTitle.value;
+});
+
 const issueDisplayById = computed<Map<string, string>>(() => {
   const map = new Map<string, string>();
   if (!boardLive) return map;
@@ -194,6 +243,7 @@ const issueDisplayById = computed<Map<string, string>>(() => {
     :connection="shellConnection"
     :last-success="formattedLastSuccess"
     :project-id="shellProjectId"
+    :project-name="shellProjectName"
     :board-revision="boardRevision"
     :issue-display-by-id="issueDisplayById"
   >
@@ -206,6 +256,7 @@ const issueDisplayById = computed<Map<string, string>>(() => {
       />
       <Issues
         v-else-if="seed.page === 'board' && boardLive && active === 'issues'"
+        :project-id="shellProjectId"
         :status="boardLive.status.value"
         :last-success="boardLive.lastSuccess.value"
         :board-revision="boardRevision"

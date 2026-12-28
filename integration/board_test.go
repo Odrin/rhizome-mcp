@@ -357,7 +357,7 @@ func TestIntegrationBoardServe(t *testing.T) {
 	if got := response.Header.Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("board page cache control = %q", got)
 	}
-	if !strings.Contains(string(body), "Rhizome status board") {
+	if !strings.Contains(string(body), "Overview — Rhizome") {
 		t.Fatalf("board page body missing heading: %s", body)
 	}
 	if !strings.Contains(string(body), `<template id="board-bootstrap">`) {
