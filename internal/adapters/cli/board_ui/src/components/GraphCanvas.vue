@@ -2,6 +2,7 @@
 import { computed, nextTick, onUnmounted, ref, useId, watch } from "vue";
 import {
   applyNodePositionOverrides,
+  collectContainsDescendants,
   FULL_PADDING,
   layoutFullGraph,
   layoutPreviewGraph,
@@ -68,7 +69,7 @@ const selectedId = ref<string | null>(null);
 const hoveredId = ref<string | null>(null);
 const isPanning = ref(false);
 const positionOverrides = ref<Record<string, NodePositionOffset>>({});
-const draggingNodeId = ref<string | null>(null);
+const draggingNodeIds = ref<ReadonlySet<string>>(new Set());
 const hasPositionOverrides = computed(() => {
   const current = positionOverrides.value;
   const keys = Object.keys(current);
@@ -85,15 +86,18 @@ interface PanState {
   startScrollTop: number;
   dragging: boolean;
 }
-interface NodeDragState {
-  nodeId: string;
-  pointerId: number;
-  startClientX: number;
-  startClientY: number;
+interface NodeDragItem {
+  id: string;
   baseX: number;
   baseY: number;
   initialDx: number;
   initialDy: number;
+}
+interface NodeDragState {
+  pointerId: number;
+  startClientX: number;
+  startClientY: number;
+  nodes: NodeDragItem[];
   dragging: boolean;
 }
 let activePan: PanState | null = null;
@@ -182,7 +186,7 @@ function hydratePositions() {
 
 function resetLayout() {
   positionOverrides.value = {};
-  draggingNodeId.value = null;
+  draggingNodeIds.value = new Set();
   activeNodeDrag = null;
   if (props.mode === "full" && props.projectId) {
     clearGraphPositions(props.projectId, props.scopeKey);
@@ -199,9 +203,12 @@ watch(
     if (hoveredId.value && !validIds.has(hoveredId.value)) {
       hoveredId.value = null;
     }
-    if (activeNodeDrag && !validIds.has(activeNodeDrag.nodeId)) {
+    if (
+      activeNodeDrag &&
+      !activeNodeDrag.nodes.every((item) => validIds.has(item.id))
+    ) {
       activeNodeDrag = null;
-      draggingNodeId.value = null;
+      draggingNodeIds.value = new Set();
     }
   },
 );
@@ -240,7 +247,7 @@ watch(
   [() => props.projectId, () => props.scopeKey],
   () => {
     activeNodeDrag = null;
-    draggingNodeId.value = null;
+    draggingNodeIds.value = new Set();
     hydratePositions();
   },
   { immediate: true },
@@ -330,18 +337,35 @@ function onNodePointerDown(payload: {
   event: PointerEvent;
 }) {
   if (props.mode !== "full" || payload.event.button !== 0) return;
-  const baseNode = baseLayout.value.nodes.find((n) => n.id === payload.node.id);
-  if (!baseNode) return;
-  const existing = positionOverrides.value[payload.node.id];
+  const baseById = new Map(baseLayout.value.nodes.map((n) => [n.id, n]));
+  if (!baseById.has(payload.node.id)) return;
+  const groupIds = payload.event.shiftKey
+    ? collectContainsDescendants(
+        payload.node.id,
+        baseLayout.value.nodes,
+        displayEdges.value,
+      )
+    : [payload.node.id];
+  const ids = groupIds.length > 0 ? groupIds : [payload.node.id];
+  const items: NodeDragItem[] = [];
+  for (const id of ids) {
+    const baseNode = baseById.get(id);
+    if (!baseNode) continue;
+    const existing = positionOverrides.value[id];
+    items.push({
+      id,
+      baseX: baseNode.x,
+      baseY: baseNode.y,
+      initialDx: existing?.dx ?? 0,
+      initialDy: existing?.dy ?? 0,
+    });
+  }
+  if (items.length === 0) return;
   activeNodeDrag = {
-    nodeId: payload.node.id,
     pointerId: payload.event.pointerId,
     startClientX: payload.event.clientX,
     startClientY: payload.event.clientY,
-    baseX: baseNode.x,
-    baseY: baseNode.y,
-    initialDx: existing?.dx ?? 0,
-    initialDy: existing?.dy ?? 0,
+    nodes: items,
     dragging: false,
   };
 }
@@ -367,7 +391,7 @@ function onPointerMove(event: PointerEvent) {
     if (!activeNodeDrag.dragging) {
       if (Math.hypot(dxPx, dyPx) < PAN_THRESHOLD_PX) return;
       activeNodeDrag.dragging = true;
-      draggingNodeId.value = activeNodeDrag.nodeId;
+      draggingNodeIds.value = new Set(activeNodeDrag.nodes.map((n) => n.id));
       try {
         viewportRef.value?.setPointerCapture?.(event.pointerId);
       } catch {
@@ -375,22 +399,27 @@ function onPointerMove(event: PointerEvent) {
       }
     }
     const scale = zoom.value / 100;
-    const rawDx = activeNodeDrag.initialDx + dxPx / scale;
-    const rawDy = activeNodeDrag.initialDy + dyPx / scale;
-    const clampedX = Math.max(FULL_PADDING, activeNodeDrag.baseX + rawDx);
-    const clampedY = Math.max(FULL_PADDING, activeNodeDrag.baseY + rawDy);
-    const nextDx = Math.round((clampedX - activeNodeDrag.baseX) * 100) / 100;
-    const nextDy = Math.round((clampedY - activeNodeDrag.baseY) * 100) / 100;
-    if (nextDx === 0 && nextDy === 0) {
-      const { [activeNodeDrag.nodeId]: _removed, ...rest } =
-        positionOverrides.value;
-      positionOverrides.value = rest;
-    } else {
-      positionOverrides.value = {
-        ...positionOverrides.value,
-        [activeNodeDrag.nodeId]: { dx: nextDx, dy: nextDy },
-      };
+    let groupDeltaX = dxPx / scale;
+    let groupDeltaY = dyPx / scale;
+    for (const item of activeNodeDrag.nodes) {
+      const minDeltaX = FULL_PADDING - (item.baseX + item.initialDx);
+      const minDeltaY = FULL_PADDING - (item.baseY + item.initialDy);
+      if (groupDeltaX < minDeltaX) groupDeltaX = minDeltaX;
+      if (groupDeltaY < minDeltaY) groupDeltaY = minDeltaY;
     }
+    const nextOverrides: Record<string, NodePositionOffset> = {
+      ...positionOverrides.value,
+    };
+    for (const item of activeNodeDrag.nodes) {
+      const nextDx = Math.round((item.initialDx + groupDeltaX) * 100) / 100;
+      const nextDy = Math.round((item.initialDy + groupDeltaY) * 100) / 100;
+      if (nextDx === 0 && nextDy === 0) {
+        delete nextOverrides[item.id];
+      } else {
+        nextOverrides[item.id] = { dx: nextDx, dy: nextDy };
+      }
+    }
+    positionOverrides.value = nextOverrides;
     return;
   }
 
@@ -436,7 +465,7 @@ function endPan(event: PointerEvent) {
       }
     }
     activeNodeDrag = null;
-    draggingNodeId.value = null;
+    draggingNodeIds.value = new Set();
     return;
   }
 
@@ -572,6 +601,7 @@ onUnmounted(() => {
       >
         Reset layout
       </button>
+      <span class="drag-hint" data-graph-drag-hint>Shift+drag moves subtree</span>
     </div>
 
     <EmptyState
@@ -585,7 +615,7 @@ onUnmounted(() => {
       class="graph-viewport"
       :class="{
         'is-panning': isPanning,
-        'is-dragging-node': Boolean(draggingNodeId),
+        'is-dragging-node': draggingNodeIds.size > 0,
       }"
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
@@ -698,7 +728,7 @@ onUnmounted(() => {
               )
             "
             :dimmed="Boolean(hasFocus && !highlightedNodeIds?.has(node.id))"
-            :dragging="draggingNodeId === node.id"
+            :dragging="draggingNodeIds.has(node.id)"
             @focus-node="onFocusNode"
             @hover-node="onHoverNode"
             @hover-leave="onHoverLeave"
@@ -847,6 +877,15 @@ onUnmounted(() => {
   color: var(--muted);
   min-width: 44px;
   text-align: center;
+}
+.drag-hint {
+  font: var(--small);
+  color: var(--muted);
+}
+@media (max-width: 720px) {
+  .drag-hint {
+    display: none;
+  }
 }
 .focused-readout {
   display: flex;

@@ -3,6 +3,7 @@ import path from "node:path";
 import { BoardFixture, expect, root, test } from "./fixtures.js";
 import {
   applyNodePositionOverrides,
+  collectContainsDescendants,
   computeGraphLayers,
   FULL_BOX_HEIGHT,
   FULL_BOX_WIDTH,
@@ -374,6 +375,35 @@ test("graph position persistence normalizes scope keys, isolates projects, prune
     saveGraphPositions("proj-a", "all", { n1: { dx: 10, dy: 10 } }, throwingStorage),
   ).toBe(false);
   expect(clearGraphPositions("proj-a", "all", throwingStorage)).toBe(false);
+});
+
+test("collectContainsDescendants traverses multi-level contains hierarchy safely and ignores other relations", () => {
+  const nodes = [
+    { id: "epic" },
+    { id: "child" },
+    { id: "grandchild" },
+    { id: "other" },
+    { id: "cycA" },
+    { id: "cycB" },
+  ];
+  const edges: GraphEdgeInput[] = [
+    { source_issue_id: "epic", target_issue_id: "child", type: "contains" },
+    { source_issue_id: "child", target_issue_id: "grandchild", type: "contains" },
+    { source_issue_id: "epic", target_issue_id: "other", type: "blocks" },
+    { source_issue_id: "child", target_issue_id: "other", type: "related_to" },
+    { source_issue_id: "cycA", target_issue_id: "cycB", type: "contains" },
+    { source_issue_id: "cycB", target_issue_id: "cycA", type: "contains" },
+  ];
+  expect(collectContainsDescendants("epic", nodes, edges)).toEqual([
+    "epic",
+    "child",
+    "grandchild",
+  ]);
+  expect(collectContainsDescendants("cycA", nodes, edges)).toEqual([
+    "cycA",
+    "cycB",
+  ]);
+  expect(collectContainsDescendants("missing", nodes, edges)).toEqual([]);
 });
 
 test("graph hash parsing and saved views normalize scoped graph params cleanly", () => {
@@ -995,6 +1025,115 @@ test("manual graph positions persist across reload and detail round-trip, isolat
     } finally {
       await deniedCtx.close();
     }
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("Shift+drag moves epic subtree together with persistence, regular drag moves only one node, and Shift+click is not intercepted", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "seeded");
+  const app = page.locator("#board-app");
+  const nodeXY = async (href: string) => {
+    const boxEl = app.locator(`.graph-node-row[href="${href}"] .node-box`);
+    return {
+      x: Number.parseFloat((await boxEl.getAttribute("x")) ?? "0"),
+      y: Number.parseFloat((await boxEl.getAttribute("y")) ?? "0"),
+    };
+  };
+  const dragCard = async (href: string, dx: number, dy: number, shift: boolean) => {
+    const boxEl = app.locator(`.graph-node-row[href="${href}"] .node-box`);
+    const bb = await boxEl.boundingBox();
+    expect(bb).not.toBeNull();
+    const sx = bb!.x + bb!.width / 2;
+    const sy = bb!.y + bb!.height / 2;
+    if (shift) await page.keyboard.down("Shift");
+    await page.mouse.move(sx, sy);
+    await page.mouse.down();
+    await page.mouse.move(sx + dx, sy + dy, { steps: 6 });
+    await page.mouse.up();
+    if (shift) await page.keyboard.up("Shift");
+  };
+
+  try {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${fixture.url}/#graph`);
+    const resetBtn = app.locator("[data-graph-reset-layout]");
+    const subtree = [
+      "/issues/ISSUE-1",
+      "/issues/ISSUE-2",
+      "/issues/ISSUE-3",
+      "/issues/ISSUE-4",
+      "/issues/ISSUE-5",
+    ];
+    const standalone = "/issues/ISSUE-6";
+
+    const initial: Record<string, { x: number; y: number }> = {};
+    for (const href of [...subtree, standalone]) {
+      initial[href] = await nodeXY(href);
+    }
+
+    // Shift+drag ISSUE-1 moves epic + all 4 contains children, leaving standalone ISSUE-6 untouched.
+    await dragCard("/issues/ISSUE-1", 90, 45, true);
+    const afterSubtree: Record<string, { x: number; y: number }> = {};
+    for (const href of [...subtree, standalone]) {
+      afterSubtree[href] = await nodeXY(href);
+    }
+    for (const href of subtree) {
+      expect(Math.abs(afterSubtree[href]!.x - (initial[href]!.x + 90))).toBeLessThanOrEqual(2);
+      expect(Math.abs(afterSubtree[href]!.y - (initial[href]!.y + 45))).toBeLessThanOrEqual(2);
+    }
+    expect(afterSubtree[standalone]).toEqual(initial[standalone]);
+
+    // Reload preserves all 5 persisted subtree offsets.
+    await page.reload();
+    await expect(resetBtn).toBeEnabled();
+    for (const href of subtree) {
+      expect(await nodeXY(href)).toEqual(afterSubtree[href]);
+    }
+
+    // Reset layout restores all 5 nodes cleanly.
+    await resetBtn.click();
+    await expect(resetBtn).toBeDisabled();
+    for (const href of subtree) {
+      expect(await nodeXY(href)).toEqual(initial[href]);
+    }
+
+    // Regular drag (without Shift) moves ONLY ISSUE-1.
+    await dragCard("/issues/ISSUE-1", 70, 30, false);
+    const moved1 = await nodeXY("/issues/ISSUE-1");
+    expect(Math.abs(moved1.x - (initial["/issues/ISSUE-1"]!.x + 70))).toBeLessThanOrEqual(2);
+    expect(Math.abs(moved1.y - (initial["/issues/ISSUE-1"]!.y + 30))).toBeLessThanOrEqual(2);
+    for (const href of subtree.slice(1)) {
+      expect(await nodeXY(href)).toEqual(initial[href]);
+    }
+
+    // Shift+click (<4px) is not defaultPrevented by GraphNode/GraphCanvas.
+    await page.evaluate(() => {
+      (window as unknown as { __shiftClick?: { defaultPrevented: boolean; href: string | null } }).__shiftClick = undefined;
+      document.addEventListener(
+        "click",
+        (event) => {
+          if (!event.shiftKey) return;
+          const anchor = (event.target as Element | null)?.closest?.("a");
+          (window as unknown as { __shiftClick?: { defaultPrevented: boolean; href: string | null } }).__shiftClick = {
+            defaultPrevented: event.defaultPrevented,
+            href: anchor?.getAttribute("href") ?? null,
+          };
+          event.preventDefault();
+        },
+        false,
+      );
+    });
+    await app.locator('.graph-node-row[href="/issues/ISSUE-3"]').click({
+      modifiers: ["Shift"],
+    });
+    const shiftClick = await page.evaluate(
+      () => (window as unknown as { __shiftClick?: { defaultPrevented: boolean; href: string | null } }).__shiftClick,
+    );
+    expect(shiftClick).toEqual({ defaultPrevented: false, href: "/issues/ISSUE-3" });
   } finally {
     await fixture.close();
   }

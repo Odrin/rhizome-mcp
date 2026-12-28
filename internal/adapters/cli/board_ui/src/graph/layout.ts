@@ -212,6 +212,49 @@ export function routeCoordinateEdge(
   };
 }
 
+export function collectContainsDescendants(
+  rootNodeId: string,
+  nodes: readonly { id: string }[],
+  edges: readonly GraphEdgeInput[],
+): string[] {
+  const validIds = new Set(nodes.map((node) => node.id));
+  if (!validIds.has(rootNodeId)) {
+    return [];
+  }
+
+  const childrenByParent = new Map<string, string[]>();
+  for (const edge of edges) {
+    if (edge.type !== "contains") continue;
+    if (
+      !validIds.has(edge.source_issue_id) ||
+      !validIds.has(edge.target_issue_id) ||
+      edge.source_issue_id === edge.target_issue_id
+    ) {
+      continue;
+    }
+    let children = childrenByParent.get(edge.source_issue_id);
+    if (!children) {
+      children = [];
+      childrenByParent.set(edge.source_issue_id, children);
+    }
+    children.push(edge.target_issue_id);
+  }
+
+  const visited = new Set<string>([rootNodeId]);
+  const order: string[] = [rootNodeId];
+  for (let i = 0; i < order.length; i += 1) {
+    const current = order[i]!;
+    const children = childrenByParent.get(current);
+    if (!children) continue;
+    for (const child of children) {
+      if (visited.has(child)) continue;
+      visited.add(child);
+      order.push(child);
+    }
+  }
+  return order;
+}
+
 export function applyNodePositionOverrides(
   base: GraphLayout,
   overrides: NodePositionOverrides | null | undefined,

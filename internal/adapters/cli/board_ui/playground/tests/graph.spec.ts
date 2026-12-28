@@ -208,3 +208,69 @@ test("dragging a node updates coordinates and edges across zoom levels and Reset
   await page.keyboard.press("Space");
   await expect(page.locator(".focused-readout")).toContainText("Blocker issue");
 });
+
+test("Shift+drag moves a node with its contains descendants together and highlights the dragged group", async ({
+  page,
+}) => {
+  await page.goto("/playground/?example=graph&variant=barycenter");
+  await expect(page.locator("[data-graph-drag-hint]")).toBeVisible();
+
+  const xyOf = async (id: string) => {
+    const box = page.locator(`[data-node-id="${id}"] .node-box`);
+    return {
+      x: Number.parseFloat((await box.getAttribute("x")) ?? "0"),
+      y: Number.parseFloat((await box.getAttribute("y")) ?? "0"),
+    };
+  };
+
+  const before = {
+    e1: await xyOf("e1"),
+    c1a: await xyOf("c1a"),
+    c1b: await xyOf("c1b"),
+    e2: await xyOf("e2"),
+    c2a: await xyOf("c2a"),
+    c2b: await xyOf("c2b"),
+  };
+
+  const e1Box = await page.locator('[data-node-id="e1"] .node-box').boundingBox();
+  expect(e1Box).not.toBeNull();
+  const sx = e1Box!.x + e1Box!.width / 2;
+  const sy = e1Box!.y + e1Box!.height / 2;
+
+  await page.keyboard.down("Shift");
+  await page.mouse.move(sx, sy);
+  await page.mouse.down();
+  await page.mouse.move(sx + 80, sy + 50, { steps: 6 });
+
+  // Group nodes are highlighted while dragging.
+  await expect(page.locator('[data-node-id="e1"][data-dragging="true"]')).toHaveCount(1);
+  await expect(page.locator('[data-node-id="c1a"][data-dragging="true"]')).toHaveCount(1);
+  await expect(page.locator('[data-node-id="c1b"][data-dragging="true"]')).toHaveCount(1);
+  await expect(page.locator('[data-node-id="e2"][data-dragging="true"]')).toHaveCount(0);
+
+  await page.mouse.up();
+  await page.keyboard.up("Shift");
+
+  const after = {
+    e1: await xyOf("e1"),
+    c1a: await xyOf("c1a"),
+    c1b: await xyOf("c1b"),
+    e2: await xyOf("e2"),
+    c2a: await xyOf("c2a"),
+    c2b: await xyOf("c2b"),
+  };
+
+  for (const id of ["e1", "c1a", "c1b"] as const) {
+    expect(Math.abs(after[id].x - (before[id].x + 80))).toBeLessThanOrEqual(2);
+    expect(Math.abs(after[id].y - (before[id].y + 50))).toBeLessThanOrEqual(2);
+  }
+  for (const id of ["e2", "c2a", "c2b"] as const) {
+    expect(after[id]).toEqual(before[id]);
+  }
+
+  // Reset layout restores all 3 nodes.
+  await page.locator("[data-graph-reset-layout]").click();
+  expect(await xyOf("e1")).toEqual(before.e1);
+  expect(await xyOf("c1a")).toEqual(before.c1a);
+  expect(await xyOf("c1b")).toEqual(before.c1b);
+});
