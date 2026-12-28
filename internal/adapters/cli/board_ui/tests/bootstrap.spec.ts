@@ -227,7 +227,7 @@ test('shipped routes make no extra page requests for prompt metadata', async ({ 
       await expect(page.locator('main[data-board-main]')).toBeVisible();
       page.off('request', listener);
       const apiPath = route === '/' ? '/api/board' : '/api/issues/ISSUE-2';
-      const allowed = new Set([route, apiPath, '/api/events', '/favicon.ico']);
+      const allowed = new Set([route, apiPath, '/api/events', '/api/changes', '/favicon.ico']);
       expect(requests.filter(p => !allowed.has(p))).toEqual([]);
       expect(requests.filter(p => p === apiPath).length).toBeLessThanOrEqual(1);
     }

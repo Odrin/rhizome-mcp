@@ -72,11 +72,15 @@ test("empty board and seeded board expose their state", async ({
     );
     await expect(app.locator(".graph-node-row")).toHaveCount(6);
     await app.getByRole("link", { name: /^ISSUE-2:/ }).first().click();
+    await app.getByRole("link", { name: "Open ISSUE-2 →" }).click();
     await expect(
       app.getByRole("heading", { name: "Add payment provider abstraction" }),
     ).toBeVisible();
     await expect(app.getByText("internal/payments").first()).toBeVisible();
-    await app.getByRole("link", { name: "← Overview" }).click();
+    await expect(
+      app.getByRole("link", { name: "← Back to graph" }),
+    ).toBeVisible();
+    await app.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Overview" }).click();
     await expect(
       app.getByRole("heading", { name: "Status board" }),
     ).toBeVisible();

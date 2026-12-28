@@ -53,7 +53,7 @@ test("seeded overview explains dependency and manual blockers without changing e
     await expect(issue4Row).not.toContainText("ISSUE-1");
 
     // No per-row /api/issues/* fetches on overview load.
-    expect(apiRequests.every((p) => p === "/api/board")).toBe(true);
+    expect(apiRequests.every((p) => p === "/api/board" || p === "/api/changes")).toBe(true);
     expect(sseRequests).toHaveLength(1);
 
     // Clicking ISSUE-2 inside ISSUE-3's blocker explanation opens the source issue.
