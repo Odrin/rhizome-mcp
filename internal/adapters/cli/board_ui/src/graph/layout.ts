@@ -5,6 +5,8 @@ export interface GraphNodeInput {
   displayId: string;
   title: string;
   effectiveStatus: string;
+  type?: string;
+  priority?: string;
 }
 
 export interface GraphEdgeInput {
@@ -79,12 +81,16 @@ export function normalizeBoardGraph(
   const nodes: GraphNodeInput[] = (graph.nodes ?? []).map((raw) => {
     const id = nonEmpty(raw.id);
     const displayId = nonEmpty(raw.display_id) || id;
+    const type = nonEmpty(raw.type);
+    const priority = nonEmpty(raw.priority);
     return {
       id,
       displayId,
       title: typeof raw.title === "string" ? raw.title : displayId,
       effectiveStatus:
         nonEmpty(raw.effective_status) || nonEmpty(raw.status) || "open",
+      ...(type ? { type } : {}),
+      ...(priority ? { priority } : {}),
     };
   });
   const edges: GraphEdgeInput[] = (graph.edges ?? []).map((edge) => ({
@@ -120,12 +126,16 @@ export function normalizeIssueGraph(graph: IssueDTO["Graph"]): NormalizedGraph {
   const nodes: GraphNodeInput[] = (graph.nodes ?? []).map((raw) => {
     const id = nonEmpty(raw.ID);
     const displayId = nonEmpty(raw.DisplayID) || id;
+    const type = nonEmpty(raw.Type);
+    const priority = nonEmpty(raw.Priority);
     return {
       id,
       displayId,
       title: typeof raw.Title === "string" ? raw.Title : displayId,
       effectiveStatus:
         nonEmpty(raw.EffectiveStatus) || nonEmpty(raw.Status) || "open",
+      ...(type ? { type } : {}),
+      ...(priority ? { priority } : {}),
     };
   });
   const edges: GraphEdgeInput[] = (graph.edges ?? []).map((edge) => ({
@@ -326,6 +336,10 @@ export function layoutFullGraph(
   }
 
   const layers = computeGraphLayers(nodes, edges);
+  const validEdges = filterValidEdges(nodes, edges);
+  const inputOrder = new Map<string, number>();
+  nodes.forEach((node, idx) => inputOrder.set(node.id, idx));
+
   let maxLayer = 0;
   const byLayer = new Map<number, GraphNodeInput[]>();
   for (const node of nodes) {
@@ -337,6 +351,130 @@ export function layoutFullGraph(
       byLayer.set(l, bucket);
     }
     bucket.push(node);
+  }
+
+  // Compute deterministic parent-epic group ranks from `contains` edges.
+  const containsParent = new Map<string, string>();
+  const nodeTypeById = new Map<string, string>();
+  for (const node of nodes) {
+    if (node.type) nodeTypeById.set(node.id, node.type.toLowerCase());
+  }
+  for (const edge of validEdges) {
+    if (edge.type === "contains" && !containsParent.has(edge.target_issue_id)) {
+      containsParent.set(edge.target_issue_id, edge.source_issue_id);
+    }
+  }
+  const parentGroupRank = new Map<string, number>();
+  for (const node of nodes) {
+    let curr = node.id;
+    let chosenEpic: string | null = nodeTypeById.get(curr) === "epic" ? curr : null;
+    const seen = new Set<string>([curr]);
+    while (containsParent.has(curr)) {
+      const next = containsParent.get(curr)!;
+      if (seen.has(next)) break;
+      seen.add(next);
+      curr = next;
+      if (!chosenEpic && nodeTypeById.get(curr) === "epic") {
+        chosenEpic = curr;
+      }
+    }
+    const anchor = chosenEpic ?? curr;
+    parentGroupRank.set(node.id, inputOrder.get(anchor) ?? Number.POSITIVE_INFINITY);
+  }
+
+  // Seed each layer sorted by parent-epic group then original order.
+  for (const bucket of byLayer.values()) {
+    bucket.sort((a, b) => {
+      const ga = parentGroupRank.get(a.id) ?? Number.POSITIVE_INFINITY;
+      const gb = parentGroupRank.get(b.id) ?? Number.POSITIVE_INFINITY;
+      if (ga !== gb) return ga - gb;
+      return (inputOrder.get(a.id) ?? 0) - (inputOrder.get(b.id) ?? 0);
+    });
+  }
+
+  // Build weighted cross-layer adjacency for deterministic 2-pass barycenter ordering.
+  interface NeighborRef {
+    id: string;
+    weight: number;
+  }
+  const preds = new Map<string, NeighborRef[]>();
+  const succs = new Map<string, NeighborRef[]>();
+  const addRef = (map: Map<string, NeighborRef[]>, key: string, ref: NeighborRef) => {
+    let list = map.get(key);
+    if (!list) {
+      list = [];
+      map.set(key, list);
+    }
+    list.push(ref);
+  };
+  for (const edge of validEdges) {
+    const sl = layers[edge.source_issue_id] ?? 0;
+    const tl = layers[edge.target_issue_id] ?? 0;
+    if (sl === tl) continue;
+    const weight = edge.type === "contains" ? 1.5 : 1;
+    if (sl < tl) {
+      addRef(preds, edge.target_issue_id, { id: edge.source_issue_id, weight });
+      addRef(succs, edge.source_issue_id, { id: edge.target_issue_id, weight });
+    } else if (edge.type === "related_to") {
+      addRef(preds, edge.source_issue_id, { id: edge.target_issue_id, weight });
+      addRef(succs, edge.target_issue_id, { id: edge.source_issue_id, weight });
+    }
+  }
+
+  const normPos = new Map<string, number>();
+  const writeLayerPositions = (bucket: GraphNodeInput[]) => {
+    const len = bucket.length || 1;
+    for (let i = 0; i < bucket.length; i += 1) {
+      normPos.set(bucket[i]!.id, (i + 0.5) / len);
+    }
+  };
+  for (const bucket of byLayer.values()) {
+    writeLayerPositions(bucket);
+  }
+
+  const reorderLayer = (bucket: GraphNodeInput[], adjacency: Map<string, NeighborRef[]>) => {
+    if (bucket.length <= 1) return;
+    const scores = new Map<string, number>();
+    for (const node of bucket) {
+      const refs = adjacency.get(node.id);
+      if (!refs || refs.length === 0) {
+        scores.set(node.id, normPos.get(node.id) ?? 0.5);
+        continue;
+      }
+      let weightedSum = 0;
+      let weightTotal = 0;
+      for (const ref of refs) {
+        const pos = normPos.get(ref.id);
+        if (pos === undefined) continue;
+        weightedSum += pos * ref.weight;
+        weightTotal += ref.weight;
+      }
+      scores.set(
+        node.id,
+        weightTotal > 0 ? weightedSum / weightTotal : (normPos.get(node.id) ?? 0.5),
+      );
+    }
+    bucket.sort((a, b) => {
+      const sa = scores.get(a.id) ?? 0.5;
+      const sb = scores.get(b.id) ?? 0.5;
+      if (Math.abs(sa - sb) > 1e-9) return sa - sb;
+      const ga = parentGroupRank.get(a.id) ?? Number.POSITIVE_INFINITY;
+      const gb = parentGroupRank.get(b.id) ?? Number.POSITIVE_INFINITY;
+      if (ga !== gb) return ga - gb;
+      return (inputOrder.get(a.id) ?? 0) - (inputOrder.get(b.id) ?? 0);
+    });
+    writeLayerPositions(bucket);
+  };
+
+  // Pass 1 (forward): align nodes to predecessor positions.
+  for (let l = 1; l <= maxLayer; l += 1) {
+    const bucket = byLayer.get(l);
+    if (bucket) reorderLayer(bucket, preds);
+  }
+  // Pass 2 (backward): align nodes to successor positions.
+  for (let l = maxLayer - 1; l >= 0; l -= 1) {
+    const bucket = byLayer.get(l);
+    if (bucket) reorderLayer(bucket, succs);
   }
 
   // Wrap any layer taller than FULL_MAX_PER_COLUMN into multiple columns.
@@ -357,7 +495,6 @@ export function layoutFullGraph(
   const contentWidth =
     columns.length * FULL_BOX_WIDTH + (columns.length - 1) * FULL_COLUMN_GAP;
 
-  const validEdges = filterValidEdges(nodes, edges);
   const colIndexById = new Map<string, number>();
   columns.forEach((col, colIdx) => {
     for (const node of col.nodes) {

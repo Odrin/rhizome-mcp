@@ -26,25 +26,173 @@ export interface GraphFocusResult {
   readonly missingScopeNote: string | null;
 }
 
+export const GRAPH_RELATION_TYPES = [
+  "blocks",
+  "related_to",
+  "duplicates",
+] as const;
+
+export type GraphRelationType = (typeof GRAPH_RELATION_TYPES)[number];
+
+export interface GraphHashState {
+  focus: string | null;
+  epic: string | null;
+  root: string | null;
+  depth: number | null;
+  includeTerminal: boolean;
+  includeHierarchy: boolean;
+  relationTypes: GraphRelationType[];
+}
+
+export function defaultGraphHashState(): GraphHashState {
+  return {
+    focus: null,
+    epic: null,
+    root: null,
+    depth: null,
+    includeTerminal: false,
+    includeHierarchy: true,
+    relationTypes: [],
+  };
+}
+
+function isGraphRelationType(value: string): value is GraphRelationType {
+  return (
+    value === "blocks" || value === "related_to" || value === "duplicates"
+  );
+}
+
+function parseBoolParam(raw: string | null): boolean | null {
+  if (raw === null) return null;
+  switch (raw.trim().toLowerCase()) {
+    case "true":
+    case "1":
+      return true;
+    case "false":
+    case "0":
+      return false;
+    default:
+      return null;
+  }
+}
+
 export function isGraphHash(hash: string): boolean {
   const raw = hash.startsWith("#") ? hash.slice(1) : hash;
   return raw === "graph" || raw.startsWith("graph?");
 }
 
-export function parseGraphFocusHash(hash: string): string | null {
+export function parseGraphHash(hash: string): GraphHashState {
+  const state = defaultGraphHashState();
   const raw = hash.startsWith("#") ? hash.slice(1) : hash;
-  if (!raw.startsWith("graph?")) return null;
+  if (!raw.startsWith("graph?")) return state;
   const params = new URLSearchParams(raw.slice("graph?".length));
-  const value = (params.get("focus") ?? "").trim();
-  return value || null;
+
+  const focus = (params.get("focus") ?? "").trim();
+  if (focus) state.focus = focus;
+
+  const epic = (params.get("epic") ?? "").trim();
+  const root = (params.get("root") ?? "").trim();
+  if (epic) {
+    state.epic = epic;
+  } else if (root) {
+    state.root = root;
+  }
+
+  if (!state.epic) {
+    const depthRaw = (params.get("depth") ?? "").trim();
+    if (/^\d+$/.test(depthRaw)) {
+      const parsed = Number.parseInt(depthRaw, 10);
+      if (parsed >= 1 && parsed <= 5) {
+        state.depth = parsed;
+      }
+    }
+  }
+
+  const includeTerminal = parseBoolParam(params.get("include_terminal"));
+  if (includeTerminal === true) {
+    state.includeTerminal = true;
+  }
+
+  const includeHierarchy = parseBoolParam(params.get("include_hierarchy"));
+  if (includeHierarchy === false) {
+    state.includeHierarchy = false;
+  }
+
+  const seen = new Set<GraphRelationType>();
+  for (const rawType of params.getAll("relation_type")) {
+    const value = rawType.trim();
+    if (isGraphRelationType(value) && !seen.has(value)) {
+      seen.add(value);
+      state.relationTypes.push(value);
+    }
+  }
+
+  return state;
+}
+
+export function buildGraphHash(state: Partial<GraphHashState>): string {
+  const params = new URLSearchParams();
+  const epic = typeof state.epic === "string" ? state.epic.trim() : "";
+  const root = typeof state.root === "string" ? state.root.trim() : "";
+  if (epic) {
+    params.set("epic", epic);
+  } else if (root) {
+    params.set("root", root);
+  }
+
+  if (
+    !epic &&
+    typeof state.depth === "number" &&
+    Number.isInteger(state.depth) &&
+    state.depth >= 1 &&
+    state.depth <= 5
+  ) {
+    params.set("depth", String(state.depth));
+  }
+
+  if (state.includeTerminal === true) {
+    params.set("include_terminal", "true");
+  }
+  if (state.includeHierarchy === false) {
+    params.set("include_hierarchy", "false");
+  }
+
+  if (Array.isArray(state.relationTypes)) {
+    const seen = new Set<GraphRelationType>();
+    for (const rawType of state.relationTypes) {
+      if (isGraphRelationType(rawType) && !seen.has(rawType)) {
+        seen.add(rawType);
+        params.append("relation_type", rawType);
+      }
+    }
+  }
+
+  const focus = typeof state.focus === "string" ? state.focus.trim() : "";
+  if (focus) {
+    params.set("focus", focus);
+  }
+
+  const query = params.toString();
+  return query ? `#graph?${query}` : "#graph";
+}
+
+export function isDefaultGraphScope(state: GraphHashState): boolean {
+  return (
+    !state.epic &&
+    !state.root &&
+    state.depth === null &&
+    !state.includeTerminal &&
+    state.includeHierarchy &&
+    state.relationTypes.length === 0
+  );
+}
+
+export function parseGraphFocusHash(hash: string): string | null {
+  return parseGraphHash(hash).focus;
 }
 
 export function buildGraphFocusHash(identifier: string | null): string {
-  const trimmed = typeof identifier === "string" ? identifier.trim() : "";
-  if (!trimmed) return "#graph";
-  const params = new URLSearchParams();
-  params.set("focus", trimmed);
-  return `#graph?${params.toString()}`;
+  return buildGraphHash({ focus: identifier });
 }
 
 export function normalizeIssueLookupId(value: string): string | null {

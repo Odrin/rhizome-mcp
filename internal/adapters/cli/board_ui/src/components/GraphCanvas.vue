@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, useId, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, useId, watch } from "vue";
 import {
   layoutFullGraph,
   layoutPreviewGraph,
@@ -15,6 +15,8 @@ import IssueLink from "./IssueLink.vue";
 import StatusLabel from "./StatusLabel.vue";
 import EmptyState from "./EmptyState.vue";
 import TruncationNotice from "./TruncationNotice.vue";
+
+const PAN_THRESHOLD_PX = 4;
 
 const props = withDefaults(
   defineProps<{
@@ -48,8 +50,23 @@ const markerBlocks = `arrow-blocks-${instanceId}`;
 const markerDuplicates = `arrow-duplicates-${instanceId}`;
 
 const viewportRef = ref<HTMLElement | null>(null);
+const svgRef = ref<SVGSVGElement | null>(null);
 const zoom = ref(100);
 const selectedId = ref<string | null>(null);
+const hoveredId = ref<string | null>(null);
+const isPanning = ref(false);
+
+interface PanState {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  startScrollLeft: number;
+  startScrollTop: number;
+  dragging: boolean;
+}
+let activePan: PanState | null = null;
+let suppressNextClick = false;
+let suppressTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
 const previewSelection = computed(() =>
   props.mode === "preview" ? selectPreviewGraph(props.graph) : null,
@@ -75,9 +92,18 @@ const unretainedEntryPoints = computed(() =>
   props.graph.entryPoints.filter((id) => !retainedIds.value.has(id)),
 );
 
-const focusedNode = computed<PositionedNode | null>(() => {
-  if (!selectedId.value) return null;
-  return layout.value.nodes.find((n) => n.id === selectedId.value) ?? null;
+const readoutNode = computed<PositionedNode | null>(() => {
+  // Pinned focus or pinned selection never gets hijacked by transient hover.
+  if (props.focusNodeId) {
+    return layout.value.nodes.find((n) => n.id === props.focusNodeId) ?? null;
+  }
+  if (selectedId.value) {
+    return layout.value.nodes.find((n) => n.id === selectedId.value) ?? null;
+  }
+  if (hoveredId.value) {
+    return layout.value.nodes.find((n) => n.id === hoveredId.value) ?? null;
+  }
+  return null;
 });
 
 const hasFocus = computed(() =>
@@ -99,6 +125,9 @@ watch(
   (nodes) => {
     if (selectedId.value && !nodes.some((n) => n.id === selectedId.value)) {
       selectedId.value = null;
+    }
+    if (hoveredId.value && !nodes.some((n) => n.id === hoveredId.value)) {
+      hoveredId.value = null;
     }
   },
 );
@@ -127,6 +156,7 @@ watch(
     if (next === prev) return;
     zoom.value = 100;
     selectedId.value = null;
+    hoveredId.value = null;
     await nextTick();
     viewportRef.value?.scrollTo({ left: 0, top: 0 });
   },
@@ -184,8 +214,145 @@ function edgeDirectionText(type: string): string {
 }
 
 function onFocusNode(node: PositionedNode) {
-  selectedId.value = node.id;
+  if (!props.focusNodeId) {
+    selectedId.value = node.id;
+  }
 }
+
+function onHoverNode(node: PositionedNode) {
+  hoveredId.value = node.id;
+}
+
+function onHoverLeave(node: PositionedNode) {
+  if (hoveredId.value === node.id) {
+    hoveredId.value = null;
+  }
+}
+
+function onSelectNode(node: PositionedNode) {
+  selectedId.value = node.id;
+  emit("select-node", node);
+}
+
+function clearSuppressTimer() {
+  if (suppressTimer !== null) {
+    globalThis.clearTimeout(suppressTimer);
+    suppressTimer = null;
+  }
+}
+
+function onPointerDown(event: PointerEvent) {
+  if (props.mode !== "full" || event.button !== 0) return;
+  const el = viewportRef.value;
+  if (!el) return;
+  activePan = {
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    startScrollLeft: el.scrollLeft,
+    startScrollTop: el.scrollTop,
+    dragging: false,
+  };
+}
+
+function onPointerMove(event: PointerEvent) {
+  if (!activePan || event.pointerId !== activePan.pointerId) return;
+  const el = viewportRef.value;
+  if (!el) return;
+  const dx = event.clientX - activePan.startX;
+  const dy = event.clientY - activePan.startY;
+  if (!activePan.dragging) {
+    if (Math.hypot(dx, dy) < PAN_THRESHOLD_PX) return;
+    activePan.dragging = true;
+    isPanning.value = true;
+    try {
+      el.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointer capture.
+    }
+  }
+  el.scrollLeft = activePan.startScrollLeft - dx;
+  el.scrollTop = activePan.startScrollTop - dy;
+}
+
+function endPan(event: PointerEvent) {
+  if (!activePan || event.pointerId !== activePan.pointerId) return;
+  const el = viewportRef.value;
+  const wasDragging = activePan.dragging;
+  if (wasDragging) {
+    suppressNextClick = true;
+    clearSuppressTimer();
+    suppressTimer = globalThis.setTimeout(() => {
+      suppressNextClick = false;
+      suppressTimer = null;
+    }, 0);
+    try {
+      if (el?.hasPointerCapture?.(event.pointerId)) {
+        el.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore synthetic events.
+    }
+  }
+  activePan = null;
+  isPanning.value = false;
+}
+
+function onViewportClickCapture(event: MouseEvent) {
+  if (!suppressNextClick) return;
+  event.preventDefault();
+  event.stopPropagation();
+  suppressNextClick = false;
+  clearSuppressTimer();
+}
+
+async function onViewportWheel(event: WheelEvent) {
+  if (props.mode !== "full" || !(event.ctrlKey || event.metaKey)) return;
+  const el = viewportRef.value;
+  if (!el || event.deltaY === 0) return;
+  event.preventDefault();
+
+  const prevZoom = zoom.value;
+  const factor = Math.exp(-event.deltaY * 0.002);
+  let nextZoom = Math.round(Math.max(25, Math.min(200, prevZoom * factor)));
+  if (nextZoom === prevZoom) {
+    nextZoom = Math.max(
+      25,
+      Math.min(200, prevZoom + (event.deltaY < 0 ? 1 : -1)),
+    );
+  }
+  if (nextZoom === prevZoom) return;
+
+  const svgEl = svgRef.value;
+  const svgRect = svgEl ? svgEl.getBoundingClientRect() : el.getBoundingClientRect();
+  const oldScale = prevZoom / 100;
+  const graphX = (event.clientX - svgRect.left) / oldScale;
+  const graphY = (event.clientY - svgRect.top) / oldScale;
+
+  zoom.value = nextZoom;
+  await nextTick();
+  const newScale = nextZoom / 100;
+  const newSvgRect = svgRef.value?.getBoundingClientRect();
+  if (newSvgRect) {
+    el.scrollLeft += newSvgRect.left + graphX * newScale - event.clientX;
+    el.scrollTop += newSvgRect.top + graphY * newScale - event.clientY;
+  }
+}
+
+watch(viewportRef, (el, _prev, onCleanup) => {
+  if (!el) return;
+  const listener = (event: WheelEvent) => {
+    void onViewportWheel(event);
+  };
+  el.addEventListener("wheel", listener, { passive: false });
+  onCleanup(() => {
+    el.removeEventListener("wheel", listener);
+  });
+});
+
+onUnmounted(() => {
+  clearSuppressTimer();
+});
 </script>
 
 <template>
@@ -200,9 +367,11 @@ function onFocusNode(node: PositionedNode) {
       role="toolbar"
       aria-label="Graph zoom controls"
     >
-      <span class="edge-key"
-        ><span><i class="legend-line"></i> Parent → child</span
-        ><span><i class="legend-line blocks"></i> Blocks</span></span
+      <span class="edge-key" data-graph-edge-legend
+        ><span><i class="legend-line contains"></i> Parent → child</span
+        ><span><i class="legend-line blocks"></i> Blocks</span
+        ><span><i class="legend-line related"></i> Related</span
+        ><span><i class="legend-line duplicates"></i> Duplicates</span></span
       ><slot name="toolbar-controls" />
       <button
         type="button"
@@ -232,26 +401,24 @@ function onFocusNode(node: PositionedNode) {
       </button>
     </div>
 
-    <div v-if="focusedNode" class="focused-readout" role="status">
-      <IssueLink :display-id="focusedNode.displayId" :id="focusedNode.id" />
-      <span> — {{ focusedNode.title }}</span>
-      <button
-        v-if="mode === 'full' && focusedNode.id !== focusNodeId"
-        type="button"
-        class="graph-btn readout-focus-btn"
-        @click="emit('select-node', focusedNode)"
-      >
-        Focus in graph
-      </button>
-    </div>
-
     <EmptyState
       v-if="!layout.nodes.length"
       message="No planning graph nodes."
     />
 
-    <div v-else ref="viewportRef" class="graph-viewport">
+    <div
+      v-else
+      ref="viewportRef"
+      class="graph-viewport"
+      :class="{ 'is-panning': isPanning }"
+      @pointerdown="onPointerDown"
+      @pointermove="onPointerMove"
+      @pointerup="endPan"
+      @pointercancel="endPan"
+      @click.capture="onViewportClickCapture"
+    >
       <svg
+        ref="svgRef"
         class="graph-svg"
         :viewBox="`0 0 ${layout.width} ${layout.height}`"
         :width="svgWidth"
@@ -343,7 +510,9 @@ function onFocusNode(node: PositionedNode) {
             v-for="node in layout.nodes"
             :key="node.id"
             :node="node"
+            :mode="mode"
             :selected="selectedId === node.id"
+            :hovered="hoveredId === node.id"
             :focused="Boolean(hasFocus && focusNodeId === node.id)"
             :connected="
               Boolean(
@@ -354,15 +523,32 @@ function onFocusNode(node: PositionedNode) {
             "
             :dimmed="Boolean(hasFocus && !highlightedNodeIds?.has(node.id))"
             @focus-node="onFocusNode"
-            @select-node="emit('select-node', $event)"
+            @hover-node="onHoverNode"
+            @hover-leave="onHoverLeave"
+            @select-node="onSelectNode"
           />
         </g>
       </svg>
     </div>
 
-    <div v-if="mode === 'preview'" class="preview-legend">
-      <span><i class="legend-line"></i> Parent → child</span
-      ><span><i class="legend-line blocks"></i> Blocks</span>
+    <div v-if="readoutNode" class="focused-readout" role="status">
+      <IssueLink :display-id="readoutNode.displayId" :id="readoutNode.id" />
+      <span> — {{ readoutNode.title }}</span>
+      <button
+        v-if="mode === 'full' && readoutNode.id !== focusNodeId"
+        type="button"
+        class="graph-btn readout-focus-btn"
+        @click="onSelectNode(readoutNode)"
+      >
+        Focus in graph
+      </button>
+    </div>
+
+    <div v-if="mode === 'preview'" class="preview-legend" data-graph-edge-legend>
+      <span><i class="legend-line contains"></i> Parent → child</span
+      ><span><i class="legend-line blocks"></i> Blocks</span
+      ><span><i class="legend-line related"></i> Related</span
+      ><span><i class="legend-line duplicates"></i> Duplicates</span>
     </div>
     <div v-if="showLegend" class="graph-legend" aria-label="Status legend">
       <StatusLabel
@@ -423,23 +609,26 @@ function onFocusNode(node: PositionedNode) {
   display: grid;
   min-width: 0;
 }
-.graph-preview-meta {
-  font: var(--small);
-  color: var(--muted);
-}
 .legend-line {
   display: inline-block;
-  width: 22px;
+  width: 20px;
   border-top: 2px solid var(--edge);
   vertical-align: middle;
 }
 .legend-line.blocks {
   border-top: 2px dashed var(--blocked);
 }
+.legend-line.related {
+  border-top: 2px dotted var(--muted);
+}
+.legend-line.duplicates {
+  border-top: 2px solid var(--review);
+}
 .preview-legend {
   display: flex;
+  flex-wrap: wrap;
   justify-content: center;
-  gap: var(--s5);
+  gap: var(--s2) var(--s4);
   text-align: center;
   padding: var(--s3);
   border-bottom: 1px solid var(--line);
@@ -448,7 +637,8 @@ function onFocusNode(node: PositionedNode) {
 }
 .edge-key {
   display: flex;
-  gap: var(--s5);
+  flex-wrap: wrap;
+  gap: var(--s2) var(--s4);
   margin-right: auto;
   color: var(--muted);
   font: var(--small);
@@ -512,6 +702,11 @@ function onFocusNode(node: PositionedNode) {
   min-height: 536px;
   display: flex;
   align-items: center;
+  cursor: grab;
+}
+.graph-canvas[data-graph-mode="full"] .graph-viewport.is-panning {
+  cursor: grabbing;
+  user-select: none;
 }
 .graph-canvas[data-graph-mode="full"] .graph-svg {
   margin: auto;
@@ -570,33 +765,6 @@ function onFocusNode(node: PositionedNode) {
   padding: var(--s5);
   font: var(--small);
   color: var(--muted);
-}
-.legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.legend-item i {
-  display: inline-block;
-  width: 18px;
-  height: 0;
-  border-top-width: 2px;
-}
-.swatch-contains {
-  border-top-style: solid;
-  border-top-color: var(--edge);
-}
-.swatch-blocks {
-  border-top-style: dashed;
-  border-top-color: var(--blocked);
-}
-.swatch-related {
-  border-top-style: dotted;
-  border-top-color: var(--muted);
-}
-.swatch-duplicates {
-  border-top-style: solid;
-  border-top-color: var(--review);
 }
 .unretained-entries {
   font: var(--small);

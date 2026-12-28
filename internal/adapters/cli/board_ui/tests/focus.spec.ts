@@ -50,6 +50,21 @@ test("focuses ISSUE-N and ULID locally without API calls per keystroke, highligh
     await expect(node5).toHaveAttribute("data-focus-state", "dimmed");
     await expect(node6).toHaveAttribute("data-focus-state", "dimmed");
 
+    // Hovering another node does NOT hijack the pinned focus summary.
+    await node4.locator(".graph-node-row").hover();
+    await expect(app.locator("[data-graph-focus-summary]")).toContainText("ISSUE-3");
+    await expect(node3).toHaveAttribute("data-focus-state", "focused");
+
+    // Clicking ISSUE-2 pins it in the inspector without navigating away.
+    await node2.locator(".graph-node-row").click();
+    await expect(page).toHaveURL(`${fixture.url}/#graph?focus=ISSUE-2`);
+    await expect(app.locator("[data-graph-focus-summary]")).toContainText("ISSUE-2");
+
+    // Navigate back to ISSUE-3 for the rest of the checks.
+    await page.goBack();
+    await expect(page).toHaveURL(`${fixture.url}/#graph?focus=ISSUE-3`);
+    await expect(node3).toHaveAttribute("data-focus-state", "focused");
+
     await expect(app.locator('path[data-edge-focused="true"]')).toHaveCount(2);
     expect(
       await app.locator('path[data-edge-dimmed="true"]').count(),

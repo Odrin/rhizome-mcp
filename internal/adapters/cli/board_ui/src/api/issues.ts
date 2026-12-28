@@ -30,6 +30,7 @@ export interface IssueListFilters {
   priorities: string[];
   types: string[];
   labels: string[];
+  parentIssueId?: string;
   isClaimable: "any" | "true" | "false";
   isBlocked: "any" | "true" | "false";
   includeArchived: boolean;
@@ -82,6 +83,7 @@ export function defaultIssueListFilters(): IssueListFilters {
     priorities: [],
     types: [],
     labels: [],
+    parentIssueId: "",
     isClaimable: "any",
     isBlocked: "any",
     includeArchived: false,
@@ -114,6 +116,9 @@ export function buildIssuesQueryParams(
   }
   for (const label of filters.labels ?? []) {
     if (label.trim()) params.append("label", label.trim());
+  }
+  if (filters.parentIssueId?.trim()) {
+    params.set("parent_issue_id", filters.parentIssueId.trim());
   }
   if (filters.isClaimable === "true" || filters.isClaimable === "false") {
     params.set("is_claimable", filters.isClaimable);
@@ -200,6 +205,13 @@ export function parseIssuesHash(hash: string): {
     .getAll("label")
     .map((v) => v.trim())
     .filter(Boolean);
+
+  if (queryParams.getAll("parent_issue_id").length === 1) {
+    const parentId = queryParams.get("parent_issue_id")?.trim() ?? "";
+    if (parentId) {
+      filters.parentIssueId = parentId;
+    }
+  }
 
   const claimable =
     queryParams.getAll("is_claimable").length === 1

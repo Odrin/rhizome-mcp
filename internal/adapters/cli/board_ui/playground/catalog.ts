@@ -153,6 +153,7 @@ export const catalog: readonly CatalogItem[] = [
       "dependency",
       "cycle",
       "wide",
+      "barycenter",
       "truncated",
       "large",
     ],

@@ -390,7 +390,7 @@ test("issues and graph issue navigation preserve exact return context across rel
     await expect(app.locator("[data-graph-focus-summary]")).toContainText("ISSUE-1");
     await app
       .locator("[data-graph-focus-summary]")
-      .getByRole("link", { name: "ISSUE-1" })
+      .getByRole("link", { name: "ISSUE-1", exact: true })
       .click();
     await expect(page).toHaveURL(`${fixture.url}/issues/ISSUE-1`);
     const backGraph = app.getByRole("link", { name: "← Back to graph" });
@@ -398,6 +398,66 @@ test("issues and graph issue navigation preserve exact return context across rel
     await backGraph.click();
     await expect(page).toHaveURL(/\/#graph\?focus=ISSUE-1$/);
     await expect(app.locator("[data-graph-focus-summary]")).toContainText("ISSUE-1");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("epic / parent_issue_id filter syncs URL, SavedViews, and clears cleanly", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "empty");
+  const app = page.locator("#board-app");
+  try {
+    await fixture.plan(
+      [
+        { ref: "e1", type: "epic", title: "Payments epic", status: "open", priority: "high" },
+        { ref: "e2", type: "epic", title: "Auth epic", status: "open", priority: "medium" },
+        { ref: "t1", type: "task", title: "Payments child", status: "ready", priority: "high", parent_ref: "e1" },
+        { ref: "t2", type: "task", title: "Auth child", status: "ready", priority: "medium", parent_ref: "e2" },
+      ],
+      [],
+    );
+
+    await page.goto(`${fixture.url}/#issues`);
+    await expect(app.locator(".connection")).toHaveText("Live");
+    await expect(app.locator("[data-registry-list] .registry-row")).toHaveCount(4);
+
+    const epicFilter = app.locator("[data-issues-epic-filter]");
+    await epicFilter.getByLabel("Known epics").selectOption("ISSUE-1");
+    await expect(page).toHaveURL(/\/#issues\?parent_issue_id=ISSUE-1$/);
+    await expect(app.locator("[data-registry-list] .registry-row")).toHaveCount(1);
+    await expect(app.locator("[data-registry-list]")).toContainText("Payments child");
+
+    // Save filtered epic view in SavedViews and restore after clearing.
+    await app.locator("[data-saved-views-toggle]").click();
+    const panel = app.locator("[data-saved-views]");
+    await panel.getByLabel("View name").fill("Payments issues");
+    await panel.locator("[data-save-view-btn]").click();
+    await expect(panel.locator('[data-saved-view-name="Payments issues"]')).toContainText(
+      "/#issues?parent_issue_id=ISSUE-1",
+    );
+
+    // Clear resets parent_issue_id cleanly.
+    await epicFilter.getByRole("button", { name: "Clear" }).click();
+    await expect(page).toHaveURL(/\/#issues$/);
+    await expect(app.locator("[data-registry-list] .registry-row")).toHaveCount(4);
+
+    // Restore from SavedViews brings back ISSUE-1 children.
+    await panel
+      .locator('[data-saved-view-name="Payments issues"]')
+      .getByRole("button", { name: "Open" })
+      .click();
+    await expect(page).toHaveURL(/\/#issues\?parent_issue_id=ISSUE-1$/);
+    await expect(app.locator("[data-registry-list] .registry-row")).toHaveCount(1);
+    await expect(app.locator("[data-registry-list]")).toContainText("Payments child");
+
+    // Free text input supports switching to ISSUE-2.
+    await epicFilter.getByLabel("Epic / Parent").fill("ISSUE-2");
+    await app.getByRole("button", { name: "Apply" }).click();
+    await expect(page).toHaveURL(/\/#issues\?parent_issue_id=ISSUE-2$/);
+    await expect(app.locator("[data-registry-list]")).toContainText("Auth child");
   } finally {
     await fixture.close();
   }

@@ -74,6 +74,15 @@ test("saves, renames, deletes opt-in views without automatic storage and restore
     await panel.getByLabel("Restore copied path").fill("/#graph?focus=ISSUE-999");
     await panel.locator("[data-restore-path-btn]").click();
     await expect(app.locator("[data-graph-focus-missing]")).toContainText("ISSUE-999");
+
+    // 5. Save and restore a scoped graph URL cleanly.
+    const scopedPath = "/#graph?root=ISSUE-1&depth=2&include_terminal=true&include_hierarchy=false&relation_type=blocks";
+    await panel.getByLabel("Restore copied path").fill(scopedPath);
+    await panel.locator("[data-restore-path-btn]").click();
+    await expect(page).toHaveURL(`${fixture2.url}${scopedPath}`);
+    await panel.getByLabel("View name").fill("Scoped root graph");
+    await panel.locator("[data-save-view-btn]").click();
+    await expect(panel.locator('[data-saved-view-name="Scoped root graph"]')).toContainText(scopedPath);
   } finally {
     await fixture1.close();
     await fixture2.close();

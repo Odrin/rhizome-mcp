@@ -21,9 +21,24 @@ test("graph variants render arrows, keyboard labels, edge list, zoom/fit, and ho
   await page.goto("/playground/?example=graph&variant=preview");
   await expect(page.locator(".graph-node-row")).toHaveCount(4);
   await expect(page.locator(".preview-legend")).toContainText("Parent → child");
+  await expect(page.locator(".preview-legend")).toContainText("Blocks");
+  await expect(page.locator(".preview-legend")).toContainText("Related");
+  await expect(page.locator(".preview-legend")).toContainText("Duplicates");
   await expect(page.locator(".truncation")).toHaveCount(0);
 
   await page.goto("/playground/?example=graph&variant=dependency");
+  // Complete 4-type legend in full toolbar.
+  await expect(page.locator("[data-graph-edge-legend]")).toContainText("Parent → child");
+  await expect(page.locator("[data-graph-edge-legend]")).toContainText("Blocks");
+  await expect(page.locator("[data-graph-edge-legend]")).toContainText("Related");
+  await expect(page.locator("[data-graph-edge-legend]")).toContainText("Duplicates");
+  // Compact type and priority badges render on nodes.
+  await expect(
+    page.locator('[data-node-id="epic"][data-node-type="epic"][data-node-priority="high"]'),
+  ).toBeVisible();
+  await expect(
+    page.locator('[data-node-id="t1"][data-node-type="task"][data-node-priority="critical"]'),
+  ).toBeVisible();
   // Directed edges have marker-end; related_to does not.
   await expect(page.locator('path[data-edge-type="blocks"]')).toHaveAttribute(
     "marker-end",
@@ -60,6 +75,43 @@ test("graph variants render arrows, keyboard labels, edge list, zoom/fit, and ho
   const fitText = await page.locator(".zoom-readout").innerText();
   expect(Number.parseInt(fitText, 10)).toBeGreaterThanOrEqual(25);
   expect(Number.parseInt(fitText, 10)).toBeLessThanOrEqual(200);
+
+  // Plain click pins readout without navigating; hovering another node does not hijack it.
+  const depUrl = page.url();
+  await page.locator('[data-node-id="t1"] .graph-node-row').click();
+  await expect(page).toHaveURL(depUrl);
+  await expect(page.locator(".focused-readout")).toContainText("Blocker issue");
+  await page.locator('[data-node-id="t2"] .graph-node-row').hover();
+  await expect(page.locator(".focused-readout")).toContainText("Blocker issue");
+
+  // Ctrl+wheel zoom changes percentage within bounds.
+  const viewportBox = await page.locator(".graph-viewport").boundingBox();
+  expect(viewportBox).not.toBeNull();
+  await page.mouse.move(
+    viewportBox!.x + viewportBox!.width / 2,
+    viewportBox!.y + viewportBox!.height / 2,
+  );
+  await page.keyboard.down("Control");
+  await page.mouse.wheel(0, -120);
+  await page.keyboard.up("Control");
+  const wheelZoom = Number.parseInt(
+    await page.locator(".zoom-readout").innerText(),
+    10,
+  );
+  expect(wheelZoom).toBeGreaterThan(25);
+  expect(wheelZoom).toBeLessThanOrEqual(200);
+
+  // Barycenter variant clusters epic children adjacently.
+  await page.goto("/playground/?example=graph&variant=barycenter");
+  const yOf = async (id: string) =>
+    Number.parseFloat(
+      (await page.locator(`[data-node-id="${id}"] .node-box`).getAttribute("y")) ?? "0",
+    );
+  const y1a = await yOf("c1a");
+  const y1b = await yOf("c1b");
+  const y2a = await yOf("c2a");
+  const y2b = await yOf("c2b");
+  expect(Math.max(y1a, y1b)).toBeLessThan(Math.min(y2a, y2b));
 
   // Truncated variant shows honest server truncation AND unretained entry point link.
   await page.goto("/playground/?example=graph&variant=truncated");

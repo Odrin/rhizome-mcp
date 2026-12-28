@@ -1,4 +1,9 @@
 import { ref } from "vue";
+import {
+  buildGraphHash,
+  normalizeIssueLookupId,
+  parseGraphHash,
+} from "../graph/focus";
 import { isCanonicalUlid } from "../prompts/types";
 
 export type SavedViewKind = "search" | "graph" | "issues" | "overview";
@@ -91,14 +96,24 @@ export function normalizeSafeBoardPath(raw: string): string | null {
       return "/";
     }
     if (/^#graph(?:\?.*)?$/i.test(hash)) {
-      const qIdx = hash.indexOf("?");
-      if (qIdx < 0) return "/#graph";
-      const params = new URLSearchParams(hash.slice(qIdx + 1));
-      const focus = (params.get("focus") ?? "").trim();
-      if (!focus) return "/#graph";
-      const clean = new URLSearchParams();
-      clean.set("focus", focus);
-      return `/#graph?${clean.toString()}`;
+      const parsedGraph = parseGraphHash(hash);
+      const safeEpic = parsedGraph.epic
+        ? normalizeIssueLookupId(parsedGraph.epic)
+        : null;
+      const safeRoot =
+        !safeEpic && parsedGraph.root
+          ? normalizeIssueLookupId(parsedGraph.root)
+          : null;
+      const normalizedHash = buildGraphHash({
+        focus: parsedGraph.focus,
+        epic: safeEpic,
+        root: safeRoot,
+        depth: safeEpic ? null : parsedGraph.depth,
+        includeTerminal: parsedGraph.includeTerminal,
+        includeHierarchy: parsedGraph.includeHierarchy,
+        relationTypes: parsedGraph.relationTypes,
+      });
+      return `/${normalizedHash}`;
     }
     if (/^#issues(?:\?.*)?$/i.test(hash)) {
       const qIdx = hash.indexOf("?");

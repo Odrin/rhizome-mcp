@@ -209,6 +209,28 @@ watchEffect(() => {
   document.title = documentTitle.value;
 });
 
+const knownEpics = computed(() => {
+  if (!boardLive) return [];
+  const epics: { id: string; displayId: string; title: string }[] = [];
+  for (const node of boardLive.data.value.planning_graph.nodes) {
+    if (String(node.type ?? "").toLowerCase() !== "epic") continue;
+    const id = typeof node.id === "string" ? node.id.trim() : "";
+    if (!id) continue;
+    const displayId =
+      typeof node.display_id === "string" && node.display_id.trim()
+        ? node.display_id.trim()
+        : id;
+    epics.push({
+      id,
+      displayId,
+      title: typeof node.title === "string" ? node.title : displayId,
+    });
+  }
+  return epics.sort((a, b) =>
+    a.displayId.localeCompare(b.displayId, undefined, { numeric: true }),
+  );
+});
+
 const issueDisplayById = computed<Map<string, string>>(() => {
   const map = new Map<string, string>();
   if (!boardLive) return map;
@@ -253,6 +275,9 @@ const issueDisplayById = computed<Map<string, string>>(() => {
         :data="boardLive.data.value"
         :status="boardLive.status.value"
         :last-success="boardLive.lastSuccess.value"
+        :project-id="shellProjectId"
+        :board-revision="boardRevision"
+        :known-epics="knownEpics"
       />
       <Issues
         v-else-if="seed.page === 'board' && boardLive && active === 'issues'"
@@ -261,6 +286,7 @@ const issueDisplayById = computed<Map<string, string>>(() => {
         :last-success="boardLive.lastSuccess.value"
         :board-revision="boardRevision"
         :data-generated-at="boardLive.data.value.generated_at"
+        :known-epics="knownEpics"
       />
       <Overview
         v-else-if="seed.page === 'board' && boardLive"

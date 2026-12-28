@@ -25,6 +25,12 @@ import EmptyState from "../components/EmptyState.vue";
 import IssueLink from "../components/IssueLink.vue";
 import StatusLabel from "../components/StatusLabel.vue";
 
+export interface KnownEpicOption {
+  id: string;
+  displayId: string;
+  title: string;
+}
+
 const props = withDefaults(
   defineProps<{
     projectId?: string;
@@ -32,11 +38,13 @@ const props = withDefaults(
     lastSuccess: Date | null;
     boardRevision?: string;
     dataGeneratedAt?: string;
+    knownEpics?: KnownEpicOption[];
   }>(),
   {
     projectId: undefined,
     boardRevision: "",
     dataGeneratedAt: "",
+    knownEpics: () => [],
   },
 );
 
@@ -44,12 +52,16 @@ const statusSelectId = useId();
 const prioritySelectId = useId();
 const typeSelectId = useId();
 const labelInputId = useId();
+const epicInputId = useId();
+const epicSelectId = useId();
+const epicDatalistId = useId();
 const claimableSelectId = useId();
 const sortSelectId = useId();
 const archivedCheckboxId = useId();
 
 const filters = ref<IssueListFilters>(defaultIssueListFilters());
 const labelDraft = ref("");
+const epicDraft = ref("");
 const items = ref<IssueListItemDTO[]>([]);
 const nextCursor = ref<string | null>(null);
 const hasMore = ref(false);
@@ -125,6 +137,17 @@ const selectedType = computed(() =>
       ? ""
       : "__multi__",
 );
+
+const selectedEpic = computed(() => {
+  const current = (filters.value.parentIssueId ?? "").trim().toUpperCase();
+  if (!current) return "";
+  const match = props.knownEpics.find(
+    (epic) =>
+      epic.displayId.toUpperCase() === current ||
+      epic.id.toUpperCase() === current,
+  );
+  return match ? match.displayId : "__custom__";
+});
 
 function cancelActive(): void {
   if (abortController) {
@@ -218,6 +241,7 @@ function syncFromHash(): void {
   const parsed = parseIssuesHash(window.location.hash);
   filters.value = parsed.filters;
   labelDraft.value = parsed.filters.labels.join(", ");
+  epicDraft.value = parsed.filters.parentIssueId ?? "";
   activeQueryParams = parsed.queryParams;
   void loadPage({ append: false });
 }
@@ -287,18 +311,39 @@ function onSortChange(event: Event): void {
   });
 }
 
-function applyLabels(): void {
-  const parsed = labelDraft.value
+function onEpicSelectChange(event: Event): void {
+  const value = (event.target as HTMLSelectElement).value;
+  if (value === "__custom__") return;
+  epicDraft.value = value;
+  commitFilters({
+    ...filters.value,
+    parentIssueId: value,
+  });
+}
+
+function clearEpicFilter(): void {
+  epicDraft.value = "";
+  commitFilters({
+    ...filters.value,
+    parentIssueId: "",
+  });
+}
+
+function applyTextFilters(): void {
+  const parsedLabels = labelDraft.value
     .split(",")
     .map((entry) => entry.trim())
     .filter(Boolean);
   commitFilters({
     ...filters.value,
-    labels: parsed,
+    labels: parsedLabels,
+    parentIssueId: epicDraft.value.trim(),
   });
 }
 
 function resetFilters(): void {
+  epicDraft.value = "";
+  labelDraft.value = "";
   commitFilters(defaultIssueListFilters());
 }
 
@@ -394,7 +439,7 @@ onUnmounted(() => {
     </div>
 
     <section class="board-panel">
-      <form class="registry-filters" @submit.prevent="applyLabels">
+      <form class="registry-filters" @submit.prevent="applyTextFilters">
         <div class="filter-field">
           <label :for="statusSelectId">Status</label>
           <select
@@ -475,6 +520,57 @@ onUnmounted(() => {
             <option value="updated_desc">Recently updated</option>
             <option value="sequence_desc">Highest ID</option>
           </select>
+        </div>
+
+        <div class="filter-field filter-epic" data-issues-epic-filter>
+          <label :for="epicInputId">Epic / Parent</label>
+          <div class="epic-filter-row">
+            <select
+              v-if="knownEpics.length"
+              :id="epicSelectId"
+              aria-label="Known epics"
+              :value="selectedEpic"
+              @change="onEpicSelectChange"
+            >
+              <option value="">All epics</option>
+              <option
+                v-for="epic in knownEpics"
+                :key="epic.id"
+                :value="epic.displayId"
+              >
+                {{ epic.displayId }} — {{ epic.title }}
+              </option>
+              <option v-if="selectedEpic === '__custom__'" value="__custom__">
+                Custom ({{ filters.parentIssueId }})
+              </option>
+            </select>
+            <div class="label-input-row">
+              <input
+                :id="epicInputId"
+                v-model="epicDraft"
+                type="text"
+                :list="epicDatalistId"
+                placeholder="ISSUE-N or ULID"
+              />
+              <datalist :id="epicDatalistId">
+                <option
+                  v-for="epic in knownEpics"
+                  :key="epic.id"
+                  :value="epic.displayId"
+                >
+                  {{ epic.displayId }} — {{ epic.title }}
+                </option>
+              </datalist>
+              <button
+                v-if="epicDraft || filters.parentIssueId"
+                type="button"
+                class="registry-btn secondary"
+                @click="clearEpicFilter"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
         </div>
 
         <div class="filter-field filter-labels">
@@ -714,8 +810,14 @@ onUnmounted(() => {
 .filter-field select {
   padding-right: 30px;
 }
-.filter-labels {
+.filter-labels,
+.filter-epic {
   grid-column: span 2;
+}
+.epic-filter-row {
+  display: grid;
+  gap: var(--s1);
+  min-width: 0;
 }
 .label-input-row {
   display: flex;
@@ -896,7 +998,8 @@ onUnmounted(() => {
   color: var(--blocked);
 }
 @media (max-width: 640px) {
-  .filter-labels {
+  .filter-labels,
+  .filter-epic {
     grid-column: 1 / -1;
   }
   .registry-row-actions {

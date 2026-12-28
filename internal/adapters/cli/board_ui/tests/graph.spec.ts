@@ -1,8 +1,134 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { BoardFixture, expect, root, test } from "./fixtures.js";
-import { computeGraphLayers } from "../src/graph/layout.ts";
+import { computeGraphLayers, layoutFullGraph, type GraphEdgeInput, type GraphNodeInput } from "../src/graph/layout.ts";
 import { renderMermaid } from "../src/graph/mermaid.ts";
+import { parseGraphHash, buildGraphHash } from "../src/graph/focus.ts";
+import { normalizeSafeBoardPath } from "../src/composables/useSavedViews.ts";
+
+function countCrossingsBetweenLayers(
+  nodes: { id: string; y: number; layer: number }[],
+  edges: GraphEdgeInput[],
+  leftLayer: number,
+  rightLayer: number,
+): number {
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const cross = edges.filter((e) => {
+    const s = byId.get(e.source_issue_id);
+    const t = byId.get(e.target_issue_id);
+    return s && t && s.layer === leftLayer && t.layer === rightLayer;
+  });
+  let crossings = 0;
+  for (let i = 0; i < cross.length; i += 1) {
+    for (let j = i + 1; j < cross.length; j += 1) {
+      const a = cross[i]!;
+      const b = cross[j]!;
+      const sy1 = byId.get(a.source_issue_id)!.y;
+      const ty1 = byId.get(a.target_issue_id)!.y;
+      const sy2 = byId.get(b.source_issue_id)!.y;
+      const ty2 = byId.get(b.target_issue_id)!.y;
+      if ((sy1 - sy2) * (ty1 - ty2) < 0) crossings += 1;
+    }
+  }
+  return crossings;
+}
+
+test("barycenter ordering clusters epic children, reduces crossings deterministically, and stays <16ms for 500 nodes", () => {
+  const epicNodes: GraphNodeInput[] = [
+    { id: "e1", displayId: "ISSUE-1", title: "Epic 1", effectiveStatus: "open", type: "epic" },
+    { id: "e2", displayId: "ISSUE-2", title: "Epic 2", effectiveStatus: "open", type: "epic" },
+    { id: "c2a", displayId: "ISSUE-3", title: "E2 child A", effectiveStatus: "ready", type: "task" },
+    { id: "c1a", displayId: "ISSUE-4", title: "E1 child A", effectiveStatus: "ready", type: "task" },
+    { id: "c2b", displayId: "ISSUE-5", title: "E2 child B", effectiveStatus: "ready", type: "task" },
+    { id: "c1b", displayId: "ISSUE-6", title: "E1 child B", effectiveStatus: "ready", type: "task" },
+  ];
+  const epicEdges: GraphEdgeInput[] = [
+    { source_issue_id: "e1", target_issue_id: "c1a", type: "contains" },
+    { source_issue_id: "e1", target_issue_id: "c1b", type: "contains" },
+    { source_issue_id: "e2", target_issue_id: "c2a", type: "contains" },
+    { source_issue_id: "e2", target_issue_id: "c2b", type: "contains" },
+  ];
+  const laid = layoutFullGraph(epicNodes, epicEdges);
+  expect(countCrossingsBetweenLayers(laid.nodes, epicEdges, 0, 1)).toBe(0);
+
+  // Determinism check: repeated layout produces byte-identical coordinates.
+  const laidAgain = layoutFullGraph(epicNodes, epicEdges);
+  expect(laidAgain).toEqual(laid);
+
+  // Backward + forward pass reduces blocks edge crossings to zero.
+  const blockNodes: GraphNodeInput[] = [
+    { id: "a", displayId: "ISSUE-1", title: "A", effectiveStatus: "ready" },
+    { id: "b", displayId: "ISSUE-2", title: "B", effectiveStatus: "ready" },
+    { id: "d", displayId: "ISSUE-4", title: "D", effectiveStatus: "blocked" },
+    { id: "c", displayId: "ISSUE-3", title: "C", effectiveStatus: "blocked" },
+    { id: "f", displayId: "ISSUE-6", title: "F", effectiveStatus: "blocked" },
+    { id: "e", displayId: "ISSUE-5", title: "E", effectiveStatus: "blocked" },
+  ];
+  const blockEdges: GraphEdgeInput[] = [
+    { source_issue_id: "a", target_issue_id: "c", type: "blocks" },
+    { source_issue_id: "b", target_issue_id: "d", type: "blocks" },
+    { source_issue_id: "c", target_issue_id: "e", type: "blocks" },
+    { source_issue_id: "d", target_issue_id: "f", type: "blocks" },
+  ];
+  const blockLayout = layoutFullGraph(blockNodes, blockEdges);
+  expect(countCrossingsBetweenLayers(blockLayout.nodes, blockEdges, 0, 1)).toBe(0);
+  expect(countCrossingsBetweenLayers(blockLayout.nodes, blockEdges, 1, 2)).toBe(0);
+
+  // 500-node layout stays under 16ms after JIT warmup.
+  const largeNodes: GraphNodeInput[] = Array.from({ length: 500 }, (_, i) => ({
+    id: `n-${i}`,
+    displayId: `ISSUE-${i + 1}`,
+    title: `Node ${i + 1}`,
+    effectiveStatus: i % 3 === 0 ? "blocked" : "ready",
+    type: i < 20 ? "epic" : "task",
+  }));
+  const largeEdges: GraphEdgeInput[] = [];
+  for (let i = 20; i < 500; i += 1) {
+    largeEdges.push({
+      source_issue_id: largeNodes[i % 20]!.id,
+      target_issue_id: largeNodes[i]!.id,
+      type: "contains",
+    });
+    if (i >= 40 && i % 2 === 0) {
+      largeEdges.push({
+        source_issue_id: largeNodes[i - 20]!.id,
+        target_issue_id: largeNodes[i]!.id,
+        type: "blocks",
+      });
+    }
+  }
+  layoutFullGraph(largeNodes, largeEdges); // warmup
+  const start = performance.now();
+  const largeResult = layoutFullGraph(largeNodes, largeEdges);
+  const elapsed = performance.now() - start;
+  expect(largeResult.nodes).toHaveLength(500);
+  expect(elapsed, `500-node layout took ${elapsed.toFixed(2)}ms`).toBeLessThan(16);
+});
+
+test("graph hash parsing and saved views normalize scoped graph params cleanly", () => {
+  const parsed = parseGraphHash(
+    "#graph?epic=ISSUE-1&depth=3&include_terminal=1&include_hierarchy=0&relation_type=blocks&relation_type=related_to&relation_type=bogus&focus=ISSUE-2",
+  );
+  expect(parsed).toEqual({
+    focus: "ISSUE-2",
+    epic: "ISSUE-1",
+    root: null,
+    depth: null, // omitted when epic is set
+    includeTerminal: true,
+    includeHierarchy: false,
+    relationTypes: ["blocks", "related_to"],
+  });
+  expect(buildGraphHash(parsed)).toBe(
+    "#graph?epic=ISSUE-1&include_terminal=true&include_hierarchy=false&relation_type=blocks&relation_type=related_to&focus=ISSUE-2",
+  );
+  expect(
+    normalizeSafeBoardPath(
+      "/#graph?root=issue-2&depth=2&include_terminal=1&include_hierarchy=0&relation_type=blocks&unknown=evil",
+    ),
+  ).toBe(
+    "/#graph?root=ISSUE-2&depth=2&include_terminal=true&include_hierarchy=false&relation_type=blocks",
+  );
+});
 
 test("TS layout and Mermaid match Go golden fixture byte-for-byte", async () => {
   const raw = await readFile(
@@ -40,9 +166,14 @@ test("real board serves preview on overview, full graph on /#graph with single S
   const fixture = await BoardFixture.create(binary, "seeded");
   const app = page.locator("#board-app");
   const sseRequests: string[] = [];
+  const graphApiRequests: string[] = [];
   page.on("request", (req) => {
-    if (new URL(req.url()).pathname === "/api/events") {
+    const pathname = new URL(req.url()).pathname;
+    if (pathname === "/api/events") {
       sseRequests.push(req.url());
+    }
+    if (pathname === "/api/graph") {
+      graphApiRequests.push(req.url());
     }
   });
   try {
@@ -52,13 +183,39 @@ test("real board serves preview on overview, full graph on /#graph with single S
     await expect(app.locator(".preview-numbers")).toContainText("4 of 6");
     await expect(app.locator('.graph-canvas[data-graph-mode="preview"] .graph-node-row')).toHaveCount(4);
 
-    // Pure hash transition to /#graph keeps ONE SSE subscription.
+    // Pure hash transition to /#graph keeps ONE SSE subscription and makes ZERO /api/graph requests.
     await app.getByRole("link", { name: "Open graph →" }).click();
     await expect(
       app.getByRole("heading", { name: "Planning graph", exact: true }),
     ).toBeVisible();
     await expect(app.locator(".graph-node-row")).toHaveCount(6);
     expect(sseRequests).toHaveLength(1);
+    expect(graphApiRequests).toEqual([]);
+
+    // Complete 4-type legend and Copy Mermaid button outside <summary>.
+    await expect(app.locator("[data-graph-edge-legend]")).toContainText("Parent → child");
+    await expect(app.locator("[data-graph-edge-legend]")).toContainText("Blocks");
+    await expect(app.locator("[data-graph-edge-legend]")).toContainText("Related");
+    await expect(app.locator("[data-graph-edge-legend]")).toContainText("Duplicates");
+    const mermaidCard = app.locator(".mermaid-card");
+    const copyMermaidBtn = app.getByRole("button", { name: "Copy Mermaid" });
+    await page.evaluate(() => {
+      (window as unknown as { __mermaidWrites: string[] }).__mermaidWrites = [];
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            (window as unknown as { __mermaidWrites: string[] }).__mermaidWrites.push(text);
+          },
+        },
+      });
+    });
+    await expect(copyMermaidBtn).toBeVisible();
+    await copyMermaidBtn.click();
+    await expect.poll(() =>
+      page.evaluate(() => (window as unknown as { __mermaidWrites: string[] }).__mermaidWrites.at(-1) ?? ""),
+    ).toContain("graph TD");
+    await expect(mermaidCard).not.toHaveAttribute("open", /.*/);
 
     // Verify arrow direction for A blocks B and contains.
     await expect(app.locator('path[data-edge-type="blocks"]')).toHaveAttribute(
@@ -76,7 +233,6 @@ test("real board serves preview on overview, full graph on /#graph with single S
     await app.getByRole("button", { name: "Zoom in" }).click();
     await expect(app.locator(".zoom-readout")).toHaveText("125%");
 
-    const mermaidCard = app.locator(".mermaid-card");
     await mermaidCard.locator("summary").click();
     await expect(mermaidCard).toHaveAttribute("open", "");
     await expect(mermaidCard.locator("pre")).toContainText("graph TD");
@@ -140,6 +296,159 @@ test("real board serves preview on overview, full graph on /#graph with single S
     await expect(app.locator('.graph-canvas[data-graph-mode="full"]')).toBeVisible();
     await app.locator(".graph-edge-details summary").click();
     await expect(app.locator(".graph-edge-list")).toContainText("blocks");
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("scoped /api/graph supports epic/root/depth/terminal/relation filters, ETag 304, errors, click-to-inspect, and pan/zoom", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "empty");
+  const app = page.locator("#board-app");
+  const graphResponses: { url: string; status: number; ifNoneMatch: string | undefined }[] = [];
+  page.on("response", (resp) => {
+    const reqUrl = new URL(resp.url());
+    if (reqUrl.pathname === "/api/graph") {
+      graphResponses.push({
+        url: `${reqUrl.pathname}${reqUrl.search}`,
+        status: resp.status(),
+        ifNoneMatch: resp.request().headers()["if-none-match"],
+      });
+    }
+  });
+
+  try {
+    await fixture.plan(
+      [
+        { ref: "e1", type: "epic", title: "Payments epic", status: "open", priority: "high" },
+        { ref: "e2", type: "epic", title: "Auth epic", status: "open", priority: "medium" },
+        { ref: "t1", type: "task", title: "Stripe client", status: "ready", priority: "critical", parent_ref: "e1" },
+        { ref: "t2", type: "task", title: "Webhook handler", status: "ready", priority: "high", parent_ref: "e1" },
+        { ref: "t3", type: "task", title: "Done migration", status: "done", priority: "low", parent_ref: "e1" },
+        { ref: "t4", type: "task", title: "Token verifier", status: "ready", priority: "medium", parent_ref: "e2" },
+      ],
+      [
+        { source_ref: "t1", target_ref: "t2", type: "blocks" },
+        { source_ref: "t2", target_ref: "t4", type: "blocks" },
+      ],
+    );
+
+    await page.goto(`${fixture.url}/#graph`);
+    await expect(app.locator(".connection")).toHaveText("Live");
+    await expect(app.locator(".graph-node-row")).toHaveCount(5);
+    expect(graphResponses).toEqual([]);
+
+    // Scope bar -> Epic mode hides Depth selector and scopes via GET /api/graph.
+    const scopeBar = app.locator("[data-graph-scope-bar]");
+    await scopeBar.getByLabel("Scope").selectOption("epic");
+    await expect(scopeBar.getByLabel("Depth")).toHaveCount(0);
+    await scopeBar.getByLabel("Known epic").selectOption("ISSUE-1");
+    await expect(page).toHaveURL(/\/#graph\?epic=ISSUE-1$/);
+    await expect(app.locator(".graph-node-row")).toHaveCount(3);
+    await expect(app.locator("[data-graph-cross-boundary]")).toContainText("Incoming: 0 · Outgoing: 1");
+
+    // Include done/cancelled brings in ISSUE-5.
+    await scopeBar.getByLabel("Include done/cancelled").check();
+    await expect(page).toHaveURL(/include_terminal=true/);
+    await expect(app.locator(".graph-node-row")).toHaveCount(4);
+
+    // Click-to-inspect pins inspector in #graph URL without navigating away; hover does not hijack.
+    await app.locator('.graph-node-row[href="/issues/ISSUE-3"]').click();
+    await expect(page).toHaveURL(/\/#graph\?.*epic=ISSUE-1.*include_terminal=true.*focus=ISSUE-3/);
+    await expect(page).not.toHaveURL(/\/issues\//);
+    const summary = app.locator("[data-graph-focus-summary]");
+    await expect(summary).toContainText("Stripe client");
+    await expect(summary).toContainText("critical");
+    await expect(summary.getByRole("link", { name: "Open ISSUE-3 →" })).toHaveAttribute(
+      "href",
+      "/issues/ISSUE-3",
+    );
+    await app.locator('.graph-node-row[href="/issues/ISSUE-4"]').hover();
+    await expect(summary).toContainText("Stripe client");
+
+    // Revalidate on live mutation (unrelated auth task) yields conditional 304 for ISSUE-1 scope.
+    await fixture.call("update_issue", {
+      issue_id: "ISSUE-6",
+      expected_version: 1,
+      changes: { title: "Updated auth token verifier" },
+    });
+    await expect
+      .poll(() =>
+        graphResponses.some(
+          (r) =>
+            r.url.includes("epic=ISSUE-1") &&
+            r.url.includes("include_terminal=true") &&
+            Boolean(r.ifNoneMatch) &&
+            r.status === 304,
+        ),
+      )
+      .toBe(true);
+
+    // Switch to Root issue mode -> Depth selector is visible & updates URL/graph.
+    await scopeBar.getByLabel("Scope").selectOption("root");
+    await expect(scopeBar.getByLabel("Depth")).toBeVisible();
+    await scopeBar.getByLabel("Root issue ID").fill("ISSUE-3");
+    await scopeBar.getByRole("button", { name: "Apply" }).click();
+    await scopeBar.getByLabel("Depth").selectOption("1");
+    await expect(page).toHaveURL(/\/#graph\?root=ISSUE-3&depth=1/);
+
+    // Invalid scope target surfaces inline error without crashing.
+    await page.goto(`${fixture.url}/#graph?epic=ISSUE-999`);
+    await expect(app.locator("[data-graph-scope-error]")).toBeVisible();
+    await app.locator("[data-graph-scope-error]").getByRole("button", { name: "Reset scope" }).click();
+    await expect(page).toHaveURL(/\/#graph$/);
+    await expect(app.locator(".graph-node-row")).toHaveCount(5);
+
+    // Double-click on a selected node navigates directly to issue detail.
+    const node3 = app.locator('.graph-node-row[href="/issues/ISSUE-3"]');
+    await node3.click();
+    await expect(page).toHaveURL(/\/#graph\?focus=ISSUE-3$/);
+    await node3.dblclick();
+    await expect(page).toHaveURL(`${fixture.url}/issues/ISSUE-3`);
+
+    // Ctrl/Meta+click is not intercepted by GraphNode click-to-inspect handler.
+    await page.goto(`${fixture.url}/#graph`);
+    await page.evaluate(() => {
+      (window as unknown as { __modClick?: { defaultPrevented: boolean; href: string | null } }).__modClick = undefined;
+      document.addEventListener(
+        "click",
+        (event) => {
+          if (!event.metaKey && !event.ctrlKey) return;
+          const anchor = (event.target as Element | null)?.closest?.("a");
+          (window as unknown as { __modClick?: { defaultPrevented: boolean; href: string | null } }).__modClick = {
+            defaultPrevented: event.defaultPrevented,
+            href: anchor?.getAttribute("href") ?? null,
+          };
+          event.preventDefault();
+        },
+        false,
+      );
+    });
+    await app.locator('.graph-node-row[href="/issues/ISSUE-3"]').click({
+      modifiers: [process.platform === "darwin" ? "Meta" : "Control"],
+    });
+    const modClick = await page.evaluate(
+      () => (window as unknown as { __modClick?: { defaultPrevented: boolean; href: string | null } }).__modClick,
+    );
+    expect(modClick).toEqual({ defaultPrevented: false, href: "/issues/ISSUE-3" });
+    await expect(page).toHaveURL(/\/#graph$/);
+
+    // Drag-to-pan moves viewport scrollLeft without pinning node.
+    await page.setViewportSize({ width: 390, height: 700 });
+    await app.getByRole("button", { name: "Zoom in" }).click();
+    await app.getByRole("button", { name: "Zoom in" }).click();
+    const vp = app.locator(".graph-viewport");
+    const box = await vp.boundingBox();
+    expect(box).not.toBeNull();
+    const beforeScroll = await vp.evaluate((el) => el.scrollLeft);
+    await page.mouse.move(box!.x + box!.width - 30, box!.y + box!.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box!.x + 30, box!.y + box!.height / 2, { steps: 5 });
+    await page.mouse.up();
+    const afterScroll = await vp.evaluate((el) => el.scrollLeft);
+    expect(afterScroll).toBeGreaterThanOrEqual(beforeScroll);
   } finally {
     await fixture.close();
   }
