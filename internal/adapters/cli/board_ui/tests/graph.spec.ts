@@ -650,3 +650,122 @@ test("100-node real graph scrolls inside viewport without page overflow", async 
     await fixture.close();
   }
 });
+
+test("dragging graph cards updates edges live, survives SSE updates, prunes removed nodes, coexists with pan, and resets cleanly", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "seeded");
+  const app = page.locator("#board-app");
+  try {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${fixture.url}/#graph`);
+    await expect(app.locator(".graph-node-row")).toHaveCount(6);
+
+    const resetBtn = app.locator("[data-graph-reset-layout]");
+    await expect(resetBtn).toBeDisabled();
+
+    const dragCard = async (href: string, dx: number, dy: number) => {
+      const boxEl = app.locator(`.graph-node-row[href="${href}"] .node-box`);
+      const bb = await boxEl.boundingBox();
+      expect(bb).not.toBeNull();
+      const sx = bb!.x + bb!.width / 2;
+      const sy = bb!.y + bb!.height / 2;
+      await page.mouse.move(sx, sy);
+      await page.mouse.down();
+      await page.mouse.move(sx + dx, sy + dy, { steps: 6 });
+      await page.mouse.up();
+    };
+
+    const node2Box = app.locator('.graph-node-row[href="/issues/ISSUE-2"] .node-box');
+    const blocksEdge = app.locator('path[data-edge-type="blocks"]').first();
+    const initial2X = Number.parseFloat((await node2Box.getAttribute("x")) ?? "0");
+    const initial2Y = Number.parseFloat((await node2Box.getAttribute("y")) ?? "0");
+    const initialEdgeD = (await blocksEdge.getAttribute("d")) ?? "";
+
+    // Drag ISSUE-2 -> moves card, re-routes blocks edge, keeps URL unchanged, enables Reset layout.
+    await dragCard("/issues/ISSUE-2", 110, 70);
+    const dragged2X = Number.parseFloat((await node2Box.getAttribute("x")) ?? "0");
+    const dragged2Y = Number.parseFloat((await node2Box.getAttribute("y")) ?? "0");
+    expect(Math.abs(dragged2X - (initial2X + 110))).toBeLessThanOrEqual(2);
+    expect(Math.abs(dragged2Y - (initial2Y + 70))).toBeLessThanOrEqual(2);
+    expect((await blocksEdge.getAttribute("d")) ?? "").not.toBe(initialEdgeD);
+    await expect(page).toHaveURL(`${fixture.url}/#graph`);
+    await expect(resetBtn).toBeEnabled();
+
+    // Live SSE update preserves dragged coordinates for retained node.
+    await fixture.call("update_issue", {
+      issue_id: "ISSUE-2",
+      expected_version: 1,
+      changes: { title: "Dragged card after SSE" },
+    });
+    await expect(
+      app.locator('.graph-node-row[aria-label*="Dragged card after SSE"]'),
+    ).toBeAttached({ timeout: 10_000 });
+    expect(
+      Math.abs(
+        Number.parseFloat((await node2Box.getAttribute("x")) ?? "0") - dragged2X,
+      ),
+    ).toBeLessThanOrEqual(1);
+    expect(
+      Math.abs(
+        Number.parseFloat((await node2Box.getAttribute("y")) ?? "0") - dragged2Y,
+      ),
+    ).toBeLessThanOrEqual(1);
+
+    // Reset layout restores exact initial coordinates and disables button.
+    await resetBtn.click();
+    expect(Number.parseFloat((await node2Box.getAttribute("x")) ?? "0")).toBe(initial2X);
+    expect(Number.parseFloat((await node2Box.getAttribute("y")) ?? "0")).toBe(initial2Y);
+    await expect(resetBtn).toBeDisabled();
+
+    // Removed node after live SSE mutation prunes stale override cleanly.
+    await dragCard("/issues/ISSUE-5", 80, 40);
+    await expect(resetBtn).toBeEnabled();
+    const claim5 = await fixture.call("claim_issue", {
+      issue_id: "ISSUE-5",
+      lease_seconds: 300,
+    });
+    await fixture.call("finish_attempt", {
+      attempt_id: claim5.attempt.id,
+      lease_token: claim5.lease_token,
+      outcome: "completed",
+      target_issue_status: "done",
+      result_summary: "Completed to test pruning of removed node override",
+    });
+    await expect(
+      app.locator('.graph-node-row[href="/issues/ISSUE-5"]'),
+    ).toHaveCount(0, { timeout: 10_000 });
+    await expect(resetBtn).toBeDisabled();
+
+    // Switching scope clears overrides cleanly.
+    await dragCard("/issues/ISSUE-2", 60, 30);
+    await expect(resetBtn).toBeEnabled();
+    const scopeBar = app.locator("[data-graph-scope-bar]");
+    await scopeBar.getByLabel("Scope").selectOption("epic");
+    await scopeBar.getByLabel("Epic ID").fill("ISSUE-1");
+    await scopeBar.getByRole("button", { name: "Apply" }).click();
+    await expect(page).toHaveURL(/\/#graph\?epic=ISSUE-1$/);
+    await expect(resetBtn).toBeDisabled();
+
+    // Panning empty background on narrow zoomed viewport scrolls without enabling Reset layout.
+    await scopeBar.getByLabel("Scope").selectOption("all");
+    await expect(page).toHaveURL(/\/#graph$/);
+    await page.setViewportSize({ width: 390, height: 700 });
+    await app.getByRole("button", { name: "Zoom in" }).click();
+    await app.getByRole("button", { name: "Zoom in" }).click();
+    const vp = app.locator(".graph-viewport");
+    const vpBox = await vp.boundingBox();
+    expect(vpBox).not.toBeNull();
+    const beforeScroll = await vp.evaluate((el) => el.scrollLeft);
+    await page.mouse.move(vpBox!.x + vpBox!.width - 12, vpBox!.y + 12);
+    await page.mouse.down();
+    await page.mouse.move(vpBox!.x + 12, vpBox!.y + 12, { steps: 5 });
+    await page.mouse.up();
+    const afterScroll = await vp.evaluate((el) => el.scrollLeft);
+    expect(afterScroll).toBeGreaterThanOrEqual(beforeScroll);
+    await expect(resetBtn).toBeDisabled();
+  } finally {
+    await fixture.close();
+  }
+});

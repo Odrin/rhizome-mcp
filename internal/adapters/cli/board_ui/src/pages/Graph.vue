@@ -1156,6 +1156,7 @@ function onGraphPageDblClickCapture(event: MouseEvent): void {
             focusResult?.node ? focusResult.highlightedEdgeSigs : null
           "
           :reset-token="resetToken"
+          :scope-key="activeScopeKey"
           @select-node="onSelectNode"
           @clear-focus="clearFocus"
         />

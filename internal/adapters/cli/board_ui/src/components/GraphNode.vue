@@ -11,6 +11,7 @@ const props = withDefaults(
     hovered?: boolean;
     connected?: boolean;
     dimmed?: boolean;
+    dragging?: boolean;
   }>(),
   {
     mode: "full",
@@ -18,6 +19,7 @@ const props = withDefaults(
     hovered: false,
     connected: false,
     dimmed: false,
+    dragging: false,
   },
 );
 
@@ -26,6 +28,10 @@ const emit = defineEmits<{
   (event: "hover-node", node: PositionedNode): void;
   (event: "hover-leave", node: PositionedNode): void;
   (event: "select-node", node: PositionedNode): void;
+  (
+    event: "pointerdown-node",
+    payload: { node: PositionedNode; event: PointerEvent },
+  ): void;
 }>();
 
 const label = computed(() => props.node.displayId || props.node.id);
@@ -126,16 +132,35 @@ function onDblClick(event: MouseEvent): void {
     window.location.assign(href.value);
   }
 }
+
+function onPointerDown(event: PointerEvent): void {
+  if (props.mode !== "full" || event.button !== 0) return;
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  event.stopPropagation();
+  emit("pointerdown-node", { node: props.node, event });
+}
 </script>
 
 <template>
   <g
     class="graph-node-group"
-    :class="[statusClass, { selected, focused, hovered, connected, dimmed }]"
+    :class="[
+      statusClass,
+      {
+        draggable: mode === 'full',
+        dragging,
+        selected,
+        focused,
+        hovered,
+        connected,
+        dimmed,
+      },
+    ]"
     :data-node-id="node.id"
     :data-node-type="typeBadge ?? undefined"
     :data-node-priority="priorityBadge ?? undefined"
     :data-hovered="hovered ? 'true' : undefined"
+    :data-dragging="dragging ? 'true' : undefined"
     :data-focus-state="
       focused
         ? 'focused'
@@ -153,6 +178,8 @@ function onDblClick(event: MouseEvent): void {
       @focus="emit('focus-node', node)"
       @mouseenter="emit('hover-node', node)"
       @mouseleave="emit('hover-leave', node)"
+      @pointerdown="onPointerDown"
+      @dragstart.prevent
       @click="onClick"
       @dblclick="onDblClick"
       @keydown.space.prevent="emit('select-node', node)"
@@ -268,6 +295,20 @@ function onDblClick(event: MouseEvent): void {
 .graph-node-row {
   cursor: pointer;
   outline: none;
+}
+.graph-node-group.draggable .graph-node-row {
+  cursor: grab;
+  touch-action: none;
+}
+.graph-node-group.dragging .graph-node-row {
+  cursor: grabbing;
+}
+.graph-node-group.dragging .node-box {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+  filter: drop-shadow(
+    0 4px 10px color-mix(in srgb, var(--ink) 18%, transparent)
+  );
 }
 .node-box {
   fill: var(--panel);

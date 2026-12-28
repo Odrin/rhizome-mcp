@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, useId, watch } from "vue";
 import {
+  applyNodePositionOverrides,
+  FULL_PADDING,
   layoutFullGraph,
   layoutPreviewGraph,
   selectPreviewGraph,
+  type NodePositionOffset,
   type NormalizedGraph,
   type PositionedEdge,
   type PositionedNode,
@@ -28,6 +31,7 @@ const props = withDefaults(
     highlightedNodeIds?: ReadonlySet<string> | null;
     highlightedEdgeSigs?: ReadonlySet<string> | null;
     resetToken?: number;
+    scopeKey?: string;
   }>(),
   {
     showMermaid: false,
@@ -36,6 +40,7 @@ const props = withDefaults(
     highlightedNodeIds: null,
     highlightedEdgeSigs: null,
     resetToken: 0,
+    scopeKey: "",
   },
 );
 
@@ -55,6 +60,11 @@ const zoom = ref(100);
 const selectedId = ref<string | null>(null);
 const hoveredId = ref<string | null>(null);
 const isPanning = ref(false);
+const positionOverrides = ref<Record<string, NodePositionOffset>>({});
+const draggingNodeId = ref<string | null>(null);
+const hasPositionOverrides = computed(
+  () => Object.keys(positionOverrides.value).length > 0,
+);
 
 interface PanState {
   pointerId: number;
@@ -64,7 +74,19 @@ interface PanState {
   startScrollTop: number;
   dragging: boolean;
 }
+interface NodeDragState {
+  nodeId: string;
+  pointerId: number;
+  startClientX: number;
+  startClientY: number;
+  baseX: number;
+  baseY: number;
+  initialDx: number;
+  initialDy: number;
+  dragging: boolean;
+}
 let activePan: PanState | null = null;
+let activeNodeDrag: NodeDragState | null = null;
 let suppressNextClick = false;
 let suppressTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
 
@@ -79,10 +101,16 @@ const displayEdges = computed(() =>
   previewSelection.value ? previewSelection.value.edges : props.graph.edges,
 );
 
-const layout = computed(() =>
+const baseLayout = computed(() =>
   props.mode === "preview"
     ? layoutPreviewGraph(displayNodes.value, displayEdges.value)
     : layoutFullGraph(displayNodes.value, displayEdges.value),
+);
+
+const layout = computed(() =>
+  props.mode === "preview"
+    ? baseLayout.value
+    : applyNodePositionOverrides(baseLayout.value, positionOverrides.value),
 );
 
 const retainedIds = computed(
@@ -120,14 +148,41 @@ function isEdgeDimmed(edge: PositionedEdge): boolean {
   return Boolean(hasFocus.value && !isEdgeHighlighted(edge));
 }
 
+function resetLayout() {
+  positionOverrides.value = {};
+  draggingNodeId.value = null;
+  activeNodeDrag = null;
+}
+
 watch(
-  () => layout.value.nodes,
+  () => baseLayout.value.nodes,
   (nodes) => {
-    if (selectedId.value && !nodes.some((n) => n.id === selectedId.value)) {
+    const validIds = new Set(nodes.map((n) => n.id));
+    if (selectedId.value && !validIds.has(selectedId.value)) {
       selectedId.value = null;
     }
-    if (hoveredId.value && !nodes.some((n) => n.id === hoveredId.value)) {
+    if (hoveredId.value && !validIds.has(hoveredId.value)) {
       hoveredId.value = null;
+    }
+    const currentOverrides = positionOverrides.value;
+    const keys = Object.keys(currentOverrides);
+    if (keys.length > 0) {
+      let pruned = false;
+      const next: Record<string, NodePositionOffset> = {};
+      for (const key of keys) {
+        if (validIds.has(key)) {
+          next[key] = currentOverrides[key]!;
+        } else {
+          pruned = true;
+        }
+      }
+      if (pruned) {
+        positionOverrides.value = next;
+      }
+    }
+    if (activeNodeDrag && !validIds.has(activeNodeDrag.nodeId)) {
+      activeNodeDrag = null;
+      draggingNodeId.value = null;
     }
   },
 );
@@ -157,8 +212,18 @@ watch(
     zoom.value = 100;
     selectedId.value = null;
     hoveredId.value = null;
+    resetLayout();
     await nextTick();
     viewportRef.value?.scrollTo({ left: 0, top: 0 });
+  },
+);
+
+watch(
+  () => props.scopeKey,
+  (next, prev) => {
+    if (next !== prev) {
+      resetLayout();
+    }
   },
 );
 
@@ -241,6 +306,27 @@ function clearSuppressTimer() {
   }
 }
 
+function onNodePointerDown(payload: {
+  node: PositionedNode;
+  event: PointerEvent;
+}) {
+  if (props.mode !== "full" || payload.event.button !== 0) return;
+  const baseNode = baseLayout.value.nodes.find((n) => n.id === payload.node.id);
+  if (!baseNode) return;
+  const existing = positionOverrides.value[payload.node.id];
+  activeNodeDrag = {
+    nodeId: payload.node.id,
+    pointerId: payload.event.pointerId,
+    startClientX: payload.event.clientX,
+    startClientY: payload.event.clientY,
+    baseX: baseNode.x,
+    baseY: baseNode.y,
+    initialDx: existing?.dx ?? 0,
+    initialDy: existing?.dy ?? 0,
+    dragging: false,
+  };
+}
+
 function onPointerDown(event: PointerEvent) {
   if (props.mode !== "full" || event.button !== 0) return;
   const el = viewportRef.value;
@@ -256,6 +342,39 @@ function onPointerDown(event: PointerEvent) {
 }
 
 function onPointerMove(event: PointerEvent) {
+  if (activeNodeDrag && event.pointerId === activeNodeDrag.pointerId) {
+    const dxPx = event.clientX - activeNodeDrag.startClientX;
+    const dyPx = event.clientY - activeNodeDrag.startClientY;
+    if (!activeNodeDrag.dragging) {
+      if (Math.hypot(dxPx, dyPx) < PAN_THRESHOLD_PX) return;
+      activeNodeDrag.dragging = true;
+      draggingNodeId.value = activeNodeDrag.nodeId;
+      try {
+        viewportRef.value?.setPointerCapture?.(event.pointerId);
+      } catch {
+        // Ignore synthetic events without active pointer capture.
+      }
+    }
+    const scale = zoom.value / 100;
+    const rawDx = activeNodeDrag.initialDx + dxPx / scale;
+    const rawDy = activeNodeDrag.initialDy + dyPx / scale;
+    const clampedX = Math.max(FULL_PADDING, activeNodeDrag.baseX + rawDx);
+    const clampedY = Math.max(FULL_PADDING, activeNodeDrag.baseY + rawDy);
+    const nextDx = Math.round((clampedX - activeNodeDrag.baseX) * 100) / 100;
+    const nextDy = Math.round((clampedY - activeNodeDrag.baseY) * 100) / 100;
+    if (nextDx === 0 && nextDy === 0) {
+      const { [activeNodeDrag.nodeId]: _removed, ...rest } =
+        positionOverrides.value;
+      positionOverrides.value = rest;
+    } else {
+      positionOverrides.value = {
+        ...positionOverrides.value,
+        [activeNodeDrag.nodeId]: { dx: nextDx, dy: nextDy },
+      };
+    }
+    return;
+  }
+
   if (!activePan || event.pointerId !== activePan.pointerId) return;
   const el = viewportRef.value;
   if (!el) return;
@@ -276,6 +395,28 @@ function onPointerMove(event: PointerEvent) {
 }
 
 function endPan(event: PointerEvent) {
+  if (activeNodeDrag && event.pointerId === activeNodeDrag.pointerId) {
+    const el = viewportRef.value;
+    if (activeNodeDrag.dragging) {
+      suppressNextClick = true;
+      clearSuppressTimer();
+      suppressTimer = globalThis.setTimeout(() => {
+        suppressNextClick = false;
+        suppressTimer = null;
+      }, 0);
+      try {
+        if (el?.hasPointerCapture?.(event.pointerId)) {
+          el.releasePointerCapture(event.pointerId);
+        }
+      } catch {
+        // Ignore synthetic events.
+      }
+    }
+    activeNodeDrag = null;
+    draggingNodeId.value = null;
+    return;
+  }
+
   if (!activePan || event.pointerId !== activePan.pointerId) return;
   const el = viewportRef.value;
   const wasDragging = activePan.dragging;
@@ -399,6 +540,15 @@ onUnmounted(() => {
           <path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5" />
         </svg>
       </button>
+      <button
+        type="button"
+        class="graph-btn"
+        data-graph-reset-layout
+        :disabled="!hasPositionOverrides"
+        @click="resetLayout"
+      >
+        Reset layout
+      </button>
     </div>
 
     <EmptyState
@@ -410,7 +560,10 @@ onUnmounted(() => {
       v-else
       ref="viewportRef"
       class="graph-viewport"
-      :class="{ 'is-panning': isPanning }"
+      :class="{
+        'is-panning': isPanning,
+        'is-dragging-node': Boolean(draggingNodeId),
+      }"
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerup="endPan"
@@ -522,9 +675,11 @@ onUnmounted(() => {
               )
             "
             :dimmed="Boolean(hasFocus && !highlightedNodeIds?.has(node.id))"
+            :dragging="draggingNodeId === node.id"
             @focus-node="onFocusNode"
             @hover-node="onHoverNode"
             @hover-leave="onHoverLeave"
+            @pointerdown-node="onNodePointerDown"
             @select-node="onSelectNode"
           />
         </g>
@@ -704,7 +859,8 @@ onUnmounted(() => {
   align-items: center;
   cursor: grab;
 }
-.graph-canvas[data-graph-mode="full"] .graph-viewport.is-panning {
+.graph-canvas[data-graph-mode="full"] .graph-viewport.is-panning,
+.graph-canvas[data-graph-mode="full"] .graph-viewport.is-dragging-node {
   cursor: grabbing;
   user-select: none;
 }

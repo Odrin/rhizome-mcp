@@ -146,3 +146,65 @@ test("large 100-node graph scrolls only inside graph viewport without page overf
     }
   }
 });
+
+test("dragging a node updates coordinates and edges across zoom levels and Reset layout restores defaults", async ({
+  page,
+}) => {
+  await page.goto("/playground/?example=graph&variant=dependency");
+  const resetBtn = page.locator("[data-graph-reset-layout]");
+  await expect(resetBtn).toBeDisabled();
+
+  const nodeBox = page.locator('[data-node-id="t1"] .node-box');
+  const nodeLink = page.locator('[data-node-id="t1"] .graph-node-row');
+  const blocksEdge = page.locator('path[data-edge-type="blocks"]');
+
+  const initialX = Number.parseFloat((await nodeBox.getAttribute("x")) ?? "0");
+  const initialY = Number.parseFloat((await nodeBox.getAttribute("y")) ?? "0");
+  const initialEdgeD = (await blocksEdge.getAttribute("d")) ?? "";
+  const initialUrl = page.url();
+
+  // Drag t1 by (+90, +60) at 100% zoom.
+  const box = await nodeBox.boundingBox();
+  expect(box).not.toBeNull();
+  const startX = box!.x + box!.width / 2;
+  const startY = box!.y + box!.height / 2;
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  await page.mouse.move(startX + 90, startY + 60, { steps: 6 });
+  await page.mouse.up();
+
+  const movedX = Number.parseFloat((await nodeBox.getAttribute("x")) ?? "0");
+  const movedY = Number.parseFloat((await nodeBox.getAttribute("y")) ?? "0");
+  expect(Math.abs(movedX - (initialX + 90))).toBeLessThanOrEqual(2);
+  expect(Math.abs(movedY - (initialY + 60))).toBeLessThanOrEqual(2);
+  expect((await blocksEdge.getAttribute("d")) ?? "").not.toBe(initialEdgeD);
+  await expect(page).toHaveURL(initialUrl);
+  await expect(resetBtn).toBeEnabled();
+
+  // Zoom in to 125% and drag t1 by (+50, 0) in screen pixels -> +40 in graph coords.
+  await page.getByRole("button", { name: "Zoom in" }).click();
+  await expect(page.locator(".zoom-readout")).toHaveText("125%");
+  const zoomedBox = await nodeBox.boundingBox();
+  expect(zoomedBox).not.toBeNull();
+  const zStartX = zoomedBox!.x + zoomedBox!.width / 2;
+  const zStartY = zoomedBox!.y + zoomedBox!.height / 2;
+  await page.mouse.move(zStartX, zStartY);
+  await page.mouse.down();
+  await page.mouse.move(zStartX + 50, zStartY, { steps: 5 });
+  await page.mouse.up();
+
+  const zoomedMovedX = Number.parseFloat((await nodeBox.getAttribute("x")) ?? "0");
+  expect(Math.abs(zoomedMovedX - (movedX + 40))).toBeLessThanOrEqual(2);
+
+  // Reset layout restores exact default coordinates and edge path.
+  await resetBtn.click();
+  expect(Number.parseFloat((await nodeBox.getAttribute("x")) ?? "0")).toBe(initialX);
+  expect(Number.parseFloat((await nodeBox.getAttribute("y")) ?? "0")).toBe(initialY);
+  expect((await blocksEdge.getAttribute("d")) ?? "").toBe(initialEdgeD);
+  await expect(resetBtn).toBeDisabled();
+
+  // Keyboard focus + Space still pins readout.
+  await nodeLink.focus();
+  await page.keyboard.press("Space");
+  await expect(page.locator(".focused-readout")).toContainText("Blocker issue");
+});
