@@ -309,7 +309,7 @@ const active = computed(() =>
 }
 .board-project-name {
   min-width: 0;
-  max-width: 24ch;
+  max-width: 18ch;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -375,7 +375,7 @@ const active = computed(() =>
   align-items: center;
   gap: 6px;
   min-height: 30px;
-  padding: 4px 10px;
+  padding: 4px 8px;
   border: 1px solid var(--line);
   border-radius: var(--control);
   background: var(--subtle);

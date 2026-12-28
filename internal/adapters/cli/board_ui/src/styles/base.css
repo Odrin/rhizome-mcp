@@ -80,16 +80,16 @@ body:has(> #board-app:not([hidden])) {
   letter-spacing: -0.7px;
 }
 .board-header nav {
-  margin-left: 46px;
+  margin-left: var(--s5);
   align-self: stretch;
   display: flex;
   flex-wrap: wrap;
-  gap: var(--s8);
+  gap: var(--s5);
 }
 .board-header nav a {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   color: var(--muted);
   font-weight: 500;
 }
@@ -100,7 +100,7 @@ body:has(> #board-app:not([hidden])) {
 .board-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--s4);
+  gap: var(--s2);
   align-items: center;
   margin-left: auto;
   padding-block: var(--s2);
