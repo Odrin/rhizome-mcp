@@ -25,7 +25,11 @@ func readBoardProjectMetadata(ctx context.Context, query Queryer) (string, *stri
 		}
 		return "", nil, err
 	}
-	return project.ID, copyOptionalString(project.Name), nil
+	var projectName *string
+	if project.Name != nil && strings.TrimSpace(*project.Name) != "" {
+		projectName = copyOptionalString(project.Name)
+	}
+	return project.ID, projectName, nil
 }
 
 // readBoardProjectID reads the canonical project ULID from projects using

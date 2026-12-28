@@ -3914,6 +3914,34 @@ func TestBoardEnrichedFieldsProjectNameETagsAndRedaction(t *testing.T) {
 	if strings.Contains(html.UnescapeString(blankSearchHTML), `"project_name"`) {
 		t.Fatalf("blank project_name leaked into /search bootstrap")
 	}
+	nilBoardETag := semanticBoardETag(func() domain.BoardResult { b := emptyBoard; b.ProjectName = nil; return b }())
+	if blankBoardETag := semanticBoardETag(emptyBoard); blankBoardETag != nilBoardETag {
+		t.Fatalf("blank project_name changed semanticBoardETag: got %q, want %q", blankBoardETag, nilBoardETag)
+	}
+	blankBoardJSON, err := json.Marshal(boardResponseFromDomain(emptyBoard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(blankBoardJSON), `"project_name"`) {
+		t.Fatalf("blank project_name leaked into board JSON: %s", blankBoardJSON)
+	}
+	emptyDetail.ProjectName = &blank
+	blankDetailJSON, blankDetailETag, err := issueDetailJSON(emptyDetail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(blankDetailJSON), `"project_name"`) {
+		t.Fatalf("blank project_name leaked into issue detail JSON: %s", blankDetailJSON)
+	}
+	nilDetail := emptyDetail
+	nilDetail.ProjectName = nil
+	_, nilDetailETag, err := issueDetailJSON(nilDetail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blankDetailETag != nilDetailETag {
+		t.Fatalf("blank project_name changed issueDetail ETag: got %q, want %q", blankDetailETag, nilDetailETag)
+	}
 
 	// Semantic board ETag changes for every new field.
 	for name, mutate := range map[string]func(*domain.BoardResult){

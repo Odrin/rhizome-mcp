@@ -500,7 +500,7 @@ export function decodeIssue(value: unknown): IssueDTO {
   boolean(history.HasMore);
   optionalObject(row, 'LatestAttempt', attempt);
   optionalObject(row, 'OpenReview', review);
-  if (row.OpenReviewState === null) {
+  if (row.OpenReview === null || row.OpenReviewState === null) {
     row.OpenReviewState = null;
   } else if (isPlainObject(row.OpenReviewState)) {
     const targetFreshness = parseFreshness(row.OpenReviewState.target_freshness);
@@ -510,7 +510,7 @@ export function decodeIssue(value: unknown): IssueDTO {
       review_claimable:
         row.OpenReviewState.review_claimable === true &&
         targetFreshness === 'fresh' &&
-        (reviewStatus === undefined || reviewStatus === 'open'),
+        reviewStatus === 'open',
     };
   } else {
     delete row.OpenReviewState;

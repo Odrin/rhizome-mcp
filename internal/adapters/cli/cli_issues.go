@@ -639,9 +639,20 @@ func (c *CLI) buildScopedBoardSnapshot(ctx context.Context, base domain.BoardRes
 		}
 	}
 
+	inScopeEntryPoints := make(map[string]struct{}, len(entryPoints))
+	for _, id := range entryPoints {
+		inScopeEntryPoints[id] = struct{}{}
+	}
+	scopedEntryPointPrompts := make([]domain.BoardEntryPointPrompt, 0, len(entryPoints))
+	for _, prompt := range base.EntryPointPrompts {
+		if _, ok := inScopeEntryPoints[prompt.IssueID]; ok {
+			scopedEntryPointPrompts = append(scopedEntryPointPrompts, prompt)
+		}
+	}
+
 	scopedBoard := domain.BoardResult{
 		ProjectID:          base.ProjectID,
-		ProjectName:        copyOptionalString(base.ProjectName),
+		ProjectName:        copyOptionalNonBlankString(base.ProjectName),
 		GeneratedAt:        base.GeneratedAt,
 		StatusCounts:       scopedCounts,
 		ActiveAttempts:     scopedAttempts,
@@ -650,6 +661,7 @@ func (c *CLI) buildScopedBoardSnapshot(ctx context.Context, base domain.BoardRes
 		BlockedIssues:      scopedBlocked,
 		ReviewRequests:     scopedReviews,
 		ReviewStates:       scopedReviewStates,
+		EntryPointPrompts:  scopedEntryPointPrompts,
 		IssueDisplayIDs:    displayIDs,
 		IssueTitles:        titles,
 		PlanningGraph: domain.GraphResult{
@@ -1156,6 +1168,13 @@ func boardReservationIssueDisplayID(byIssue, byAttempt map[string]string, reserv
 	return strings.TrimSpace(byAttempt[reservation.AttemptID])
 }
 
+func copyOptionalNonBlankString(value *string) *string {
+	if value == nil || strings.TrimSpace(*value) == "" {
+		return nil
+	}
+	return copyOptionalString(value)
+}
+
 func boardResponseFromDomain(result domain.BoardResult) BoardResponse {
 	counts := make([]BoardStatusCount, len(result.StatusCounts))
 	for index, item := range result.StatusCounts {
@@ -1195,7 +1214,7 @@ func boardResponseFromDomain(result domain.BoardResult) BoardResponse {
 	}
 	return BoardResponse{
 		ProjectID:          result.ProjectID,
-		ProjectName:        copyOptionalString(result.ProjectName),
+		ProjectName:        copyOptionalNonBlankString(result.ProjectName),
 		GeneratedAt:        result.GeneratedAt.UTC(),
 		StatusCounts:       counts,
 		ActiveAttempts:     attempts,

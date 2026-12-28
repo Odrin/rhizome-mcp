@@ -89,6 +89,19 @@ type BoardReviewState struct {
 	ReviewClaimable bool                  `json:"review_claimable"`
 }
 
+// BoardEntryPointPrompt holds safe, server-computed prompt eligibility for one
+// planning-graph entry point. It never contains checkpoint bodies, lease
+// tokens, or token hashes.
+type BoardEntryPointPrompt struct {
+	IssueID         string             `json:"issue_id"`
+	DisplayID       string             `json:"display_id"`
+	IssueType       Type               `json:"issue_type"`
+	IsClaimable     bool               `json:"is_claimable"`
+	IsBlocked       bool               `json:"is_blocked"`
+	ResumeAttemptID *string            `json:"resume_attempt_id,omitempty"`
+	Review          *IssuePromptReview `json:"-"`
+}
+
 // BoardResult is the bounded read-only project status board aggregate: issue
 // counts by effective status, currently leased attempts, active resource
 // reservations, blocked issues, open review requests, and the planning
@@ -103,19 +116,6 @@ type BoardReviewState struct {
 // Truncation reports which bounded collections were cut at
 // MaxBoardCollectionLimit. Each flag means "first MaxBoardCollectionLimit
 // shown; more exist", not a total.
-// BoardEntryPointPrompt holds safe, server-computed prompt eligibility for one
-// planning-graph entry point. It never contains checkpoint bodies, lease
-// tokens, or token hashes.
-type BoardEntryPointPrompt struct {
-	IssueID         string             `json:"issue_id"`
-	DisplayID       string             `json:"display_id"`
-	IssueType       Type               `json:"issue_type"`
-	IsClaimable     bool               `json:"is_claimable"`
-	IsBlocked       bool               `json:"is_blocked"`
-	ResumeAttemptID *string            `json:"resume_attempt_id,omitempty"`
-	Review          *IssuePromptReview `json:"-"`
-}
-
 type BoardResult struct {
 	ProjectID          string                      `json:"project_id,omitempty"`
 	ProjectName        *string                     `json:"project_name,omitempty"`
