@@ -303,6 +303,21 @@ func TestBoardServeServiceReportsMissingDependencies(t *testing.T) {
 	if _, err := service.Search(context.Background(), domain.SearchInput{}); err == nil || !strings.Contains(err.Error(), "search service is not configured") {
 		t.Fatalf("Search() error = %v, want missing search service", err)
 	}
+	if _, err := service.ListIssues(context.Background(), domain.ListIssuesInput{}); err == nil || !strings.Contains(err.Error(), "issue service is not configured") {
+		t.Fatalf("ListIssues() error = %v, want missing issue service", err)
+	}
+	if _, err := service.GetIssue(context.Background(), "ISSUE-1"); err == nil || !strings.Contains(err.Error(), "issue service is not configured") {
+		t.Fatalf("GetIssue() error = %v, want missing issue service", err)
+	}
+	if _, err := service.GetIssueProjection(context.Background(), "ISSUE-1"); err == nil || !strings.Contains(err.Error(), "issue service is not configured") {
+		t.Fatalf("GetIssueProjection() error = %v, want missing issue service", err)
+	}
+	if _, err := service.GetIssueGraph(context.Background(), domain.GetIssueGraphInput{}); err == nil || !strings.Contains(err.Error(), "graph service is not configured") {
+		t.Fatalf("GetIssueGraph() error = %v, want missing graph service", err)
+	}
+	if _, err := service.GetPlanningGraph(context.Background(), domain.GetPlanningGraphInput{}); err == nil || !strings.Contains(err.Error(), "graph service is not configured") {
+		t.Fatalf("GetPlanningGraph() error = %v, want missing graph service", err)
+	}
 }
 
 func TestRunBoardServeStartsLoopbackServerAndStopsOnCancel(t *testing.T) {

@@ -169,6 +169,7 @@ func (app process) runCLI(ctx context.Context, cfg *config.Config, stdout, stder
 			boardService:       b.BoardService,
 			issueService:       b.IssueService,
 			issueDetailService: b.IssueDetailService,
+			graphService:       b.GraphService,
 			searchService:      b.SearchService,
 			activityService:    b.ActivityService,
 			reservationService: b.ReservationService,

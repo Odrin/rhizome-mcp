@@ -346,7 +346,7 @@ func TestBoardHTTPHandlerSearchAPIMapsParamsAndErrors(t *testing.T) {
 		if !strings.Contains(recorder.Header().Get("Content-Type"), "application/json") {
 			t.Fatalf("content type = %q, want json", recorder.Header().Get("Content-Type"))
 		}
-		if !strings.Contains(recorder.Body.String(), `"error":"invalid search request"`) {
+		if !strings.Contains(recorder.Body.String(), `"error":"invalid limit"`) {
 			t.Fatalf("body = %q", recorder.Body.String())
 		}
 	})
@@ -4200,6 +4200,552 @@ func TestBoardIssueActivityEntityTypeFilterAndEnrichedSummaries(t *testing.T) {
 		"/api/issues/ISSUE-1/activity?entity_type=bogus",
 		"/api/issues/ISSUE-1/activity?entity_type=comments",
 		"/api/issues/ISSUE-1/activity?entity_type=comment&entity_type=comment",
+	} {
+		badRec := httptest.NewRecorder()
+		handler.ServeHTTP(badRec, httptest.NewRequest(http.MethodGet, bad, nil))
+		if badRec.Code != http.StatusBadRequest || !strings.Contains(badRec.Body.String(), `"error"`) {
+			t.Fatalf("GET %s = (%d, %s), want 400 JSON error", bad, badRec.Code, badRec.Body.String())
+		}
+	}
+}
+
+func TestBoardIssueListParentIssueIDFilter(t *testing.T) {
+	svc := &stubIssueListBoardService{
+		stubBoardService: stubBoardService{board: boardResultFixture()},
+		page:             domain.IssueList{Items: []domain.IssueProjection{}},
+	}
+	handler := NewBoardHTTPHandler(svc)
+
+	const ulid = "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		{"parent_issue_id=ISSUE-7", "ISSUE-7"},
+		{"parent_issue_id=issue-12", "ISSUE-12"},
+		{"parent_issue_id=" + ulid, ulid},
+	} {
+		svc.lastInput = domain.ListIssuesInput{}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/issue-list?"+tc.query, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/issue-list?%s = %d, body = %s", tc.query, rec.Code, rec.Body.String())
+		}
+		if svc.lastInput.ParentIssueID == nil || *svc.lastInput.ParentIssueID != tc.want {
+			t.Fatalf("parent_issue_id for %q = %v, want %q", tc.query, svc.lastInput.ParentIssueID, tc.want)
+		}
+	}
+
+	for _, bad := range []string{
+		"/api/issue-list?parent_issue_id=",
+		"/api/issue-list?parent_issue_id=not-an-id",
+		"/api/issue-list?parent_issue_id=ISSUE-1&parent_issue_id=ISSUE-2",
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bad, nil))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"error"`) {
+			t.Fatalf("GET %s = (%d, %s), want 400 JSON error", bad, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+type stubGraphBoardService struct {
+	stubBoardService
+	issues        map[string]domain.Issue
+	projections   map[string]domain.IssueProjection
+	listPages     []domain.IssueList
+	listCalls     []domain.ListIssuesInput
+	issueGraph    domain.GraphResult
+	issueGraphErr error
+	planningGraph domain.GraphResult
+	planningErr   error
+	lastIssueReq  domain.GetIssueGraphInput
+	lastPlanReqs  []domain.GetPlanningGraphInput
+	listErr       error
+	getIssueErr   error
+}
+
+func (s *stubGraphBoardService) GetIssue(_ context.Context, identifier string) (domain.Issue, error) {
+	if s.getIssueErr != nil {
+		return domain.Issue{}, s.getIssueErr
+	}
+	if issue, ok := s.issues[identifier]; ok {
+		return issue, nil
+	}
+	for _, issue := range s.issues {
+		if strings.EqualFold(issue.DisplayID, identifier) {
+			return issue, nil
+		}
+	}
+	return domain.Issue{}, domain.NewError(domain.CodeIssueNotFound, "issue not found", false)
+}
+
+func (s *stubGraphBoardService) GetIssueProjection(_ context.Context, identifier string) (domain.IssueProjection, error) {
+	if proj, ok := s.projections[identifier]; ok {
+		return proj, nil
+	}
+	for _, proj := range s.projections {
+		if strings.EqualFold(proj.DisplayID, identifier) {
+			return proj, nil
+		}
+	}
+	return domain.IssueProjection{}, domain.NewError(domain.CodeIssueNotFound, "issue not found", false)
+}
+
+func (s *stubGraphBoardService) ListIssues(_ context.Context, input domain.ListIssuesInput) (domain.IssueList, error) {
+	s.listCalls = append(s.listCalls, input)
+	if s.listErr != nil {
+		return domain.IssueList{}, s.listErr
+	}
+	idx := len(s.listCalls) - 1
+	if idx < len(s.listPages) {
+		return s.listPages[idx], nil
+	}
+	return domain.IssueList{Items: []domain.IssueProjection{}}, nil
+}
+
+func (s *stubGraphBoardService) GetIssueGraph(_ context.Context, input domain.GetIssueGraphInput) (domain.GraphResult, error) {
+	s.lastIssueReq = input
+	if s.issueGraphErr != nil {
+		return domain.GraphResult{}, s.issueGraphErr
+	}
+	return s.issueGraph, nil
+}
+
+func (s *stubGraphBoardService) GetPlanningGraph(_ context.Context, input domain.GetPlanningGraphInput) (domain.GraphResult, error) {
+	s.lastPlanReqs = append(s.lastPlanReqs, input)
+	if s.planningErr != nil {
+		return domain.GraphResult{}, s.planningErr
+	}
+	return s.planningGraph, nil
+}
+
+func TestBoardGraphAPIContractAndScoping(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	desc := "SECRET_GRAPH_DESCRIPTION"
+	ac := "SECRET_GRAPH_AC"
+	sess := "01ARZ3NDEKTSV4RRFFQ69G5FS1"
+	archivedAt := now
+
+	epicID := "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	childOpenID := "01ARZ3NDEKTSV4RRFFQ69G5FA2"
+	childDoneID := "01ARZ3NDEKTSV4RRFFQ69G5FA3"
+	outsideID := "01ARZ3NDEKTSV4RRFFQ69G5FA4"
+	archivedID := "01ARZ3NDEKTSV4RRFFQ69G5FA5"
+
+	makeProj := func(id, display string, seq int64, typ domain.Type, status domain.Status, eff domain.EffectiveStatus, parent *string, claimable bool) domain.IssueProjection {
+		return domain.IssueProjection{
+			Issue: domain.Issue{
+				ID: id, DisplayID: display, SequenceNo: seq, Type: typ, Title: display + " title",
+				Description: &desc, AcceptanceCriteria: &ac, Status: status, Priority: domain.PriorityMedium,
+				ParentID: parent, Version: 1, CreatedAt: now, UpdatedAt: now,
+				CreatedBySessionID: &sess, ArchivedBySessionID: &sess,
+			},
+			EffectiveStatus: eff,
+			IsClaimable:     claimable,
+		}
+	}
+
+	epicProj := makeProj(epicID, "ISSUE-1", 1, domain.TypeEpic, domain.StatusDone, domain.EffectiveStatusDone, nil, false)
+	childOpenProj := makeProj(childOpenID, "ISSUE-2", 2, domain.TypeTask, domain.StatusReady, domain.EffectiveStatusReady, &epicID, true)
+	childDoneProj := makeProj(childDoneID, "ISSUE-3", 3, domain.TypeTask, domain.StatusDone, domain.EffectiveStatusDone, &epicID, false)
+	outsideProj := makeProj(outsideID, "ISSUE-4", 4, domain.TypeTask, domain.StatusReady, domain.EffectiveStatusReady, nil, true)
+	archivedIssue := domain.Issue{ID: archivedID, DisplayID: "ISSUE-5", Type: domain.TypeEpic, Status: domain.StatusDone, ArchivedAt: &archivedAt}
+
+	// 1. 503 when BoardGraphProvider is not implemented.
+	unavailHandler := NewBoardHTTPHandler(&stubBoardService{board: boardResultFixture()})
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		rec := httptest.NewRecorder()
+		unavailHandler.ServeHTTP(rec, httptest.NewRequest(method, "/api/graph", nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s /api/graph without provider = %d, want 503", method, rec.Code)
+		}
+		if method == http.MethodHead && rec.Body.Len() != 0 {
+			t.Fatalf("HEAD /api/graph 503 returned body")
+		}
+	}
+
+	// 2. Method enforcement and security headers.
+	svc := &stubGraphBoardService{
+		stubBoardService: stubBoardService{board: boardResultFixture()},
+		issues: map[string]domain.Issue{
+			epicID:      epicProj.Issue,
+			childOpenID: childOpenProj.Issue,
+			childDoneID: childDoneProj.Issue,
+			outsideID:   outsideProj.Issue,
+			archivedID:  archivedIssue,
+		},
+		projections: map[string]domain.IssueProjection{
+			epicID:      epicProj,
+			childOpenID: childOpenProj,
+			childDoneID: childDoneProj,
+			outsideID:   outsideProj,
+		},
+		listPages: []domain.IssueList{
+			{Items: []domain.IssueProjection{childOpenProj, childDoneProj}},
+		},
+		planningGraph: domain.GraphResult{
+			Nodes: []domain.IssueProjection{epicProj, childOpenProj, outsideProj},
+			Edges: []domain.GraphEdge{
+				{SourceIssueID: epicID, TargetIssueID: childOpenID, Type: "contains"},
+				{SourceIssueID: childOpenID, TargetIssueID: outsideID, Type: "blocks"},
+				{SourceIssueID: outsideID, TargetIssueID: childOpenID, Type: "related_to"},
+				{SourceIssueID: outsideID, TargetIssueID: epicID, Type: "duplicates"},
+			},
+			EntryPoints: []string{childOpenID, outsideID},
+			Summary:     domain.GraphSummary{NodeCount: 3, EdgeCount: 4, EntryPointCount: 2, BlockingNodeCount: 1},
+		},
+	}
+	handler := NewBoardHTTPHandler(svc)
+
+	postRec := httptest.NewRecorder()
+	handler.ServeHTTP(postRec, httptest.NewRequest(http.MethodPost, "/api/graph", nil))
+	if postRec.Code != http.StatusMethodNotAllowed || postRec.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST /api/graph = (%d, Allow=%q), want 405 GET, HEAD", postRec.Code, postRec.Header().Get("Allow"))
+	}
+
+	// 3. Unscoped mode: defaults, filtering, recomputed summary, ETag/304, HEAD parity, redaction.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/graph?depth=2&max_nodes=50&include_hierarchy=false&relation_type=blocks", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET unscoped /api/graph = %d, %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "default-src 'none'") || rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing security headers on /api/graph: %+v", rec.Header())
+	}
+	body := rec.Body.String()
+	for _, forbidden := range []string{desc, ac, sess, "description", "acceptance_criteria", "created_by_session_id", "archived_by_session_id", "lease_token", "comparison_value", `"scope"`} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("unscoped /api/graph leaked %q: %s", forbidden, body)
+		}
+	}
+	var unscoped BoardGraphAPIResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &unscoped); err != nil {
+		t.Fatal(err)
+	}
+	if len(unscoped.Edges) != 1 || unscoped.Edges[0].Type != "blocks" || unscoped.Summary.EdgeCount != 1 || unscoped.Summary.BlockingNodeCount != 1 {
+		t.Fatalf("unexpected unscoped filtered response: %+v", unscoped)
+	}
+	if svc.lastPlanReqs[0].Depth == nil || *svc.lastPlanReqs[0].Depth != 2 || svc.lastPlanReqs[0].MaxNodes == nil || *svc.lastPlanReqs[0].MaxNodes != 50 || *svc.lastPlanReqs[0].IncludeRelated {
+		t.Fatalf("unexpected GetPlanningGraph input: %+v", svc.lastPlanReqs[0])
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("missing ETag header")
+	}
+	headRec := httptest.NewRecorder()
+	handler.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, "/api/graph?depth=2&max_nodes=50&include_hierarchy=false&relation_type=blocks", nil))
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 || headRec.Header().Get("ETag") != etag || headRec.Header().Get("Content-Length") != rec.Header().Get("Content-Length") {
+		t.Fatalf("HEAD mismatch: code=%d len=%d etag=%q cl=%q", headRec.Code, headRec.Body.Len(), headRec.Header().Get("ETag"), headRec.Header().Get("Content-Length"))
+	}
+	notModReq := httptest.NewRequest(http.MethodGet, "/api/graph?depth=2&max_nodes=50&include_hierarchy=false&relation_type=blocks", nil)
+	notModReq.Header.Set("If-None-Match", etag)
+	notModRec := httptest.NewRecorder()
+	handler.ServeHTTP(notModRec, notModReq)
+	if notModRec.Code != http.StatusNotModified || notModRec.Body.Len() != 0 || notModRec.Header().Get("ETag") != etag {
+		t.Fatalf("304 mismatch: code=%d len=%d etag=%q", notModRec.Code, notModRec.Body.Len(), notModRec.Header().Get("ETag"))
+	}
+
+	// Mutating graph changes ETag.
+	svc.planningGraph.Edges = append(svc.planningGraph.Edges, domain.GraphEdge{SourceIssueID: childOpenID, TargetIssueID: epicID, Type: "blocks"})
+	mutRec := httptest.NewRecorder()
+	handler.ServeHTTP(mutRec, httptest.NewRequest(http.MethodGet, "/api/graph?depth=2&max_nodes=50&include_hierarchy=false&relation_type=blocks", nil))
+	if mutRec.Header().Get("ETag") == etag {
+		t.Fatalf("ETag did not change after graph mutation: %q", etag)
+	}
+
+	// Unscoped with relation_type=related_to sets IncludeRelated=true.
+	svc.lastPlanReqs = nil
+	relRec := httptest.NewRecorder()
+	handler.ServeHTTP(relRec, httptest.NewRequest(http.MethodGet, "/api/graph?relation_type=related_to", nil))
+	if relRec.Code != http.StatusOK || len(svc.lastPlanReqs) != 1 || !*svc.lastPlanReqs[0].IncludeRelated {
+		t.Fatalf("unscoped related_to request failed: code=%d reqs=%+v", relRec.Code, svc.lastPlanReqs)
+	}
+
+	// 4. Epic mode: retain done epic root when include_terminal=false, omit done child,
+	// synthesize contains edges, count cross-boundary edges, filter relation types.
+	svc.listCalls = nil
+	svc.issueGraph = domain.GraphResult{Nodes: []domain.IssueProjection{epicProj, childOpenProj}, Edges: nil}
+	epicRec := httptest.NewRecorder()
+	handler.ServeHTTP(epicRec, httptest.NewRequest(http.MethodGet, "/api/graph?epic=issue-1&relation_type=blocks", nil))
+	if epicRec.Code != http.StatusOK {
+		t.Fatalf("GET epic graph = %d, %s", epicRec.Code, epicRec.Body.String())
+	}
+	var epicResp BoardGraphAPIResponse
+	if err := json.Unmarshal(epicRec.Body.Bytes(), &epicResp); err != nil {
+		t.Fatal(err)
+	}
+	if epicResp.Scope == nil || epicResp.Scope.Kind != "epic" || epicResp.Scope.RootID != epicID || epicResp.Scope.RootDisplayID != "ISSUE-1" {
+		t.Fatalf("unexpected epic scope: %+v", epicResp.Scope)
+	}
+	if len(epicResp.Nodes) != 2 || epicResp.Nodes[0].ID != epicID || epicResp.Nodes[1].ID != childOpenID {
+		t.Fatalf("unexpected epic nodes (want done root + open child): %+v", epicResp.Nodes)
+	}
+	wantEpicEdges := []domain.GraphEdge{
+		{SourceIssueID: childOpenID, TargetIssueID: epicID, Type: "blocks"},
+		{SourceIssueID: epicID, TargetIssueID: childOpenID, Type: "contains"},
+	}
+	if !reflect.DeepEqual(epicResp.Edges, wantEpicEdges) {
+		t.Fatalf("epic edges = %+v, want %+v", epicResp.Edges, wantEpicEdges)
+	}
+	// Cross-boundary counts: childOpen->outside (blocks) is outgoing; childOpen->epic (blocks) is intra;
+	// related_to and duplicates are filtered out by relation_type=blocks.
+	if epicResp.Scope.CrossBoundaryIncoming != 0 || epicResp.Scope.CrossBoundaryOutgoing != 1 {
+		t.Fatalf("unexpected epic cross-boundary counts: %+v", epicResp.Scope)
+	}
+
+	// Epic mode with include_terminal=true and max_nodes=2 truncates with node_limit.
+	svc.listCalls = nil
+	truncRec := httptest.NewRecorder()
+	handler.ServeHTTP(truncRec, httptest.NewRequest(http.MethodGet, "/api/graph?epic=ISSUE-1&include_terminal=true&max_nodes=2&include_hierarchy=false", nil))
+	if truncRec.Code != http.StatusOK {
+		t.Fatalf("GET truncated epic graph = %d, %s", truncRec.Code, truncRec.Body.String())
+	}
+	var truncResp BoardGraphAPIResponse
+	if err := json.Unmarshal(truncRec.Body.Bytes(), &truncResp); err != nil {
+		t.Fatal(err)
+	}
+	if !truncResp.Truncated || truncResp.TruncationReason == nil || *truncResp.TruncationReason != "node_limit" || truncResp.RetainedNodeCount != 2 {
+		t.Fatalf("expected truncated node_limit response, got %+v", truncResp)
+	}
+	for _, e := range truncResp.Edges {
+		if e.Type == "contains" {
+			t.Fatalf("include_hierarchy=false returned contains edge: %+v", truncResp.Edges)
+		}
+	}
+
+	// 5. Root mode.
+	rootReason := "node_limit"
+	svc.issueGraph = domain.GraphResult{
+		Nodes:            []domain.IssueProjection{childOpenProj},
+		Edges:            []domain.GraphEdge{},
+		Truncated:        true,
+		TruncationReason: &rootReason,
+	}
+	rootRec := httptest.NewRecorder()
+	handler.ServeHTTP(rootRec, httptest.NewRequest(http.MethodGet, "/api/graph?root=ISSUE-2&depth=1&max_nodes=10&include_terminal=1&include_hierarchy=0&relation_type=blocks&relation_type=related_to", nil))
+	if rootRec.Code != http.StatusOK {
+		t.Fatalf("GET root graph = %d, %s", rootRec.Code, rootRec.Body.String())
+	}
+	var rootResp BoardGraphAPIResponse
+	if err := json.Unmarshal(rootRec.Body.Bytes(), &rootResp); err != nil {
+		t.Fatal(err)
+	}
+	if rootResp.Scope == nil || rootResp.Scope.Kind != "graph" || rootResp.Scope.CrossBoundaryIncoming != 1 || rootResp.Scope.CrossBoundaryOutgoing != 2 {
+		t.Fatalf("unexpected root scope (contains excluded; blocks x2 outgoing + related_to x1 incoming): %+v", rootResp.Scope)
+	}
+	if !rootResp.Truncated || rootResp.TruncationReason == nil || *rootResp.TruncationReason != "node_limit" {
+		t.Fatalf("unexpected root truncation: %+v", rootResp)
+	}
+
+	// 6. Error mapping: non-epic 400, archived 400, missing 404, invalid/duplicate/unknown/mutual-exclusion 400.
+	for _, tc := range []struct {
+		query string
+		want  int
+	}{
+		{"epic=ISSUE-2", http.StatusBadRequest},
+		{"epic=ISSUE-5", http.StatusBadRequest},
+		{"root=ISSUE-5", http.StatusBadRequest},
+		{"epic=ISSUE-999", http.StatusNotFound},
+		{"root=ISSUE-999", http.StatusNotFound},
+		{"epic=ISSUE-1&root=ISSUE-2", http.StatusBadRequest},
+		{"epic=", http.StatusBadRequest},
+		{"root=bad-id", http.StatusBadRequest},
+		{"epic=ISSUE-1&epic=ISSUE-1", http.StatusBadRequest},
+		{"root=ISSUE-1&root=ISSUE-2", http.StatusBadRequest},
+		{"depth=-1", http.StatusBadRequest},
+		{"depth=6", http.StatusBadRequest},
+		{"depth=abc", http.StatusBadRequest},
+		{"depth=1&depth=2", http.StatusBadRequest},
+		{"max_nodes=0", http.StatusBadRequest},
+		{"max_nodes=501", http.StatusBadRequest},
+		{"max_nodes=10&max_nodes=20", http.StatusBadRequest},
+		{"include_terminal=maybe", http.StatusBadRequest},
+		{"include_hierarchy=maybe", http.StatusBadRequest},
+		{"relation_type=", http.StatusBadRequest},
+		{"relation_type=contains", http.StatusBadRequest},
+		{"relation_type=blocks&relation_type=blocks", http.StatusBadRequest},
+		{"unknown=1", http.StatusBadRequest},
+		{"depth=1;max_nodes=5", http.StatusBadRequest},
+	} {
+		errRec := httptest.NewRecorder()
+		handler.ServeHTTP(errRec, httptest.NewRequest(http.MethodGet, "/api/graph?"+tc.query, nil))
+		if errRec.Code != tc.want || !strings.Contains(errRec.Body.String(), `"error"`) {
+			t.Fatalf("GET /api/graph?%s = (%d, %s), want %d JSON error", tc.query, errRec.Code, errRec.Body.String(), tc.want)
+		}
+	}
+}
+
+type stubFilteredSearchBoardService struct {
+	stubBoardService
+	lastSearch domain.SearchInput
+	details    map[string]domain.IssueDetail
+	searchErr  error
+}
+
+func (s *stubFilteredSearchBoardService) GetIssueDetail(_ context.Context, identifier string) (domain.IssueDetail, error) {
+	if detail, ok := s.details[identifier]; ok {
+		return detail, nil
+	}
+	for _, detail := range s.details {
+		if strings.EqualFold(detail.Issue.DisplayID, identifier) {
+			return detail, nil
+		}
+	}
+	return domain.IssueDetail{}, domain.NewError(domain.CodeIssueNotFound, "issue not found", false)
+}
+
+func (s *stubFilteredSearchBoardService) Search(_ context.Context, input domain.SearchInput) (domain.SearchPage, error) {
+	s.lastSearch = input
+	if s.searchErr != nil {
+		return domain.SearchPage{}, s.searchErr
+	}
+	return s.searchPage, nil
+}
+
+func TestBoardSearchFilterParityAndDirectMatchFiltering(t *testing.T) {
+	epicID := "01ARZ3NDEKTSV4RRFFQ69G5FE1"
+	otherEpicID := "01ARZ3NDEKTSV4RRFFQ69G5FE2"
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	desc := "direct issue body"
+	childDetail := domain.IssueDetail{
+		Issue: domain.Issue{
+			ID: issueID, DisplayID: "ISSUE-7", Type: domain.TypeTask, Title: "Target task",
+			Description: &desc, Status: domain.StatusReady, ParentID: &epicID,
+			Labels: []domain.Label{{Name: "Backend"}},
+		},
+	}
+	epicDetail := domain.IssueDetail{
+		Issue: domain.Issue{ID: epicID, DisplayID: "ISSUE-1", Type: domain.TypeEpic, Title: "Epic One", Status: domain.StatusOpen},
+	}
+	otherEpicDetail := domain.IssueDetail{
+		Issue: domain.Issue{ID: otherEpicID, DisplayID: "ISSUE-2", Type: domain.TypeEpic, Title: "Epic Two", Status: domain.StatusOpen},
+	}
+	svc := &stubFilteredSearchBoardService{
+		stubBoardService: stubBoardService{board: boardResultFixture()},
+		details: map[string]domain.IssueDetail{
+			issueID:     childDetail,
+			epicID:      epicDetail,
+			otherEpicID: otherEpicDetail,
+		},
+	}
+	handler := NewBoardHTTPHandler(svc)
+
+	// 1. All supported filters including all entity_type values parse cleanly and reach bootstrap JSON.
+	fullQuery := "q=alpha&epic_id=issue-1&issue_id=issue-7&status=ready&status=review&label=Backend&label=api&include_archived=1" +
+		"&entity_type=issue&entity_type=comment&entity_type=decision&entity_type=review&entity_type=attempt_note&entity_type=workflow_policy&entity_type=gate_evidence&entity_type=reservation"
+	apiRec := httptest.NewRecorder()
+	handler.ServeHTTP(apiRec, httptest.NewRequest(http.MethodGet, "/api/search?"+fullQuery, nil))
+	if apiRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/search full filters = %d, %s", apiRec.Code, apiRec.Body.String())
+	}
+	if svc.lastSearch.EpicID == nil || *svc.lastSearch.EpicID != "ISSUE-1" || svc.lastSearch.IssueID == nil || *svc.lastSearch.IssueID != "ISSUE-7" || !svc.lastSearch.IncludeArchived {
+		t.Fatalf("unexpected parsed search filters: %+v", svc.lastSearch)
+	}
+	if len(svc.lastSearch.Statuses) != 2 || len(svc.lastSearch.Labels) != 2 || len(svc.lastSearch.EntityTypes) != 8 {
+		t.Fatalf("unexpected slice filters: statuses=%v labels=%v types=%v", svc.lastSearch.Statuses, svc.lastSearch.Labels, svc.lastSearch.EntityTypes)
+	}
+
+	// Blank entity_type= compatibility on /search + bootstrap carries statuses/labels/epic_id/issue_id.
+	pageRec := httptest.NewRecorder()
+	handler.ServeHTTP(pageRec, httptest.NewRequest(http.MethodGet, "/search?q=&entity_type=&epic_id=ISSUE-1&issue_id=ISSUE-7&status=ready&label=Backend", nil))
+	if pageRec.Code != http.StatusOK {
+		t.Fatalf("GET /search = %d", pageRec.Code)
+	}
+	unescaped := html.UnescapeString(pageRec.Body.String())
+	for _, want := range []string{`"statuses":["ready"]`, `"labels":["Backend"]`, `"epic_id":"ISSUE-1"`, `"issue_id":"ISSUE-7"`} {
+		if !strings.Contains(unescaped, want) {
+			t.Fatalf("/search bootstrap missing %s", want)
+		}
+	}
+
+	// 2. Direct match filtering (epic_id via display ID fallback, epic_id via ULID, issue_id, status, label).
+	svc.searchPage = domain.SearchPage{Results: []domain.SearchResult{}}
+	for _, tc := range []struct {
+		name      string
+		query     string
+		wantCount int
+	}{
+		{"matching epic display id", "q=ISSUE-7&epic_id=ISSUE-1", 1},
+		{"matching epic ulid", "q=ISSUE-7&epic_id=" + epicID, 1},
+		{"mismatched epic display id", "q=ISSUE-7&epic_id=ISSUE-2", 0},
+		{"matching issue id", "q=ISSUE-7&issue_id=issue-7", 1},
+		{"mismatched issue id", "q=ISSUE-7&issue_id=ISSUE-2", 0},
+		{"matching status", "q=ISSUE-7&status=ready", 1},
+		{"mismatched status", "q=ISSUE-7&status=done", 0},
+		{"matching label case-insensitive", "q=ISSUE-7&label=backend", 1},
+		{"mismatched label", "q=ISSUE-7&label=frontend", 0},
+		{"excluded entity type", "q=ISSUE-7&entity_type=comment", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRecorder()
+			handler.ServeHTTP(r, httptest.NewRequest(http.MethodGet, "/api/search?"+tc.query, nil))
+			if r.Code != http.StatusOK {
+				t.Fatalf("status = %d, %s", r.Code, r.Body.String())
+			}
+			var resp struct {
+				Results []map[string]any `json:"results"`
+			}
+			if err := json.Unmarshal(r.Body.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if len(resp.Results) != tc.wantCount {
+				t.Fatalf("results len = %d, want %d (body=%s)", len(resp.Results), tc.wantCount, r.Body.String())
+			}
+		})
+	}
+
+	// Direct match deduplication when FTS also returns the same issue.
+	svc.searchPage = domain.SearchPage{Results: []domain.SearchResult{
+		{EntityType: domain.SearchEntityTypeIssue, EntityID: issueID, IssueID: strPtr("ISSUE-7"), Title: "Target task", Snippet: "fts snippet"},
+	}}
+	dedupRec := httptest.NewRecorder()
+	handler.ServeHTTP(dedupRec, httptest.NewRequest(http.MethodGet, "/api/search?q=ISSUE-7&epic_id=ISSUE-1&status=ready&label=backend", nil))
+	var dedupResp struct {
+		Results []struct {
+			EntityID string `json:"entity_id"`
+			Snippet  string `json:"snippet"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(dedupRec.Body.Bytes(), &dedupResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(dedupResp.Results) != 1 || dedupResp.Results[0].EntityID != issueID || dedupResp.Results[0].Snippet != "fts snippet" {
+		t.Fatalf("unexpected dedup result: %+v", dedupResp.Results)
+	}
+
+	// 3. Missing epic_id/issue_id returns 404 JSON.
+	svc.searchErr = domain.NewError(domain.CodeIssueNotFound, "issue not found", false)
+	notFoundRec := httptest.NewRecorder()
+	handler.ServeHTTP(notFoundRec, httptest.NewRequest(http.MethodGet, "/api/search?q=alpha&epic_id=ISSUE-999", nil))
+	if notFoundRec.Code != http.StatusNotFound || !strings.Contains(notFoundRec.Body.String(), `"error":"issue not found"`) {
+		t.Fatalf("404 response = (%d, %s)", notFoundRec.Code, notFoundRec.Body.String())
+	}
+	svc.searchErr = nil
+
+	// 4. Invalid, duplicate, unknown, and malformed params return 400 JSON.
+	for _, bad := range []string{
+		"/api/search",
+		"/api/search?q=",
+		"/api/search?q=a&q=b",
+		"/api/search?q=alpha&epic_id=",
+		"/api/search?q=alpha&epic_id=bad-id",
+		"/api/search?q=alpha&epic_id=ISSUE-1&epic_id=ISSUE-2",
+		"/api/search?q=alpha&issue_id=",
+		"/api/search?q=alpha&issue_id=bad-id",
+		"/api/search?q=alpha&issue_id=ISSUE-1&issue_id=ISSUE-2",
+		"/api/search?q=alpha&status=",
+		"/api/search?q=alpha&status=bogus",
+		"/api/search?q=alpha&status=ready&status=ready",
+		"/api/search?q=alpha&label=",
+		"/api/search?q=alpha&label=Backend&label=backend",
+		"/api/search?q=alpha&entity_type=bogus",
+		"/api/search?q=alpha&entity_type=issue&entity_type=issue",
+		"/api/search?q=alpha&include_archived=maybe",
+		"/api/search?q=alpha&limit=101",
+		"/api/search?q=alpha&snippet_length=1001",
+		"/api/search?q=alpha&unknown=1",
+		"/api/search?q=alpha;limit=5",
 	} {
 		badRec := httptest.NewRecorder()
 		handler.ServeHTTP(badRec, httptest.NewRequest(http.MethodGet, bad, nil))

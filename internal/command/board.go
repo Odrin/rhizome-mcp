@@ -42,6 +42,7 @@ type boardServeService struct {
 	boardService       *application.BoardService
 	issueService       *application.IssueService
 	issueDetailService *application.IssueDetailService
+	graphService       *application.GraphService
 	searchService      *application.SearchService
 	activityService    *application.ActivityService
 	reservationService *application.ReservationService
@@ -91,6 +92,34 @@ func (service boardServeService) ListIssues(ctx context.Context, input domain.Li
 		return domain.IssueList{}, errors.New("issue service is not configured")
 	}
 	return service.issueService.ListIssues(ctx, input)
+}
+
+func (service boardServeService) GetIssue(ctx context.Context, identifier string) (domain.Issue, error) {
+	if service.issueService == nil {
+		return domain.Issue{}, errors.New("issue service is not configured")
+	}
+	return service.issueService.GetIssue(ctx, identifier)
+}
+
+func (service boardServeService) GetIssueProjection(ctx context.Context, identifier string) (domain.IssueProjection, error) {
+	if service.issueService == nil {
+		return domain.IssueProjection{}, errors.New("issue service is not configured")
+	}
+	return service.issueService.GetIssueProjection(ctx, identifier)
+}
+
+func (service boardServeService) GetIssueGraph(ctx context.Context, input domain.GetIssueGraphInput) (domain.GraphResult, error) {
+	if service.graphService == nil {
+		return domain.GraphResult{}, errors.New("graph service is not configured")
+	}
+	return service.graphService.GetIssueGraph(ctx, input)
+}
+
+func (service boardServeService) GetPlanningGraph(ctx context.Context, input domain.GetPlanningGraphInput) (domain.GraphResult, error) {
+	if service.graphService == nil {
+		return domain.GraphResult{}, errors.New("graph service is not configured")
+	}
+	return service.graphService.GetPlanningGraph(ctx, input)
 }
 
 func (service boardServeService) GetChanges(ctx context.Context, input domain.GetChangesInput) (domain.ChangesPage, error) {

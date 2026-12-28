@@ -48,44 +48,48 @@ type BoardIssueListResponse struct {
 	HasMore    bool                 `json:"has_more"`
 }
 
+func boardIssueListItemFromDomain(projection domain.IssueProjection) BoardIssueListItem {
+	labels := make([]string, len(projection.Issue.Labels))
+	for j, label := range projection.Issue.Labels {
+		labels[j] = label.Name
+	}
+	var closedAt, archivedAt *time.Time
+	if projection.Issue.ClosedAt != nil {
+		t := projection.Issue.ClosedAt.UTC()
+		closedAt = &t
+	}
+	if projection.Issue.ArchivedAt != nil {
+		t := projection.Issue.ArchivedAt.UTC()
+		archivedAt = &t
+	}
+	return BoardIssueListItem{
+		ID:                     projection.Issue.ID,
+		DisplayID:              projection.Issue.DisplayID,
+		SequenceNo:             projection.Issue.SequenceNo,
+		Type:                   string(projection.Issue.Type),
+		Title:                  projection.Issue.Title,
+		Status:                 string(projection.Issue.Status),
+		EffectiveStatus:        string(projection.EffectiveStatus),
+		Priority:               string(projection.Issue.Priority),
+		ParentIssueID:          copyOptionalString(projection.Issue.ParentID),
+		BlockedReason:          copyOptionalString(projection.Issue.BlockedReason),
+		Version:                projection.Issue.Version,
+		CreatedAt:              projection.Issue.CreatedAt.UTC(),
+		UpdatedAt:              projection.Issue.UpdatedAt.UTC(),
+		ClosedAt:               closedAt,
+		ArchivedAt:             archivedAt,
+		Labels:                 labels,
+		UnresolvedBlockerCount: projection.UnresolvedBlockerCount,
+		IsBlocked:              projection.IsBlocked,
+		IsClaimable:            projection.IsClaimable,
+		ActiveAttemptID:        copyOptionalString(projection.ActiveAttemptID),
+	}
+}
+
 func boardIssueListResponseFromDomain(page domain.IssueList) BoardIssueListResponse {
 	items := make([]BoardIssueListItem, len(page.Items))
 	for i, projection := range page.Items {
-		labels := make([]string, len(projection.Issue.Labels))
-		for j, label := range projection.Issue.Labels {
-			labels[j] = label.Name
-		}
-		var closedAt, archivedAt *time.Time
-		if projection.Issue.ClosedAt != nil {
-			t := projection.Issue.ClosedAt.UTC()
-			closedAt = &t
-		}
-		if projection.Issue.ArchivedAt != nil {
-			t := projection.Issue.ArchivedAt.UTC()
-			archivedAt = &t
-		}
-		items[i] = BoardIssueListItem{
-			ID:                     projection.Issue.ID,
-			DisplayID:              projection.Issue.DisplayID,
-			SequenceNo:             projection.Issue.SequenceNo,
-			Type:                   string(projection.Issue.Type),
-			Title:                  projection.Issue.Title,
-			Status:                 string(projection.Issue.Status),
-			EffectiveStatus:        string(projection.EffectiveStatus),
-			Priority:               string(projection.Issue.Priority),
-			ParentIssueID:          copyOptionalString(projection.Issue.ParentID),
-			BlockedReason:          copyOptionalString(projection.Issue.BlockedReason),
-			Version:                projection.Issue.Version,
-			CreatedAt:              projection.Issue.CreatedAt.UTC(),
-			UpdatedAt:              projection.Issue.UpdatedAt.UTC(),
-			ClosedAt:               closedAt,
-			ArchivedAt:             archivedAt,
-			Labels:                 labels,
-			UnresolvedBlockerCount: projection.UnresolvedBlockerCount,
-			IsBlocked:              projection.IsBlocked,
-			IsClaimable:            projection.IsClaimable,
-			ActiveAttemptID:        copyOptionalString(projection.ActiveAttemptID),
-		}
+		items[i] = boardIssueListItemFromDomain(projection)
 	}
 	var nextCursor *string
 	if page.NextCursor != nil {
@@ -122,6 +126,7 @@ func parseBoardIssueListRequest(requestURL *url.URL) (domain.ListIssuesInput, er
 	for key := range values {
 		switch key {
 		case "effective_status", "priority", "type", "label",
+			"parent_issue_id",
 			"is_claimable", "is_blocked", "include_archived",
 			"sort", "limit", "cursor":
 			continue
@@ -170,6 +175,18 @@ func parseBoardIssueListRequest(requestURL *url.URL) (domain.ListIssuesInput, er
 		input.Labels = append(input.Labels, trimmed)
 	}
 
+	if raw, ok, err := singleValue("parent_issue_id"); err != nil {
+		return domain.ListIssuesInput{}, err
+	} else if ok {
+		if raw == "" {
+			return domain.ListIssuesInput{}, fmt.Errorf("invalid parent_issue_id")
+		}
+		identifier, err := domain.ParseIssueIdentifier(raw)
+		if err != nil {
+			return domain.ListIssuesInput{}, fmt.Errorf("invalid parent_issue_id")
+		}
+		input.ParentIssueID = &identifier.Value
+	}
 	if raw, ok, err := singleValue("is_claimable"); err != nil {
 		return domain.ListIssuesInput{}, err
 	} else if ok {

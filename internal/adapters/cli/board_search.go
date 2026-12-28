@@ -152,6 +152,81 @@ func lookupDirectBoardSearchIssue(ctx context.Context, boardService BoardHTTPSer
 	if !input.IncludeArchived && detail.Issue.ArchivedAt != nil {
 		return nil, nil
 	}
+	if input.IssueID != nil {
+		filterIdent, err := domain.ParseIssueIdentifier(*input.IssueID)
+		if err != nil {
+			return nil, nil
+		}
+		switch filterIdent.Kind {
+		case domain.IssueIdentifierInternalID:
+			if detail.Issue.ID != filterIdent.Value {
+				return nil, nil
+			}
+		case domain.IssueIdentifierDisplayID:
+			if !strings.EqualFold(detail.Issue.DisplayID, filterIdent.Value) {
+				return nil, nil
+			}
+		}
+	}
+	if input.EpicID != nil {
+		if detail.Issue.ParentID == nil || strings.TrimSpace(*detail.Issue.ParentID) == "" {
+			return nil, nil
+		}
+		parentID := *detail.Issue.ParentID
+		epicIdent, err := domain.ParseIssueIdentifier(*input.EpicID)
+		if err != nil {
+			return nil, nil
+		}
+		if epicIdent.Kind == domain.IssueIdentifierInternalID {
+			if parentID != epicIdent.Value {
+				return nil, nil
+			}
+		} else {
+			matched := false
+			resolvedInGraph := false
+			for _, node := range detail.Graph.Nodes {
+				if node.ID == parentID {
+					resolvedInGraph = true
+					matched = strings.EqualFold(node.DisplayID, epicIdent.Value)
+					break
+				}
+			}
+			if !resolvedInGraph {
+				epicDetail, err := boardService.GetIssueDetail(ctx, epicIdent.Value)
+				if err != nil {
+					var domainErr *domain.Error
+					if errors.As(err, &domainErr) && domainErr.Code == domain.CodeIssueNotFound {
+						return nil, nil
+					}
+					return nil, err
+				}
+				matched = parentID == epicDetail.Issue.ID
+			}
+			if !matched {
+				return nil, nil
+			}
+		}
+	}
+	if len(input.Statuses) > 0 && !slices.Contains(input.Statuses, detail.Issue.Status) {
+		return nil, nil
+	}
+	if len(input.Labels) > 0 {
+		matchedLabel := false
+		for _, want := range input.Labels {
+			for _, have := range detail.Issue.Labels {
+				if strings.EqualFold(have.Name, want) {
+					matchedLabel = true
+					break
+				}
+			}
+			if matchedLabel {
+				break
+			}
+		}
+		if !matchedLabel {
+			return nil, nil
+		}
+	}
 	if displayID == "" {
 		displayID = issueID
 	}

@@ -70,7 +70,35 @@ func renderSearchPageAppHTML(result domain.BoardResult, input domain.SearchInput
 	if types == nil {
 		types = []domain.SearchEntityType{}
 	}
-	data := map[string]any{"query": state.Query, "entity_types": types, "include_archived": input.IncludeArchived, "limit": input.Limit, "snippet_length": input.SnippetLength, "cursor": input.Cursor, "state": kind, "message": state.StatusMessage, "results": output["results"], "next_cursor": output["next_cursor"], "has_more": output["has_more"]}
+	statuses := input.Statuses
+	if statuses == nil {
+		statuses = []domain.Status{}
+	}
+	labels := input.Labels
+	if labels == nil {
+		labels = []string{}
+	}
+	data := map[string]any{
+		"query":            state.Query,
+		"entity_types":     types,
+		"statuses":         statuses,
+		"labels":           labels,
+		"include_archived": input.IncludeArchived,
+		"limit":            input.Limit,
+		"snippet_length":   input.SnippetLength,
+		"cursor":           input.Cursor,
+		"state":            kind,
+		"message":          state.StatusMessage,
+		"results":          output["results"],
+		"next_cursor":      output["next_cursor"],
+		"has_more":         output["has_more"],
+	}
+	if input.EpicID != nil {
+		data["epic_id"] = *input.EpicID
+	}
+	if input.IssueID != nil {
+		data["issue_id"] = *input.IssueID
+	}
 	if result.ProjectID != "" {
 		data["project_id"] = result.ProjectID
 	}

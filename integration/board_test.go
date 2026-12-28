@@ -2760,3 +2760,227 @@ func TestIntegrationBoardEnrichedAPIs(t *testing.T) {
 		}
 	}
 }
+
+func TestIntegrationBoardGraphParentFilterAndSearchParity(t *testing.T) {
+	t.Parallel()
+	env := newIntegrationEnvironment(t)
+	session := env.connect(t)
+
+	epic := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "epic", "title": "Scoped Graph Epic", "status": "open",
+		"description": "SECRET_EPIC_DESC_455",
+	})
+	otherEpic := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "epic", "title": "Other Graph Epic", "status": "open",
+	})
+	childA := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Alpha graph child", "status": "ready",
+		"parent_issue_id": epic.DisplayID, "labels": []string{"backend"}, "create_missing_labels": true,
+		"description": "SECRET_CHILD_DESC_455",
+		"acceptance_criteria": "SECRET_CHILD_AC_455",
+	})
+	childB := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Done graph child", "status": "done",
+		"parent_issue_id": epic.DisplayID, "labels": []string{"frontend"}, "create_missing_labels": true,
+	})
+	outside := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Outside graph blocker", "status": "ready",
+		"parent_issue_id": otherEpic.DisplayID,
+	})
+
+	// Add workflow policy and gate evidence for search entity_type parity before adding the blocker relation.
+	mustCreateGatePolicy(t, session, []map[string]any{
+		{"key": "evidence-455", "kind": "attempt_evidence", "evidence_key": "ev-455"},
+	})
+	claimRes := callIntegrationTool(t, session, "claim_issue", map[string]any{
+		"issue_id": childA.DisplayID, "lease_seconds": 300,
+	})
+	var claim struct {
+		Attempt struct {
+			ID string `json:"id"`
+		} `json:"attempt"`
+		LeaseToken string `json:"lease_token"`
+	}
+	decodeIntegrationResult(t, claimRes, &claim)
+	if claimRes.IsError || claim.Attempt.ID == "" || claim.LeaseToken == "" {
+		t.Fatalf("claim_issue(childA) failed: %#v", claimRes)
+	}
+	if res := callIntegrationTool(t, session, "submit_gate_evidence", map[string]any{
+		"attempt_id": claim.Attempt.ID, "lease_token": claim.LeaseToken,
+		"key": "ev-455", "result": "satisfied",
+		"summary": "gate evidence token455", "details": "passed verification455",
+	}); res.IsError {
+		t.Fatalf("submit_gate_evidence failed: %#v", res)
+	}
+
+	if res := callIntegrationTool(t, session, "manage_issue_relation", map[string]any{
+		"action": "add", "source_issue_id": outside.DisplayID, "target_issue_id": childA.DisplayID, "relation_type": "blocks",
+	}); res.IsError {
+		t.Fatalf("add incoming blocks relation failed: %#v", res)
+	}
+	if res := callIntegrationTool(t, session, "manage_issue_relation", map[string]any{
+		"action": "add", "source_issue_id": childA.DisplayID, "target_issue_id": childB.DisplayID, "relation_type": "related_to",
+	}); res.IsError {
+		t.Fatalf("add intra related_to relation failed: %#v", res)
+	}
+	if res := callIntegrationTool(t, session, "manage_issue_relation", map[string]any{
+		"action": "add", "source_issue_id": childA.DisplayID, "target_issue_id": outside.DisplayID, "relation_type": "related_to",
+	}); res.IsError {
+		t.Fatalf("add outgoing related_to relation failed: %#v", res)
+	}
+
+	server := launchIntegrationBoardServer(t, env, "127.0.0.1:0")
+	t.Cleanup(func() { stopIntegrationBoardServer(t, server) })
+	endpoint := strings.TrimSuffix(server.waitForEndpoint(t), "/")
+	client := &http.Client{Timeout: integrationTimeout}
+
+	get := func(path string) (int, http.Header, []byte) {
+		t.Helper()
+		resp, err := client.Get(endpoint + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		return resp.StatusCode, resp.Header, body
+	}
+
+	// 1. /api/issue-list?parent_issue_id=...
+	status, _, listBody := get("/api/issue-list?parent_issue_id=" + strings.ToLower(epic.DisplayID))
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/issue-list?parent_issue_id = %d, %s", status, listBody)
+	}
+	var listResp struct {
+		Items []struct {
+			ID        string `json:"id"`
+			DisplayID string `json:"display_id"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(listBody, &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Items) != 2 {
+		t.Fatalf("parent_issue_id list len = %d, want 2: %s", len(listResp.Items), listBody)
+	}
+
+	// 2. /api/graph: unscoped, epic, root, ETag/304, cross-boundary counts, redaction, 400/404.
+	status, headers, unscopedBody := get("/api/graph")
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/graph = %d, %s", status, unscopedBody)
+	}
+	etag := headers.Get("ETag")
+	if etag == "" {
+		t.Fatal("GET /api/graph missing ETag")
+	}
+	for _, forbidden := range []string{"SECRET_EPIC_DESC_455", "SECRET_CHILD_DESC_455", "SECRET_CHILD_AC_455", "created_by_session_id", "lease_token"} {
+		if strings.Contains(string(unscopedBody), forbidden) {
+			t.Fatalf("/api/graph leaked %q", forbidden)
+		}
+	}
+	condReq, _ := http.NewRequest(http.MethodGet, endpoint+"/api/graph", nil)
+	condReq.Header.Set("If-None-Match", etag)
+	condResp, err := client.Do(condReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	condResp.Body.Close()
+	if condResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional GET /api/graph = %d, want 304", condResp.StatusCode)
+	}
+
+	// Epic scope with include_terminal=false omits done childB.
+	status, _, epicOpenBody := get("/api/graph?epic=" + epic.DisplayID + "&include_terminal=false")
+	if status != http.StatusOK {
+		t.Fatalf("GET epic graph (no terminal) = %d, %s", status, epicOpenBody)
+	}
+	var epicOpen struct {
+		Scope *struct {
+			Kind                  string `json:"kind"`
+			RootDisplayID         string `json:"root_display_id"`
+			CrossBoundaryIncoming int    `json:"cross_boundary_incoming"`
+			CrossBoundaryOutgoing int    `json:"cross_boundary_outgoing"`
+		} `json:"scope"`
+		Nodes []struct {
+			DisplayID string `json:"display_id"`
+		} `json:"nodes"`
+		Edges []struct {
+			Type string `json:"type"`
+		} `json:"edges"`
+	}
+	if err := json.Unmarshal(epicOpenBody, &epicOpen); err != nil {
+		t.Fatal(err)
+	}
+	if epicOpen.Scope == nil || epicOpen.Scope.Kind != "epic" || epicOpen.Scope.RootDisplayID != epic.DisplayID ||
+		epicOpen.Scope.CrossBoundaryIncoming != 1 || epicOpen.Scope.CrossBoundaryOutgoing != 1 || len(epicOpen.Nodes) != 2 {
+		t.Fatalf("unexpected epic open graph: %+v (%s)", epicOpen, epicOpenBody)
+	}
+
+	// Root scope with depth=0 isolates childA and reports cross-boundary counts
+	// (include_hierarchy=false excludes epic->childA contains edge).
+	status, _, rootBody := get("/api/graph?root=" + childA.DisplayID + "&depth=0&relation_type=blocks&include_hierarchy=false")
+	if status != http.StatusOK {
+		t.Fatalf("GET root graph = %d, %s", status, rootBody)
+	}
+	var rootGraph struct {
+		Scope *struct {
+			Kind                  string `json:"kind"`
+			CrossBoundaryIncoming int    `json:"cross_boundary_incoming"`
+			CrossBoundaryOutgoing int    `json:"cross_boundary_outgoing"`
+		} `json:"scope"`
+		Nodes []struct {
+			DisplayID string `json:"display_id"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(rootBody, &rootGraph); err != nil {
+		t.Fatal(err)
+	}
+	if rootGraph.Scope == nil || rootGraph.Scope.Kind != "graph" || len(rootGraph.Nodes) != 1 || rootGraph.Scope.CrossBoundaryIncoming != 1 || rootGraph.Scope.CrossBoundaryOutgoing != 0 {
+		t.Fatalf("unexpected root graph: %+v (%s)", rootGraph, rootBody)
+	}
+
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/api/graph?epic=" + childA.DisplayID, http.StatusBadRequest},
+		{"/api/graph?epic=ISSUE-9999", http.StatusNotFound},
+		{"/api/graph?epic=" + epic.DisplayID + "&root=" + childA.DisplayID, http.StatusBadRequest},
+	} {
+		code, _, body := get(tc.path)
+		if code != tc.want || !strings.Contains(string(body), `"error"`) {
+			t.Fatalf("GET %s = (%d, %s), want %d JSON", tc.path, code, body, tc.want)
+		}
+	}
+
+	// 3. /api/search filter parity including workflow_policy, gate_evidence, and direct ISSUE-N match filtering.
+	searchChecks := []struct {
+		query string
+		want  int
+	}{
+		{"q=evidence-455&entity_type=workflow_policy", 1},
+		{"q=token455&entity_type=gate_evidence", 1},
+		{"q=" + url.QueryEscape(childA.DisplayID) + "&epic_id=" + epic.DisplayID + "&status=ready&label=backend", 1},
+		{"q=" + url.QueryEscape(childA.DisplayID) + "&epic_id=" + otherEpic.DisplayID, 0},
+		{"q=" + url.QueryEscape(childA.DisplayID) + "&status=done", 0},
+		{"q=" + url.QueryEscape(childA.DisplayID) + "&label=frontend", 0},
+		{"q=" + url.QueryEscape(childA.DisplayID) + "&issue_id=" + outside.DisplayID, 0},
+	}
+	for _, sc := range searchChecks {
+		code, _, body := get("/api/search?" + sc.query)
+		if code != http.StatusOK {
+			t.Fatalf("GET /api/search?%s = %d, %s", sc.query, code, body)
+		}
+		var sResp struct {
+			Results []map[string]any `json:"results"`
+		}
+		if err := json.Unmarshal(body, &sResp); err != nil {
+			t.Fatal(err)
+		}
+		if len(sResp.Results) != sc.want {
+			t.Fatalf("GET /api/search?%s len = %d, want %d (body=%s)", sc.query, len(sResp.Results), sc.want, body)
+		}
+	}
+}

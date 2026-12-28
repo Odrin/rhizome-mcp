@@ -57,6 +57,16 @@ type BoardIssueReservationsProvider interface {
 	ListReservations(context.Context, domain.ListResourceReservationsInput) (domain.ReservationList, error)
 }
 
+// BoardGraphProvider is optionally implemented by board services that expose
+// bounded, read-only graph projections for GET/HEAD /api/graph.
+type BoardGraphProvider interface {
+	GetIssue(context.Context, string) (domain.Issue, error)
+	GetIssueProjection(context.Context, string) (domain.IssueProjection, error)
+	ListIssues(context.Context, domain.ListIssuesInput) (domain.IssueList, error)
+	GetIssueGraph(context.Context, domain.GetIssueGraphInput) (domain.GraphResult, error)
+	GetPlanningGraph(context.Context, domain.GetPlanningGraphInput) (domain.GraphResult, error)
+}
+
 const (
 	defaultBoardSSEPollInterval      = 500 * time.Millisecond
 	defaultBoardSSEKeepaliveInterval = 15 * time.Second
@@ -135,6 +145,8 @@ func newBoardHTTPHandlerWithOptions(boardService BoardHTTPService, opts boardHTT
 			serveSearchAPI(w, request.Method, boardService, request.Context(), request.URL)
 		case firstOK && first == "api" && secondOK && second == "issue-list" && len(rawSegments) == 2:
 			serveIssueListAPI(w, request.Method, boardService, request.Context(), request.URL)
+		case firstOK && first == "api" && secondOK && second == "graph" && len(rawSegments) == 2:
+			serveGraphAPI(w, request.Method, boardService, request.Context(), request.URL, combinedIfNoneMatch(request.Header))
 		case firstOK && first == "api" && secondOK && second == "changes" && len(rawSegments) == 2:
 			serveChangesAPI(w, request.Method, boardService, request.Context(), request.URL)
 		case firstOK && first == "search" && len(rawSegments) == 1:
@@ -320,46 +332,54 @@ func serveSearchPage(w http.ResponseWriter, method string, boardService BoardHTT
 	writeBoardHTTPResponse(w, http.StatusOK, "text/html; charset=utf-8", []byte(body), true)
 }
 
+func writeSearchJSONError(w http.ResponseWriter, method string, statusCode int, message string) {
+	payload, err := json.Marshal(map[string]string{"error": message})
+	if err != nil {
+		payload = []byte(`{"error":"invalid search request"}`)
+	}
+	writeBoardHTTPResponse(w, statusCode, "application/json; charset=utf-8", payload, method != http.MethodHead)
+}
+
 func serveSearchAPI(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, requestURL *url.URL) {
 	input, err := parseBoardSearchRequest(requestURL)
 	if err != nil {
-		writeBoardHTTPResponse(w, http.StatusBadRequest, "application/json; charset=utf-8", []byte(`{"error":"invalid search request"}`), true)
+		message := strings.TrimSpace(err.Error())
+		if message == "" {
+			message = "invalid search request"
+		}
+		writeSearchJSONError(w, method, http.StatusBadRequest, message)
 		return
 	}
 	if strings.TrimSpace(input.Query) == "" {
-		writeBoardHTTPResponse(w, http.StatusBadRequest, "application/json; charset=utf-8", []byte(`{"error":"invalid search request"}`), true)
+		writeSearchJSONError(w, method, http.StatusBadRequest, "query is required")
 		return
 	}
 	page, err := executeBoardSearch(ctx, boardService, input)
 	if err != nil {
 		var domainErr *domain.Error
 		if errors.As(err, &domainErr) {
-			if domainErr.Code == domain.CodeInvalidArgument {
+			switch domainErr.Code {
+			case domain.CodeIssueNotFound:
+				writeSearchJSONError(w, method, http.StatusNotFound, "issue not found")
+				return
+			case domain.CodeInvalidArgument:
 				message := strings.TrimSpace(domainErr.Message)
 				if message == "" {
 					message = "invalid search request"
 				}
-				payload, marshalErr := json.Marshal(map[string]string{"error": message})
-				if marshalErr != nil {
-					payload = []byte(`{"error":"invalid search request"}`)
-				}
-				writeBoardHTTPResponse(w, http.StatusBadRequest, "application/json; charset=utf-8", payload, true)
+				writeSearchJSONError(w, method, http.StatusBadRequest, message)
 				return
 			}
 		}
-		writeBoardHTTPResponse(w, http.StatusInternalServerError, "application/json; charset=utf-8", []byte(`{"error":"internal server error"}`), true)
+		writeSearchJSONError(w, method, http.StatusInternalServerError, "internal server error")
 		return
 	}
 	payload, err := json.Marshal(boardSearchResponseFromDomain(page))
 	if err != nil {
-		writeBoardHTTPResponse(w, http.StatusInternalServerError, "application/json; charset=utf-8", []byte(`{"error":"internal server error"}`), true)
+		writeSearchJSONError(w, method, http.StatusInternalServerError, "internal server error")
 		return
 	}
-	if method == http.MethodHead {
-		writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", payload, false)
-		return
-	}
-	writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", payload, true)
+	writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", payload, method != http.MethodHead)
 }
 
 func serveIssueDetailAPI(w http.ResponseWriter, method string, boardService BoardHTTPService, ctx context.Context, ifNoneMatch string, path string) {
@@ -514,46 +534,152 @@ func parseBoardSearchRequest(requestURL *url.URL) (domain.SearchInput, error) {
 	if requestURL == nil {
 		return input, nil
 	}
-	values := requestURL.Query()
-	if query := strings.TrimSpace(values.Get("q")); query != "" {
-		input.Query = query
+	values, err := url.ParseQuery(requestURL.RawQuery)
+	if err != nil {
+		return domain.SearchInput{}, fmt.Errorf("invalid query string")
 	}
+	for key := range values {
+		switch key {
+		case "q", "entity_type", "limit", "cursor", "snippet_length", "include_archived",
+			"epic_id", "issue_id", "status", "label":
+			continue
+		default:
+			return domain.SearchInput{}, fmt.Errorf("unsupported parameter: %s", key)
+		}
+	}
+
+	singleValue := func(key string) (string, bool, error) {
+		raw, exists := values[key]
+		if !exists {
+			return "", false, nil
+		}
+		if len(raw) > 1 {
+			return "", false, fmt.Errorf("duplicate parameter: %s", key)
+		}
+		return strings.TrimSpace(raw[0]), true, nil
+	}
+
+	if raw, ok, err := singleValue("q"); err != nil {
+		return domain.SearchInput{}, err
+	} else if ok && raw != "" {
+		input.Query = raw
+	}
+
+	seenEntityTypes := make(map[domain.SearchEntityType]struct{})
 	for _, raw := range values["entity_type"] {
-		entityType := domain.SearchEntityType(strings.TrimSpace(raw))
-		if entityType == "" {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
 			continue
 		}
+		entityType := domain.SearchEntityType(trimmed)
+		if !entityType.Valid() {
+			return domain.SearchInput{}, fmt.Errorf("invalid entity_type: %s", trimmed)
+		}
+		if _, exists := seenEntityTypes[entityType]; exists {
+			return domain.SearchInput{}, fmt.Errorf("duplicate parameter: entity_type")
+		}
+		seenEntityTypes[entityType] = struct{}{}
 		input.EntityTypes = append(input.EntityTypes, entityType)
 	}
-	if raw := strings.TrimSpace(values.Get("limit")); raw != "" {
+
+	seenStatuses := make(map[domain.Status]struct{})
+	for _, raw := range values["status"] {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return domain.SearchInput{}, fmt.Errorf("invalid status")
+		}
+		status := domain.Status(trimmed)
+		if !status.Valid() {
+			return domain.SearchInput{}, fmt.Errorf("invalid status: %s", trimmed)
+		}
+		if _, exists := seenStatuses[status]; exists {
+			return domain.SearchInput{}, fmt.Errorf("duplicate parameter: status")
+		}
+		seenStatuses[status] = struct{}{}
+		input.Statuses = append(input.Statuses, status)
+	}
+
+	seenLabels := make(map[string]struct{})
+	for _, raw := range values["label"] {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return domain.SearchInput{}, fmt.Errorf("invalid label")
+		}
+		display, _, err := domain.NormalizeLabelName(trimmed)
+		if err != nil {
+			return domain.SearchInput{}, fmt.Errorf("invalid label")
+		}
+		key := strings.ToLower(display)
+		if _, exists := seenLabels[key]; exists {
+			return domain.SearchInput{}, fmt.Errorf("duplicate parameter: label")
+		}
+		seenLabels[key] = struct{}{}
+		input.Labels = append(input.Labels, display)
+	}
+
+	if raw, ok, err := singleValue("epic_id"); err != nil {
+		return domain.SearchInput{}, err
+	} else if ok {
+		if raw == "" {
+			return domain.SearchInput{}, fmt.Errorf("invalid epic_id")
+		}
+		identifier, err := domain.ParseIssueIdentifier(raw)
+		if err != nil {
+			return domain.SearchInput{}, fmt.Errorf("invalid epic_id")
+		}
+		input.EpicID = &identifier.Value
+	}
+	if raw, ok, err := singleValue("issue_id"); err != nil {
+		return domain.SearchInput{}, err
+	} else if ok {
+		if raw == "" {
+			return domain.SearchInput{}, fmt.Errorf("invalid issue_id")
+		}
+		identifier, err := domain.ParseIssueIdentifier(raw)
+		if err != nil {
+			return domain.SearchInput{}, fmt.Errorf("invalid issue_id")
+		}
+		input.IssueID = &identifier.Value
+	}
+	if raw, ok, err := singleValue("limit"); err != nil {
+		return domain.SearchInput{}, err
+	} else if ok && raw != "" {
 		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed < 0 || parsed > 100 {
+		if err != nil || parsed < 0 || parsed > domain.MaxSearchResults {
 			return domain.SearchInput{}, fmt.Errorf("invalid limit")
 		}
 		input.Limit = parsed
 	}
-	input.Cursor = strings.TrimSpace(values.Get("cursor"))
-	if raw := strings.TrimSpace(values.Get("snippet_length")); raw != "" {
+	if raw, ok, err := singleValue("cursor"); err != nil {
+		return domain.SearchInput{}, err
+	} else if ok {
+		input.Cursor = raw
+	}
+	if raw, ok, err := singleValue("snippet_length"); err != nil {
+		return domain.SearchInput{}, err
+	} else if ok && raw != "" {
 		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed < 0 || parsed > 1000 {
+		if err != nil || parsed < 0 || parsed > domain.MaxSearchSnippetRunes {
 			return domain.SearchInput{}, fmt.Errorf("invalid snippet_length")
 		}
 		input.SnippetLength = parsed
 	}
-	if raw := strings.TrimSpace(values.Get("include_archived")); raw != "" {
-		parsed, err := strconv.ParseBool(raw)
-		if err != nil {
+	if raw, ok, err := singleValue("include_archived"); err != nil {
+		return domain.SearchInput{}, err
+	} else if ok && raw != "" {
+		parsed, valid := parseBoardIssueListBool(raw)
+		if !valid {
 			return domain.SearchInput{}, fmt.Errorf("invalid include_archived")
 		}
 		input.IncludeArchived = parsed
 	}
-	for key := range values {
-		switch key {
-		case "q", "entity_type", "limit", "cursor", "snippet_length", "include_archived":
-			continue
-		default:
-			return domain.SearchInput{}, fmt.Errorf("unsupported parameter")
-		}
+
+	validationInput := input
+	if strings.TrimSpace(validationInput.Query) == "" {
+		validationInput.Query = "placeholder"
+	}
+	if _, err := validationInput.Validate(); err != nil {
+		return domain.SearchInput{}, err
 	}
 	return input, nil
 }
