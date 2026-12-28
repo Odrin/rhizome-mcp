@@ -13,6 +13,11 @@ import {
 } from "../graph/layout";
 import { edgeSignature } from "../graph/focus";
 import { renderMermaid } from "../graph/mermaid";
+import {
+  clearGraphPositions,
+  loadGraphPositions,
+  saveGraphPositions,
+} from "../graph/positions";
 import GraphNode from "./GraphNode.vue";
 import IssueLink from "./IssueLink.vue";
 import StatusLabel from "./StatusLabel.vue";
@@ -31,6 +36,7 @@ const props = withDefaults(
     highlightedNodeIds?: ReadonlySet<string> | null;
     highlightedEdgeSigs?: ReadonlySet<string> | null;
     resetToken?: number;
+    projectId?: string;
     scopeKey?: string;
   }>(),
   {
@@ -40,6 +46,7 @@ const props = withDefaults(
     highlightedNodeIds: null,
     highlightedEdgeSigs: null,
     resetToken: 0,
+    projectId: "",
     scopeKey: "",
   },
 );
@@ -62,9 +69,13 @@ const hoveredId = ref<string | null>(null);
 const isPanning = ref(false);
 const positionOverrides = ref<Record<string, NodePositionOffset>>({});
 const draggingNodeId = ref<string | null>(null);
-const hasPositionOverrides = computed(
-  () => Object.keys(positionOverrides.value).length > 0,
-);
+const hasPositionOverrides = computed(() => {
+  const current = positionOverrides.value;
+  const keys = Object.keys(current);
+  if (keys.length === 0) return false;
+  const present = new Set(baseLayout.value.nodes.map((n) => n.id));
+  return keys.some((id) => present.has(id));
+});
 
 interface PanState {
   pointerId: number;
@@ -148,10 +159,34 @@ function isEdgeDimmed(edge: PositionedEdge): boolean {
   return Boolean(hasFocus.value && !isEdgeHighlighted(edge));
 }
 
+function pruneOverridesForCurrentNodes(
+  overrides: Readonly<Record<string, NodePositionOffset>>,
+): Record<string, NodePositionOffset> {
+  const validIds = new Set(baseLayout.value.nodes.map((n) => n.id));
+  const next: Record<string, NodePositionOffset> = {};
+  for (const [id, offset] of Object.entries(overrides)) {
+    if (validIds.has(id)) {
+      next[id] = offset;
+    }
+  }
+  return next;
+}
+
+function hydratePositions() {
+  if (props.mode !== "full" || !props.projectId) {
+    positionOverrides.value = {};
+    return;
+  }
+  positionOverrides.value = loadGraphPositions(props.projectId, props.scopeKey);
+}
+
 function resetLayout() {
   positionOverrides.value = {};
   draggingNodeId.value = null;
   activeNodeDrag = null;
+  if (props.mode === "full" && props.projectId) {
+    clearGraphPositions(props.projectId, props.scopeKey);
+  }
 }
 
 watch(
@@ -163,22 +198,6 @@ watch(
     }
     if (hoveredId.value && !validIds.has(hoveredId.value)) {
       hoveredId.value = null;
-    }
-    const currentOverrides = positionOverrides.value;
-    const keys = Object.keys(currentOverrides);
-    if (keys.length > 0) {
-      let pruned = false;
-      const next: Record<string, NodePositionOffset> = {};
-      for (const key of keys) {
-        if (validIds.has(key)) {
-          next[key] = currentOverrides[key]!;
-        } else {
-          pruned = true;
-        }
-      }
-      if (pruned) {
-        positionOverrides.value = next;
-      }
     }
     if (activeNodeDrag && !validIds.has(activeNodeDrag.nodeId)) {
       activeNodeDrag = null;
@@ -212,19 +231,19 @@ watch(
     zoom.value = 100;
     selectedId.value = null;
     hoveredId.value = null;
-    resetLayout();
     await nextTick();
     viewportRef.value?.scrollTo({ left: 0, top: 0 });
   },
 );
 
 watch(
-  () => props.scopeKey,
-  (next, prev) => {
-    if (next !== prev) {
-      resetLayout();
-    }
+  [() => props.projectId, () => props.scopeKey],
+  () => {
+    activeNodeDrag = null;
+    draggingNodeId.value = null;
+    hydratePositions();
   },
+  { immediate: true },
 );
 
 const mermaidText = computed(() =>
@@ -398,6 +417,10 @@ function endPan(event: PointerEvent) {
   if (activeNodeDrag && event.pointerId === activeNodeDrag.pointerId) {
     const el = viewportRef.value;
     if (activeNodeDrag.dragging) {
+      if (props.mode === "full" && props.projectId) {
+        const pruned = pruneOverridesForCurrentNodes(positionOverrides.value);
+        saveGraphPositions(props.projectId, props.scopeKey, pruned);
+      }
       suppressNextClick = true;
       clearSuppressTimer();
       suppressTimer = globalThis.setTimeout(() => {

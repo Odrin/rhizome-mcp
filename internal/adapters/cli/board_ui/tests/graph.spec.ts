@@ -16,6 +16,14 @@ import {
 import { renderMermaid } from "../src/graph/mermaid.ts";
 import { parseGraphHash, buildGraphHash } from "../src/graph/focus.ts";
 import { normalizeSafeBoardPath } from "../src/composables/useSavedViews.ts";
+import {
+  clearGraphPositions,
+  graphPositionsStorageKey,
+  loadGraphPositions,
+  normalizeGraphPositionScopeKey,
+  saveGraphPositions,
+  type StorageLike,
+} from "../src/graph/positions.ts";
 
 function countCrossingsBetweenLayers(
   nodes: { id: string; y: number; layer: number }[],
@@ -280,6 +288,92 @@ test("applyNodePositionOverrides preserves parity, re-routes 4 quadrants, clamps
   const elapsed = performance.now() - start;
   expect(largeMoved.nodes).toHaveLength(500);
   expect(elapsed, `500-node override apply took ${elapsed.toFixed(2)}ms`).toBeLessThan(16);
+});
+
+test("graph position persistence normalizes scope keys, isolates projects, prunes unknown nodes, and handles corrupted/denied storage", () => {
+  expect(normalizeGraphPositionScopeKey("")).toBe("all");
+  expect(normalizeGraphPositionScopeKey(null)).toBe("all");
+  expect(normalizeGraphPositionScopeKey("epic=issue-1&include_terminal=true")).toBe(
+    "epic:ISSUE-1&terminal=1",
+  );
+  expect(normalizeGraphPositionScopeKey("include_terminal=1&epic=ISSUE-1")).toBe(
+    "epic:ISSUE-1&terminal=1",
+  );
+  expect(
+    normalizeGraphPositionScopeKey(
+      "root=issue-3&depth=2&relation_type=related_to&relation_type=blocks&include_hierarchy=false",
+    ),
+  ).toBe("root:ISSUE-3&depth=2&hierarchy=0&rel=blocks,related_to");
+
+  const data = new Map<string, string>();
+  const mockStorage: StorageLike = {
+    getItem: (k) => data.get(k) ?? null,
+    setItem: (k, v) => {
+      data.set(k, v);
+    },
+    removeItem: (k) => {
+      data.delete(k);
+    },
+  };
+
+  expect(
+    saveGraphPositions(
+      "proj-a",
+      "epic=issue-1",
+      { n1: { dx: 120.456, dy: -40.2 }, n2: { dx: 0, dy: 0 } },
+      mockStorage,
+    ),
+  ).toBe(true);
+  expect(
+    saveGraphPositions("proj-b", "epic=ISSUE-1", { n1: { dx: 15, dy: 25 } }, mockStorage),
+  ).toBe(true);
+  expect(loadGraphPositions("proj-a", "epic=ISSUE-1", undefined, mockStorage)).toEqual({
+    n1: { dx: 120.46, dy: -40.2 },
+  });
+  expect(loadGraphPositions("proj-b", "epic=ISSUE-1", undefined, mockStorage)).toEqual({
+    n1: { dx: 15, dy: 25 },
+  });
+  expect(loadGraphPositions("proj-a", "", undefined, mockStorage)).toEqual({});
+  expect(
+    loadGraphPositions("proj-a", "epic=ISSUE-1", new Set(["other"]), mockStorage),
+  ).toEqual({});
+
+  // Corrupted JSON and prototype pollution payload are safely ignored/sanitized.
+  const key = graphPositionsStorageKey("proj-a", "all");
+  data.set(key, "{not valid json");
+  expect(loadGraphPositions("proj-a", "all", undefined, mockStorage)).toEqual({});
+  data.set(
+    key,
+    '{"v":1,"positions":{"__proto__":{"dx":10,"dy":10},"bad":{"dx":"x","dy":1},"ok":{"dx":20,"dy":30}}}',
+  );
+  const loaded = loadGraphPositions("proj-a", "all", undefined, mockStorage);
+  expect(loaded).toEqual({ ok: { dx: 20, dy: 30 } });
+  expect(Object.prototype.hasOwnProperty.call(loaded, "__proto__")).toBe(false);
+
+  // Clearing removes only the targeted entry.
+  expect(clearGraphPositions("proj-a", "epic=ISSUE-1", mockStorage)).toBe(true);
+  expect(loadGraphPositions("proj-a", "epic=ISSUE-1", undefined, mockStorage)).toEqual({});
+  expect(loadGraphPositions("proj-b", "epic=ISSUE-1", undefined, mockStorage)).toEqual({
+    n1: { dx: 15, dy: 25 },
+  });
+
+  // Throwing storage degrades cleanly without throwing.
+  const throwingStorage: StorageLike = {
+    getItem: () => {
+      throw new Error("SecurityError");
+    },
+    setItem: () => {
+      throw new Error("QuotaExceededError");
+    },
+    removeItem: () => {
+      throw new Error("SecurityError");
+    },
+  };
+  expect(loadGraphPositions("proj-a", "all", undefined, throwingStorage)).toEqual({});
+  expect(
+    saveGraphPositions("proj-a", "all", { n1: { dx: 10, dy: 10 } }, throwingStorage),
+  ).toBe(false);
+  expect(clearGraphPositions("proj-a", "all", throwingStorage)).toBe(false);
 });
 
 test("graph hash parsing and saved views normalize scoped graph params cleanly", () => {
@@ -751,6 +845,10 @@ test("dragging graph cards updates edges live, survives SSE updates, prunes remo
     // Panning empty background on narrow zoomed viewport scrolls without enabling Reset layout.
     await scopeBar.getByLabel("Scope").selectOption("all");
     await expect(page).toHaveURL(/\/#graph$/);
+    // Persisted All active override returns on scope switch; clear it before testing pan.
+    await expect(resetBtn).toBeEnabled();
+    await resetBtn.click();
+    await expect(resetBtn).toBeDisabled();
     await page.setViewportSize({ width: 390, height: 700 });
     await app.getByRole("button", { name: "Zoom in" }).click();
     await app.getByRole("button", { name: "Zoom in" }).click();
@@ -765,6 +863,138 @@ test("dragging graph cards updates edges live, survives SSE updates, prunes remo
     const afterScroll = await vp.evaluate((el) => el.scrollLeft);
     expect(afterScroll).toBeGreaterThanOrEqual(beforeScroll);
     await expect(resetBtn).toBeDisabled();
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("manual graph positions persist across reload and detail round-trip, isolate per scope, clean up on reset, and degrade gracefully with denied localStorage", async ({
+  binary,
+  browser,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "seeded");
+  const app = page.locator("#board-app");
+  const dragCard = async (href: string, dx: number, dy: number) => {
+    const boxEl = app.locator(`.graph-node-row[href="${href}"] .node-box`);
+    const bb = await boxEl.boundingBox();
+    expect(bb).not.toBeNull();
+    const sx = bb!.x + bb!.width / 2;
+    const sy = bb!.y + bb!.height / 2;
+    await page.mouse.move(sx, sy);
+    await page.mouse.down();
+    await page.mouse.move(sx + dx, sy + dy, { steps: 6 });
+    await page.mouse.up();
+  };
+  const nodeXY = async (href: string) => {
+    const boxEl = app.locator(`.graph-node-row[href="${href}"] .node-box`);
+    return {
+      x: Number.parseFloat((await boxEl.getAttribute("x")) ?? "0"),
+      y: Number.parseFloat((await boxEl.getAttribute("y")) ?? "0"),
+    };
+  };
+
+  try {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${fixture.url}/#graph`);
+    const resetBtn = app.locator("[data-graph-reset-layout]");
+    await expect(resetBtn).toBeDisabled();
+
+    const default2 = await nodeXY("/issues/ISSUE-2");
+    await dragCard("/issues/ISSUE-2", 100, 60);
+    const dragged2 = await nodeXY("/issues/ISSUE-2");
+    expect(Math.abs(dragged2.x - (default2.x + 100))).toBeLessThanOrEqual(2);
+    expect(Math.abs(dragged2.y - (default2.y + 60))).toBeLessThanOrEqual(2);
+
+    // Reload preserves dragged coordinates.
+    await page.reload();
+    await expect(resetBtn).toBeEnabled();
+    expect(await nodeXY("/issues/ISSUE-2")).toEqual(dragged2);
+
+    // Round-trip navigation to /issues/ISSUE-2 and back preserves dragged coordinates.
+    await app.locator('.graph-node-row[href="/issues/ISSUE-2"]').click();
+    await app.getByRole("link", { name: "Open ISSUE-2 →" }).click();
+    await expect(page).toHaveURL(`${fixture.url}/issues/ISSUE-2`);
+    await app.getByRole("link", { name: "← Back to graph" }).click();
+    await expect(page).toHaveURL(/\/#graph\?focus=ISSUE-2$/);
+    expect(await nodeXY("/issues/ISSUE-2")).toEqual(dragged2);
+
+    // Scope isolation: Epic=ISSUE-1 has its own saved positions.
+    const scopeBar = app.locator("[data-graph-scope-bar]");
+    await scopeBar.getByLabel("Scope").selectOption("epic");
+    await scopeBar.getByLabel("Epic ID").fill("ISSUE-1");
+    await scopeBar.getByRole("button", { name: "Apply" }).click();
+    await expect(page).toHaveURL(/\/#graph\?epic=ISSUE-1/);
+    await expect(resetBtn).toBeDisabled();
+
+    const default3Epic = await nodeXY("/issues/ISSUE-3");
+    await dragCard("/issues/ISSUE-3", 70, 50);
+    const dragged3Epic = await nodeXY("/issues/ISSUE-3");
+    expect(Math.abs(dragged3Epic.x - (default3Epic.x + 70))).toBeLessThanOrEqual(2);
+    await page.reload();
+    await expect(resetBtn).toBeEnabled();
+    expect(await nodeXY("/issues/ISSUE-3")).toEqual(dragged3Epic);
+
+    // Switch back to All active -> ISSUE-2 restored, ISSUE-3 untouched.
+    await scopeBar.getByLabel("Scope").selectOption("all");
+    await expect(page).toHaveURL(/\/#graph(?:\?focus=ISSUE-2)?$/);
+    await expect(resetBtn).toBeEnabled();
+    expect(await nodeXY("/issues/ISSUE-2")).toEqual(dragged2);
+
+    // Reset layout in All active deletes ONLY the All active storage entry.
+    await resetBtn.click();
+    await expect(resetBtn).toBeDisabled();
+    expect(await nodeXY("/issues/ISSUE-2")).toEqual(default2);
+    const remainingKeys = await page.evaluate(() =>
+      Object.keys(window.localStorage).filter((k) =>
+        k.startsWith("rhizome.board.graphPositions.v1."),
+      ),
+    );
+    expect(remainingKeys.some((k) => k.endsWith("::all"))).toBe(false);
+    expect(remainingKeys.some((k) => k.includes("::epic:ISSUE-1"))).toBe(true);
+
+    // Denied localStorage degrades gracefully to in-memory drag with zero errors.
+    const deniedCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const deniedErrors: string[] = [];
+    try {
+      await deniedCtx.addInitScript(() => {
+        Object.defineProperty(window, "localStorage", {
+          configurable: true,
+          get() {
+            throw new DOMException("Storage denied", "SecurityError");
+          },
+        });
+      });
+      const dPage = await deniedCtx.newPage();
+      dPage.on("pageerror", (err) => deniedErrors.push(err.message));
+      dPage.on("console", (msg) => {
+        if (msg.type() === "error") deniedErrors.push(msg.text());
+      });
+      await dPage.goto(`${fixture.url}/#graph`);
+      const dApp = dPage.locator("#board-app");
+      const dReset = dApp.locator("[data-graph-reset-layout]");
+      const dBox = dApp.locator('.graph-node-row[href="/issues/ISSUE-2"] .node-box');
+      const dInitialX = Number.parseFloat((await dBox.getAttribute("x")) ?? "0");
+      const bb = await dBox.boundingBox();
+      expect(bb).not.toBeNull();
+      await dPage.mouse.move(bb!.x + bb!.width / 2, bb!.y + bb!.height / 2);
+      await dPage.mouse.down();
+      await dPage.mouse.move(bb!.x + bb!.width / 2 + 80, bb!.y + bb!.height / 2 + 40, {
+        steps: 5,
+      });
+      await dPage.mouse.up();
+      expect(
+        Math.abs(
+          Number.parseFloat((await dBox.getAttribute("x")) ?? "0") - (dInitialX + 80),
+        ),
+      ).toBeLessThanOrEqual(2);
+      await expect(dReset).toBeEnabled();
+      await dReset.click();
+      await expect(dReset).toBeDisabled();
+      expect(deniedErrors).toEqual([]);
+    } finally {
+      await deniedCtx.close();
+    }
   } finally {
     await fixture.close();
   }
