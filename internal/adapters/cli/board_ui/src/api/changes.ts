@@ -10,6 +10,8 @@ export interface BoardChangeEventDTO {
   category: string;
   event_type: string;
   issue_id?: string | null;
+  issue_display_id?: string | null;
+  issue_title?: string | null;
   attempt_id?: string | null;
   summary: string;
   created_at: string;
@@ -119,6 +121,14 @@ export function decodeChangesPage(value: unknown): BoardChangesPageDTO {
       category: typeof row.category === "string" ? row.category : "other",
       event_type: typeof row.event_type === "string" ? row.event_type : "",
       issue_id: typeof row.issue_id === "string" ? row.issue_id : null,
+      issue_display_id:
+        typeof row.issue_display_id === "string" && row.issue_display_id.trim()
+          ? row.issue_display_id
+          : null,
+      issue_title:
+        typeof row.issue_title === "string" && row.issue_title.trim()
+          ? row.issue_title
+          : null,
       attempt_id: typeof row.attempt_id === "string" ? row.attempt_id : null,
       summary: typeof row.summary === "string" ? row.summary : "Project event",
       created_at: typeof row.created_at === "string" ? row.created_at : "",

@@ -205,12 +205,72 @@ func (repository *SearchRepository) GetChanges(ctx context.Context, command port
 		} else {
 			result.NextEventID = result.LatestEventID
 		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := populateChangeIssueMetadata(ctx, query, &result); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
 		return domain.ChangesPage{}, err
 	}
 	return domain.CloneChangesPage(result), nil
+}
+
+func populateChangeIssueMetadata(ctx context.Context, query Queryer, page *domain.ChangesPage) error {
+	issueIDs := make([]string, 0, len(page.Events))
+	seen := make(map[string]struct{}, len(page.Events))
+	for _, event := range page.Events {
+		if event.IssueID == nil || *event.IssueID == "" {
+			continue
+		}
+		if _, exists := seen[*event.IssueID]; exists {
+			continue
+		}
+		seen[*event.IssueID] = struct{}{}
+		issueIDs = append(issueIDs, *event.IssueID)
+	}
+	if len(issueIDs) == 0 {
+		return nil
+	}
+	displayIDs := make(map[string]string, len(issueIDs))
+	titles := make(map[string]string, len(issueIDs))
+	if err := forEachSQLiteChunk(issueIDs, func(chunk []string) error {
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := query.QueryContext(ctx, `SELECT id, sequence_no, title
+			FROM issues
+			WHERE id IN (`+graphPlaceholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				issueID, title string
+				sequenceNo     int64
+			)
+			if err := rows.Scan(&issueID, &sequenceNo, &title); err != nil {
+				return searchCorrupt(err)
+			}
+			identifier, err := domain.ParseIssueIdentifier(fmt.Sprintf("ISSUE-%d", sequenceNo))
+			if err != nil {
+				return searchCorruptField(err, "sequence_no", "INVALID_VALUE")
+			}
+			displayIDs[issueID] = identifier.Value
+			titles[issueID] = title
+		}
+		return rows.Err()
+	}); err != nil {
+		return err
+	}
+	page.IssueDisplayIDs = displayIDs
+	page.IssueTitles = titles
+	return nil
 }
 
 func resolveSearchIssueID(ctx context.Context, query Queryer, raw string) (string, error) {

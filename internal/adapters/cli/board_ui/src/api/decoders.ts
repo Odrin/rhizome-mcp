@@ -19,6 +19,7 @@ export type BoardReviewDTO = Row & {
   target_event_id?: number;
   target_freshness?: ReviewTargetFreshness;
   review_claimable?: boolean;
+  purposes?: string[];
   created_at: string;
 };
 export type PromptReviewDTO = {
@@ -31,7 +32,17 @@ export type PromptReviewDTO = {
   target_event_id: number;
   target_freshness: ReviewTargetFreshness;
   review_claimable: boolean;
+  purposes?: string[];
   created_at?: string;
+};
+export type BoardEntryPointPromptDTO = {
+  issue_id: string;
+  display_id: string;
+  issue_type: string;
+  is_claimable: boolean;
+  is_blocked: boolean;
+  resume_attempt_id?: string | null;
+  review?: PromptReviewDTO | null;
 };
 export type PromptContextDTO = {
   is_claimable: boolean;
@@ -42,11 +53,13 @@ export type PromptContextDTO = {
 
 export type BoardDTO = RecordValue & {
   project_id?: string;
+  project_name?: string;
   generated_at: string;
   status_counts: (Row & { effective_status: string; count: number })[];
   active_attempts: (Row & {
     attempt_id: string; issue_id: string; issue_display_id: string; issue_title: string;
     kind: string; started_at: string; lease_expires_at: string;
+    checkpoint_count?: number; last_checkpoint_at?: string;
   })[];
   attempt_gates: (Row & {
     attempt_id: string; issue_id: string; issue_display_id: string; enforcement_point: string;
@@ -58,6 +71,7 @@ export type BoardDTO = RecordValue & {
   })[];
   blocked_issues: Row[];
   review_requests: BoardReviewDTO[];
+  entry_point_prompts?: BoardEntryPointPromptDTO[];
   planning_graph: GraphDTO & { retained_node_count: number };
   truncation: Row & {
     blocked_issues: boolean; active_attempts: boolean; active_reservations: boolean; review_requests: boolean;
@@ -65,6 +79,7 @@ export type BoardDTO = RecordValue & {
 };
 export type IssueDTO = RecordValue & {
   project_id?: string;
+  project_name?: string;
   prompt_context?: PromptContextDTO;
   Issue: Row & { ID: string; DisplayID: string; Title: string; Labels: Row[] };
   RootIssueProjection: Row | null;
@@ -72,7 +87,9 @@ export type IssueDTO = RecordValue & {
   Activity: Row & { Items: Row[]; NextCursor: string | null; HasMore: boolean };
   LatestAttempt: Row | null;
   OpenReview: Row | null;
+  OpenReviewState?: { target_freshness: ReviewTargetFreshness; review_claimable: boolean } | null;
   LatestDecision: Row | null;
+  Decisions?: Row[];
   Reservations: (Row & { ID: string; IssueID: string; AttemptID: string; DisplayValue: string })[];
   HasMoreReservations: boolean;
   Gates: Row & {
@@ -83,6 +100,7 @@ export type IssueDTO = RecordValue & {
 };
 export type SearchDTO = RecordValue & {
   project_id?: string;
+  project_name?: string;
   query: string;
   entity_types: string[];
   include_archived: boolean;
@@ -274,45 +292,60 @@ function isPlainObject(value: unknown): value is Row {
 function optionalCanonicalULID(value: unknown): string | undefined {
   return typeof value === 'string' && CANONICAL_ULID_RE.test(value) ? value : undefined;
 }
+function optionalNonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined;
+}
+function optionalNonNegativeSafeInteger(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+function decodeStringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.filter((item): item is string => typeof item === 'string' && item.trim() !== '');
+  return items.length > 0 ? items : undefined;
+}
 function parseFreshness(value: unknown): ReviewTargetFreshness {
   if (value === 'fresh' || value === 'stale' || value === 'unknown') return value;
   return 'unknown';
+}
+function decodePromptReview(value: unknown, expectedIssueId: string, isClaimable: boolean): PromptReviewDTO | null {
+  if (!isPlainObject(value)) return null;
+  const r = value;
+  if (
+    typeof r.id !== 'string' || r.id.trim() === '' ||
+    r.issue_id !== expectedIssueId ||
+    typeof r.status !== 'string' || r.status.trim() === '' ||
+    !isPositiveSafeInteger(r.target_issue_version) ||
+    !isPositiveSafeInteger(r.target_event_id)
+  ) {
+    return null;
+  }
+  const targetFreshness = parseFreshness(r.target_freshness);
+  const purposes = decodeStringList(r.purposes);
+  const reviewClaimable =
+    r.review_claimable === true &&
+    r.status === 'open' &&
+    targetFreshness === 'fresh' &&
+    isClaimable;
+  return {
+    id: r.id,
+    issue_id: r.issue_id,
+    ...(typeof r.issue_display_id === 'string' && r.issue_display_id.trim() !== '' ? { issue_display_id: r.issue_display_id } : {}),
+    ...(typeof r.issue_title === 'string' ? { issue_title: r.issue_title } : {}),
+    status: r.status,
+    target_issue_version: r.target_issue_version,
+    target_event_id: r.target_event_id,
+    target_freshness: targetFreshness,
+    review_claimable: reviewClaimable,
+    ...(purposes ? { purposes } : {}),
+    ...(typeof r.created_at === 'string' ? { created_at: r.created_at } : {}),
+  };
 }
 function decodePromptContext(value: unknown, expectedIssueId: string): PromptContextDTO | undefined {
   if (!isPlainObject(value)) return undefined;
   const knownEligibility = typeof value.is_claimable === 'boolean' && typeof value.is_blocked === 'boolean';
   const isBlocked = value.is_blocked === true;
   const isClaimable = knownEligibility ? ((value.is_claimable as boolean) && !isBlocked) : false;
-  let decodedReview: PromptReviewDTO | null = null;
-  if (isPlainObject(value.review)) {
-    const r = value.review;
-    if (
-      typeof r.id === 'string' && r.id.trim() !== '' &&
-      r.issue_id === expectedIssueId &&
-      typeof r.status === 'string' && r.status.trim() !== '' &&
-      isPositiveSafeInteger(r.target_issue_version) &&
-      isPositiveSafeInteger(r.target_event_id)
-    ) {
-      const targetFreshness = parseFreshness(r.target_freshness);
-      const reviewClaimable =
-        r.review_claimable === true &&
-        r.status === 'open' &&
-        targetFreshness === 'fresh' &&
-        isClaimable;
-      decodedReview = {
-        id: r.id,
-        issue_id: r.issue_id,
-        ...(typeof r.issue_display_id === 'string' && r.issue_display_id.trim() !== '' ? { issue_display_id: r.issue_display_id } : {}),
-        ...(typeof r.issue_title === 'string' ? { issue_title: r.issue_title } : {}),
-        status: r.status,
-        target_issue_version: r.target_issue_version,
-        target_event_id: r.target_event_id,
-        target_freshness: targetFreshness,
-        review_claimable: reviewClaimable,
-        ...(typeof r.created_at === 'string' ? { created_at: r.created_at } : {}),
-      };
-    }
-  }
+  const decodedReview = decodePromptReview(value.review, expectedIssueId, isClaimable);
   const resumeAttemptId = isClaimable && !isBlocked ? (optionalCanonicalULID(value.resume_attempt_id) ?? null) : null;
   return {
     is_claimable: isClaimable,
@@ -320,6 +353,34 @@ function decodePromptContext(value: unknown, expectedIssueId: string): PromptCon
     review: decodedReview,
     resume_attempt_id: resumeAttemptId,
   };
+}
+function decodeEntryPointPrompts(value: unknown): BoardEntryPointPromptDTO[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const decoded: BoardEntryPointPromptDTO[] = [];
+  for (const raw of value) {
+    if (!isPlainObject(raw)) continue;
+    const issueId = optionalCanonicalULID(raw.issue_id);
+    const displayId = optionalNonEmptyString(raw.display_id);
+    const issueType = optionalNonEmptyString(raw.issue_type);
+    if (!issueId || !displayId || !issueType) continue;
+    const knownEligibility = typeof raw.is_claimable === 'boolean' && typeof raw.is_blocked === 'boolean';
+    const isBlocked = raw.is_blocked === true;
+    const isClaimable = knownEligibility ? ((raw.is_claimable as boolean) && !isBlocked) : false;
+    const resumeAttemptId = isClaimable && !isBlocked ? (optionalCanonicalULID(raw.resume_attempt_id) ?? null) : null;
+    const entry: BoardEntryPointPromptDTO = {
+      issue_id: issueId,
+      display_id: displayId,
+      issue_type: issueType,
+      is_claimable: isClaimable,
+      is_blocked: isBlocked,
+      ...(raw.resume_attempt_id !== undefined ? { resume_attempt_id: resumeAttemptId } : {}),
+    };
+    if (raw.review !== undefined) {
+      entry.review = decodePromptReview(raw.review, issueId, isClaimable);
+    }
+    decoded.push(entry);
+  }
+  return decoded;
 }
 
 export function decodeBoard(value: unknown): BoardDTO {
@@ -329,6 +390,12 @@ export function decodeBoard(value: unknown): BoardDTO {
     row.project_id = projectId;
   } else {
     delete row.project_id;
+  }
+  const projectName = optionalNonEmptyString(row.project_name);
+  if (projectName !== undefined) {
+    row.project_name = projectName;
+  } else {
+    delete row.project_name;
   }
   string(row.generated_at);
   list(row, 'status_counts', value => {
@@ -341,6 +408,18 @@ export function decodeBoard(value: unknown): BoardDTO {
     fields(item, 'attempt_id issue_id', id);
     fields(item, 'issue_display_id issue_title kind started_at lease_expires_at', string);
     nullable(item, 'session_id session_label', true);
+    const checkpointCount = optionalNonNegativeSafeInteger(item.checkpoint_count);
+    if (checkpointCount !== undefined) {
+      item.checkpoint_count = checkpointCount;
+    } else {
+      delete item.checkpoint_count;
+    }
+    const lastCheckpointAt = optionalNonEmptyString(item.last_checkpoint_at);
+    if (lastCheckpointAt !== undefined) {
+      item.last_checkpoint_at = lastCheckpointAt;
+    } else {
+      delete item.last_checkpoint_at;
+    }
   });
   list(row, 'attempt_gates', value => {
     const item = object(value);
@@ -369,6 +448,12 @@ export function decodeBoard(value: unknown): BoardDTO {
     }
     const targetFreshness = parseFreshness(item.target_freshness);
     item.target_freshness = targetFreshness;
+    const purposes = decodeStringList(item.purposes);
+    if (purposes !== undefined) {
+      item.purposes = purposes;
+    } else {
+      delete item.purposes;
+    }
     item.review_claimable =
       item.review_claimable === true &&
       item.status === 'open' &&
@@ -376,6 +461,12 @@ export function decodeBoard(value: unknown): BoardDTO {
       isPositiveSafeInteger(item.target_issue_version) &&
       isPositiveSafeInteger(item.target_event_id);
   });
+  const entryPointPrompts = decodeEntryPointPrompts(row.entry_point_prompts);
+  if (entryPointPrompts !== undefined) {
+    row.entry_point_prompts = entryPointPrompts;
+  } else {
+    delete row.entry_point_prompts;
+  }
   row.planning_graph = graph(row.planning_graph, false);
   fields(object(row.truncation), 'blocked_issues active_attempts active_reservations review_requests', boolean);
   return row as BoardDTO;
@@ -387,6 +478,12 @@ export function decodeIssue(value: unknown): IssueDTO {
     row.project_id = projectId;
   } else {
     delete row.project_id;
+  }
+  const projectName = optionalNonEmptyString(row.project_name);
+  if (projectName !== undefined) {
+    row.project_name = projectName;
+  } else {
+    delete row.project_name;
   }
   const issueRow = issue(row.Issue);
   const promptContext = decodePromptContext(row.prompt_context, string(issueRow.ID));
@@ -403,7 +500,36 @@ export function decodeIssue(value: unknown): IssueDTO {
   boolean(history.HasMore);
   optionalObject(row, 'LatestAttempt', attempt);
   optionalObject(row, 'OpenReview', review);
+  if (row.OpenReviewState === null) {
+    row.OpenReviewState = null;
+  } else if (isPlainObject(row.OpenReviewState)) {
+    const targetFreshness = parseFreshness(row.OpenReviewState.target_freshness);
+    const reviewStatus = isPlainObject(row.OpenReview) ? row.OpenReview.Status : undefined;
+    row.OpenReviewState = {
+      target_freshness: targetFreshness,
+      review_claimable:
+        row.OpenReviewState.review_claimable === true &&
+        targetFreshness === 'fresh' &&
+        (reviewStatus === undefined || reviewStatus === 'open'),
+    };
+  } else {
+    delete row.OpenReviewState;
+  }
   optionalObject(row, 'LatestDecision', decision);
+  if (row.Decisions === null) {
+    row.Decisions = [];
+  } else if (Array.isArray(row.Decisions)) {
+    row.Decisions = row.Decisions.filter(item => {
+      try {
+        decision(item);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  } else {
+    delete row.Decisions;
+  }
   list(row, 'Reservations', reservation);
   boolean(row.HasMoreReservations);
   const gates = object(row.Gates);
@@ -422,6 +548,12 @@ export function decodeSearch(value: unknown): SearchDTO {
     row.project_id = projectId;
   } else {
     delete row.project_id;
+  }
+  const projectName = optionalNonEmptyString(row.project_name);
+  if (projectName !== undefined) {
+    row.project_name = projectName;
+  } else {
+    delete row.project_name;
   }
   string(row.query);
   list(row, 'entity_types', string);

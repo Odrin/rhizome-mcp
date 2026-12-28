@@ -23,13 +23,15 @@ const (
 // row returned by GET /api/changes. It omits raw payloads, session IDs, lease
 // tokens, checkpoint contents, comments, descriptions, and comparison values.
 type BoardChangeEvent struct {
-	ID        int64     `json:"id"`
-	Category  string    `json:"category"`
-	EventType string    `json:"event_type"`
-	IssueID   *string   `json:"issue_id,omitempty"`
-	AttemptID *string   `json:"attempt_id,omitempty"`
-	Summary   string    `json:"summary"`
-	CreatedAt time.Time `json:"created_at"`
+	ID             int64     `json:"id"`
+	Category       string    `json:"category"`
+	EventType      string    `json:"event_type"`
+	IssueID        *string   `json:"issue_id,omitempty"`
+	IssueDisplayID *string   `json:"issue_display_id,omitempty"`
+	IssueTitle     *string   `json:"issue_title,omitempty"`
+	AttemptID      *string   `json:"attempt_id,omitempty"`
+	Summary        string    `json:"summary"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 // BoardChangesResponse is the JSON payload returned by GET /api/changes.
@@ -343,7 +345,17 @@ func serveChangesAPI(w http.ResponseWriter, method string, boardService BoardHTT
 	}
 	events := make([]BoardChangeEvent, len(page.Events))
 	for i, event := range page.Events {
-		events[i] = boardChangeEventFromDomain(event)
+		ev := boardChangeEventFromDomain(event)
+		if ev.IssueID != nil {
+			if displayID := strings.TrimSpace(page.IssueDisplayIDs[*ev.IssueID]); displayID != "" {
+				ev.IssueDisplayID = &displayID
+			}
+			if title, ok := page.IssueTitles[*ev.IssueID]; ok && strings.TrimSpace(title) != "" {
+				t := title
+				ev.IssueTitle = &t
+			}
+		}
+		events[i] = ev
 	}
 	nextEventID := page.NextEventID
 	if !page.HasMore && len(events) > 0 {

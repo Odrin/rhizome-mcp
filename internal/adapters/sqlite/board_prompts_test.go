@@ -446,8 +446,11 @@ func TestBoardPromptsTruncatedHistoryAndResumeEligibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dTrunc.OpenReview != nil {
-		t.Fatalf("expected OpenReview from bounded 20-item activity to be nil, got %+v", dTrunc.OpenReview)
+	if dTrunc.OpenReview == nil || dTrunc.OpenReview.ID != req.ID {
+		t.Fatalf("expected authoritative OpenReview %s despite truncated activity, got %+v", req.ID, dTrunc.OpenReview)
+	}
+	if dTrunc.OpenReviewState == nil || dTrunc.OpenReviewState.TargetFreshness != domain.ReviewTargetFreshnessFresh || !dTrunc.OpenReviewState.ReviewClaimable {
+		t.Fatalf("expected fresh claimable OpenReviewState, got %+v", dTrunc.OpenReviewState)
 	}
 	if dTrunc.PromptContext.Review == nil || dTrunc.PromptContext.Review.Request.ID != req.ID || !dTrunc.PromptContext.Review.ReviewClaimable {
 		t.Fatalf("expected prompt_context.review to find open request %s despite truncated activity, got %+v", req.ID, dTrunc.PromptContext.Review)
@@ -622,5 +625,162 @@ func TestEvaluateBoardReviewRequestsBoundedQueryCount(t *testing.T) {
 		if queryCount != 2 {
 			t.Fatalf("evaluateBoardReviewRequests(%d) ran %d queries, want 2 constant batched queries", count, queryCount)
 		}
+	}
+}
+
+func TestLoadBoardEntryPointPromptsSnapshotAndBoundedQueries(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 2, 12, 0, 0, 0, time.UTC)
+	db, _ := openMigratedInternalTestDB(t)
+	reviews, err := NewReviewRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Plain claimable ready task.
+	plainID := makeTestULID(500)
+	seedPromptTestIssue(t, db, plainID, 1, domain.TypeTask, domain.StatusReady, "Plain", 1, nil, now)
+
+	// 2. Resumable ready task (interrupted work attempt with checkpoint).
+	resumableID := makeTestULID(501)
+	resumableAttemptID := makeTestULID(502)
+	seedPromptTestIssue(t, db, resumableID, 2, domain.TypeTask, domain.StatusReady, "Resumable", 1, nil, now)
+	fin := now.Add(-time.Minute)
+	seedPromptTestAttempt(t, db, resumableAttemptID, resumableID, domain.AttemptKindWork, domain.AttemptStatusInterrupted, now.Add(-10*time.Minute), now.Add(10*time.Minute), &fin)
+	seedPromptTestCheckpoint(t, db, makeTestULID(503), resumableAttemptID, fin)
+
+	// 3. Ready task whose newer un-swept expired active attempt masks an older interrupted attempt.
+	maskedID := makeTestULID(504)
+	olderInterruptedID := makeTestULID(505)
+	expiredActiveID := makeTestULID(506)
+	seedPromptTestIssue(t, db, maskedID, 3, domain.TypeTask, domain.StatusReady, "Masked", 1, nil, now)
+	olderFin := now.Add(-5 * time.Minute)
+	seedPromptTestAttempt(t, db, olderInterruptedID, maskedID, domain.AttemptKindWork, domain.AttemptStatusInterrupted, now.Add(-15*time.Minute), now.Add(5*time.Minute), &olderFin)
+	seedPromptTestCheckpoint(t, db, makeTestULID(507), olderInterruptedID, olderFin)
+	seedPromptTestAttempt(t, db, expiredActiveID, maskedID, domain.AttemptKindWork, domain.AttemptStatusActive, now.Add(-4*time.Minute), now.Add(-time.Minute), nil)
+
+	// 4. Interrupted work attempt with only a progress note (no checkpoint) is not resumable.
+	noCheckpointID := makeTestULID(508)
+	noCheckpointAttemptID := makeTestULID(509)
+	seedPromptTestIssue(t, db, noCheckpointID, 4, domain.TypeTask, domain.StatusReady, "No checkpoint", 1, nil, now)
+	seedPromptTestAttempt(t, db, noCheckpointAttemptID, noCheckpointID, domain.AttemptKindWork, domain.AttemptStatusInterrupted, now.Add(-10*time.Minute), now.Add(10*time.Minute), &fin)
+	if err := db.Write(ctx, func(ctx context.Context, tx Executor) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO attempt_notes(id, attempt_id, kind, content, important, created_at)
+			VALUES (?, ?, 'progress', 'SECRET_PROGRESS_BODY', 0, ?)`, makeTestULID(510), noCheckpointAttemptID, formatStorageTime(fin))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Review task with fresh open review.
+	freshReviewIssueID := makeTestULID(511)
+	seedPromptTestIssue(t, db, freshReviewIssueID, 5, domain.TypeTask, domain.StatusReview, "Fresh Review", 1, nil, now)
+	freshEvent := seedPromptTestEvent(t, db, freshReviewIssueID, "issue_updated", `{"fields":["status"]}`, now)
+	freshReq := createPromptTestReview(t, reviews, makeTestULID(512), makeTestULID(513), freshReviewIssueID, 1, freshEvent, now)
+
+	// 6. Review task with stale open review.
+	staleReviewIssueID := makeTestULID(514)
+	seedPromptTestIssue(t, db, staleReviewIssueID, 6, domain.TypeTask, domain.StatusReview, "Stale Review", 1, nil, now)
+	staleEvent := seedPromptTestEvent(t, db, staleReviewIssueID, "issue_updated", `{"fields":["status"]}`, now)
+	staleReq := createPromptTestReview(t, reviews, makeTestULID(515), makeTestULID(516), staleReviewIssueID, 1, staleEvent, now)
+	seedPromptTestEvent(t, db, staleReviewIssueID, "issue_updated", `{"fields":["title"]}`, now.Add(time.Second))
+
+	order := []string{staleReviewIssueID, resumableID, plainID, maskedID, noCheckpointID, freshReviewIssueID}
+	var prompts []domain.BoardEntryPointPrompt
+	if err := db.readSnapshot(ctx, func(ctx context.Context, query Queryer) error {
+		var err error
+		prompts, err = loadBoardEntryPointPromptsSnapshot(ctx, query, order, now)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(prompts) != len(order) {
+		t.Fatalf("len(prompts) = %d, want %d", len(prompts), len(order))
+	}
+	for i, wantID := range order {
+		if prompts[i].IssueID != wantID {
+			t.Fatalf("prompts[%d].IssueID = %q, want %q", i, prompts[i].IssueID, wantID)
+		}
+	}
+	if prompts[0].Review == nil || prompts[0].Review.Request.ID != staleReq.ID || prompts[0].Review.TargetFreshness != domain.ReviewTargetFreshnessStale || prompts[0].Review.ReviewClaimable {
+		t.Fatalf("stale review entry point = %#v", prompts[0])
+	}
+	if !prompts[1].IsClaimable || prompts[1].ResumeAttemptID == nil || *prompts[1].ResumeAttemptID != resumableAttemptID {
+		t.Fatalf("resumable entry point = %#v, want resume %q", prompts[1], resumableAttemptID)
+	}
+	if !prompts[2].IsClaimable || prompts[2].ResumeAttemptID != nil || prompts[2].Review != nil {
+		t.Fatalf("plain entry point = %#v", prompts[2])
+	}
+	if prompts[3].ResumeAttemptID != nil {
+		t.Fatalf("masked entry point unexpectedly resumable: %#v", prompts[3])
+	}
+	if prompts[4].ResumeAttemptID != nil {
+		t.Fatalf("progress-only entry point unexpectedly resumable: %#v", prompts[4])
+	}
+	if prompts[5].Review == nil || prompts[5].Review.Request.ID != freshReq.ID || prompts[5].Review.TargetFreshness != domain.ReviewTargetFreshnessFresh || !prompts[5].Review.ReviewClaimable {
+		t.Fatalf("fresh review entry point = %#v", prompts[5])
+	}
+
+	// Verify constant query count across 1 vs 6 entry points (no N+1).
+	var q1, q6 int
+	if err := db.readSnapshot(ctx, func(ctx context.Context, query Queryer) error {
+		rec1 := &recordingReviewQueryer{inner: query}
+		if _, err := loadBoardEntryPointPromptsSnapshot(ctx, rec1, order[:2], now); err != nil {
+			return err
+		}
+		q1 = len(rec1.queries)
+		rec6 := &recordingReviewQueryer{inner: query}
+		if _, err := loadBoardEntryPointPromptsSnapshot(ctx, rec6, order, now); err != nil {
+			return err
+		}
+		q6 = len(rec6.queries)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if q1 != q6 || q6 > 6 {
+		t.Fatalf("loadBoardEntryPointPromptsSnapshot query count scaled: q(2)=%d q(6)=%d", q1, q6)
+	}
+}
+
+func TestEnrichActiveAttemptCheckpointProgressBoundedQueryCount(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 10, 2, 13, 0, 0, 0, time.UTC)
+	db, _ := openMigratedInternalTestDB(t)
+
+	attempts := make([]domain.ActiveAttemptSummary, 0, 15)
+	for i := 0; i < 15; i++ {
+		issueID := makeTestULID(700 + i*3)
+		attemptID := makeTestULID(701 + i*3)
+		seedPromptTestIssue(t, db, issueID, int64(i+1), domain.TypeTask, domain.StatusReady, fmt.Sprintf("Task %d", i), 1, nil, now)
+		seedPromptTestAttempt(t, db, attemptID, issueID, domain.AttemptKindWork, domain.AttemptStatusActive, now, now.Add(time.Hour), nil)
+		seedPromptTestCheckpoint(t, db, makeTestULID(702+i*3), attemptID, now.Add(time.Duration(i)*time.Second))
+		attempts = append(attempts, domain.ActiveAttemptSummary{AttemptID: attemptID, IssueID: issueID})
+	}
+
+	var q1, q15 int
+	if err := db.readSnapshot(ctx, func(ctx context.Context, query Queryer) error {
+		one := append([]domain.ActiveAttemptSummary(nil), attempts[:1]...)
+		rec1 := &recordingReviewQueryer{inner: query}
+		if err := enrichActiveAttemptCheckpointProgress(ctx, rec1, one); err != nil {
+			return err
+		}
+		q1 = len(rec1.queries)
+
+		all := append([]domain.ActiveAttemptSummary(nil), attempts...)
+		rec15 := &recordingReviewQueryer{inner: query}
+		if err := enrichActiveAttemptCheckpointProgress(ctx, rec15, all); err != nil {
+			return err
+		}
+		q15 = len(rec15.queries)
+		if all[14].CheckpointCount != 1 || all[14].LastCheckpointAt == nil || !all[14].LastCheckpointAt.Equal(now.Add(14*time.Second)) {
+			t.Fatalf("unexpected progress on attempt 14: %#v", all[14])
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if q1 != 1 || q15 != 1 {
+		t.Fatalf("enrichActiveAttemptCheckpointProgress queries: q(1)=%d q(15)=%d, want 1", q1, q15)
 	}
 }

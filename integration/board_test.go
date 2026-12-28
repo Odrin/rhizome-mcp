@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -2093,15 +2094,17 @@ func TestIntegrationBoardServeChanges(t *testing.T) {
 		t.Fatalf("GET /api/changes status = %d, body = %s", resp.StatusCode, body)
 	}
 	text := string(body)
-	for _, forbidden := range []string{"SECRET_SRC_TITLE", "SECRET_DST_TITLE", "SECRET_RESULT_SUMMARY", "session_id", "lease_token", `"payload"`} {
+	for _, forbidden := range []string{"SECRET_RESULT_SUMMARY", "session_id", "lease_token", `"payload"`} {
 		if strings.Contains(text, forbidden) {
 			t.Fatalf("/api/changes leaked %q in %s", forbidden, text)
 		}
 	}
 	var page struct {
 		Events []struct {
-			ID        int64  `json:"id"`
-			EventType string `json:"event_type"`
+			ID             int64  `json:"id"`
+			EventType      string `json:"event_type"`
+			IssueDisplayID string `json:"issue_display_id"`
+			IssueTitle     string `json:"issue_title"`
 		} `json:"events"`
 		LatestEventID int64 `json:"latest_event_id"`
 		CursorReset   bool  `json:"cursor_reset"`
@@ -2113,9 +2116,15 @@ func TestIntegrationBoardServeChanges(t *testing.T) {
 	for _, ev := range page.Events {
 		if ev.EventType == "relation_added" {
 			foundBlock = true
+			if ev.IssueDisplayID != src.DisplayID || ev.IssueTitle != "SECRET_SRC_TITLE" {
+				t.Fatalf("relation_added missing issue metadata: %+v", ev)
+			}
 		}
 		if ev.EventType == "attempt_completed" {
 			foundComplete = true
+			if ev.IssueDisplayID != src.DisplayID || ev.IssueTitle != "SECRET_SRC_TITLE" {
+				t.Fatalf("attempt_completed missing issue metadata: %+v", ev)
+			}
 		}
 	}
 	if !foundBlock || !foundComplete {
@@ -2423,5 +2432,331 @@ func TestIntegrationBoardScopedExport(t *testing.T) {
 	} {
 		args := append([]string{"--data-root", env.dataRoot}, badArgs...)
 		runIntegrationCommandExpectingFailure(t, env.repository, args...)
+	}
+}
+
+func TestIntegrationBoardEnrichedAPIs(t *testing.T) {
+	t.Parallel()
+	env := newIntegrationEnvironment(t)
+	session := env.connect(t)
+
+	// Configure project display name directly in SQLite.
+	db, err := sqlite.Open(context.Background(), mustProjectDatabasePath(t, env), sqlite.Options{})
+	if err != nil {
+		t.Fatalf("open project DB: %v", err)
+	}
+	if err := db.Write(context.Background(), func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE projects SET name = ?`, "Rhizome Enriched Demo")
+		return err
+	}); err != nil {
+		t.Fatalf("set project name: %v", err)
+	}
+	_ = db.Close(context.Background())
+
+	// Active issue with one checkpoint note (note body must stay redacted).
+	activeIssue := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Active checkpoint task", "status": "ready",
+	})
+	activeClaimRes := callIntegrationTool(t, session, "claim_issue", map[string]any{
+		"issue_id": activeIssue.DisplayID, "lease_seconds": 600,
+	})
+	var activeClaim struct {
+		Attempt struct {
+			ID string `json:"id"`
+		} `json:"attempt"`
+		LeaseToken string `json:"lease_token"`
+	}
+	decodeIntegrationResult(t, activeClaimRes, &activeClaim)
+	if res := callIntegrationTool(t, session, "save_attempt_note", map[string]any{
+		"attempt_id": activeClaim.Attempt.ID, "lease_token": activeClaim.LeaseToken,
+		"kind": "checkpoint", "content": "SECRET_ACTIVE_CHECKPOINT_BODY",
+	}); res.IsError {
+		t.Fatalf("save_attempt_note failed: %#v", res)
+	}
+
+	// Resumable entry-point task: interrupted work attempt with checkpoint.
+	resumeIssue := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Resumable task", "status": "ready",
+	})
+	resClaimRes := callIntegrationTool(t, session, "claim_issue", map[string]any{
+		"issue_id": resumeIssue.DisplayID, "lease_seconds": 600,
+	})
+	var resClaim struct {
+		Attempt struct {
+			ID string `json:"id"`
+		} `json:"attempt"`
+		LeaseToken string `json:"lease_token"`
+	}
+	decodeIntegrationResult(t, resClaimRes, &resClaim)
+	if res := callIntegrationTool(t, session, "save_attempt_note", map[string]any{
+		"attempt_id": resClaim.Attempt.ID, "lease_token": resClaim.LeaseToken,
+		"kind": "checkpoint", "content": "SECRET_RESUME_CHECKPOINT_BODY",
+	}); res.IsError {
+		t.Fatalf("save_attempt_note (resume) failed: %#v", res)
+	}
+	if res := callIntegrationTool(t, session, "finish_attempt", map[string]any{
+		"attempt_id": resClaim.Attempt.ID, "lease_token": resClaim.LeaseToken,
+		"outcome": "interrupted", "interruption_reason_code": "handoff",
+		"result_summary": "paused for handoff",
+	}); res.IsError {
+		t.Fatalf("finish_attempt (resume) failed: %#v", res)
+	}
+
+	// Review issue with >25 comments pushing attempt, review, and decision past 20 activity items.
+	reviewIssue := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Review summaries issue", "status": "ready",
+	})
+	revClaimRes := callIntegrationTool(t, session, "claim_issue", map[string]any{
+		"issue_id": reviewIssue.DisplayID, "lease_seconds": 600,
+	})
+	var revClaim struct {
+		Attempt struct {
+			ID string `json:"id"`
+		} `json:"attempt"`
+		LeaseToken string `json:"lease_token"`
+	}
+	decodeIntegrationResult(t, revClaimRes, &revClaim)
+	if res := callIntegrationTool(t, session, "finish_attempt", map[string]any{
+		"attempt_id": revClaim.Attempt.ID, "lease_token": revClaim.LeaseToken,
+		"outcome": "completed", "target_issue_status": "review",
+		"result_summary": "ready for enriched review",
+	}); res.IsError {
+		t.Fatalf("finish_attempt (review) failed: %#v", res)
+	}
+	var gotIssue struct {
+		Version int64 `json:"version"`
+	}
+	decodeIntegrationResult(t, callIntegrationTool(t, session, "get_issue", map[string]any{
+		"issue_id": reviewIssue.DisplayID,
+	}), &gotIssue)
+	var latestEvt struct {
+		LatestEventID int64 `json:"latest_event_id"`
+	}
+	decodeIntegrationResult(t, callIntegrationTool(t, session, "get_changes", map[string]any{
+		"since_event_id": 0, "limit": 1,
+	}), &latestEvt)
+	if res := callIntegrationTool(t, session, "create_review_request", map[string]any{
+		"issue_id":             reviewIssue.DisplayID,
+		"target_issue_version": gotIssue.Version,
+		"target_event_id":      latestEvt.LatestEventID,
+		"purposes":             []string{"implementation", "security"},
+	}); res.IsError {
+		t.Fatalf("create_review_request failed: %#v", res)
+	}
+	if res := callIntegrationTool(t, session, "record_decision", map[string]any{
+		"issue_id": reviewIssue.DisplayID,
+		"title":    "Use enriched APIs",
+		"summary":  "authoritative summaries",
+		"content":  "full decision rationale",
+	}); res.IsError {
+		t.Fatalf("record_decision failed: %#v", res)
+	}
+	for i := 0; i < 25; i++ {
+		if res := callIntegrationTool(t, session, "add_comment", map[string]any{
+			"issue_id": reviewIssue.DisplayID,
+			"content":  fmt.Sprintf("filler comment %d", i),
+		}); res.IsError {
+			t.Fatalf("add_comment %d failed: %#v", i, res)
+		}
+	}
+
+	// Done, cancelled, and archived issues for /api/changes metadata resolution.
+	doneIssue := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Done metadata title", "status": "done",
+	})
+	cancelledIssue := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "bug", "title": "Cancelled metadata title", "status": "cancelled",
+	})
+	archivedIssue := mustCreateBoardIssue(t, session, map[string]any{
+		"type": "task", "title": "Archived metadata title", "status": "done",
+	})
+	var archivedGet struct {
+		Version int64 `json:"version"`
+	}
+	decodeIntegrationResult(t, callIntegrationTool(t, session, "get_issue", map[string]any{
+		"issue_id": archivedIssue.DisplayID,
+	}), &archivedGet)
+	if res := callIntegrationTool(t, session, "archive_issue", map[string]any{
+		"issue_id": archivedIssue.DisplayID, "expected_version": archivedGet.Version,
+	}); res.IsError {
+		t.Fatalf("archive_issue failed: %#v", res)
+	}
+
+	server := launchIntegrationBoardServer(t, env, "127.0.0.1:0")
+	t.Cleanup(func() { stopIntegrationBoardServer(t, server) })
+	endpoint := strings.TrimSuffix(server.waitForEndpoint(t), "/")
+	client := &http.Client{Timeout: integrationTimeout}
+
+	// 1. /api/board enriched fields, redaction, and 304 conditional GET.
+	boardResp, err := client.Get(endpoint + "/api/board")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boardBytes, _ := io.ReadAll(boardResp.Body)
+	boardResp.Body.Close()
+	if boardResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/board = %d, %s", boardResp.StatusCode, boardBytes)
+	}
+	for _, forbidden := range []string{"SECRET_ACTIVE_CHECKPOINT_BODY", "SECRET_RESUME_CHECKPOINT_BODY", "lease_token"} {
+		if strings.Contains(string(boardBytes), forbidden) {
+			t.Fatalf("/api/board leaked %q", forbidden)
+		}
+	}
+	var boardDTO struct {
+		ProjectName    string `json:"project_name"`
+		ActiveAttempts []struct {
+			AttemptID        string  `json:"attempt_id"`
+			CheckpointCount  int     `json:"checkpoint_count"`
+			LastCheckpointAt *string `json:"last_checkpoint_at"`
+		} `json:"active_attempts"`
+		ReviewRequests []struct {
+			IssueID  string   `json:"issue_id"`
+			Purposes []string `json:"purposes"`
+		} `json:"review_requests"`
+		EntryPointPrompts []struct {
+			IssueID         string  `json:"issue_id"`
+			ResumeAttemptID *string `json:"resume_attempt_id"`
+		} `json:"entry_point_prompts"`
+	}
+	if err := json.Unmarshal(boardBytes, &boardDTO); err != nil {
+		t.Fatalf("decode /api/board: %v\n%s", err, boardBytes)
+	}
+	if boardDTO.ProjectName != "Rhizome Enriched Demo" {
+		t.Fatalf("board project_name = %q", boardDTO.ProjectName)
+	}
+	if len(boardDTO.ActiveAttempts) != 1 || boardDTO.ActiveAttempts[0].CheckpointCount != 1 || boardDTO.ActiveAttempts[0].LastCheckpointAt == nil {
+		t.Fatalf("unexpected active attempts: %+v", boardDTO.ActiveAttempts)
+	}
+	if len(boardDTO.ReviewRequests) != 1 || strings.Join(boardDTO.ReviewRequests[0].Purposes, ",") != "implementation,security" {
+		t.Fatalf("unexpected review requests: %+v", boardDTO.ReviewRequests)
+	}
+	foundResume := false
+	for _, ep := range boardDTO.EntryPointPrompts {
+		if ep.IssueID == resumeIssue.ID && ep.ResumeAttemptID != nil && *ep.ResumeAttemptID == resClaim.Attempt.ID {
+			foundResume = true
+		}
+	}
+	if !foundResume {
+		t.Fatalf("entry_point_prompts missing resumable %s (%s): %+v", resumeIssue.ID, resClaim.Attempt.ID, boardDTO.EntryPointPrompts)
+	}
+	condReq, _ := http.NewRequest(http.MethodGet, endpoint+"/api/board", nil)
+	condReq.Header.Set("If-None-Match", boardResp.Header.Get("ETag"))
+	condResp, err := client.Do(condReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	condResp.Body.Close()
+	if condResp.StatusCode != http.StatusNotModified {
+		t.Fatalf("conditional GET /api/board = %d, want 304", condResp.StatusCode)
+	}
+
+	// 2. /search bootstrap includes project_name.
+	searchResp, err := client.Get(endpoint + "/search")
+	if err != nil {
+		t.Fatal(err)
+	}
+	searchHTML, _ := io.ReadAll(searchResp.Body)
+	searchResp.Body.Close()
+	if searchResp.StatusCode != http.StatusOK || !strings.Contains(html.UnescapeString(string(searchHTML)), `"project_name":"Rhizome Enriched Demo"`) {
+		t.Fatalf("/search missing project_name: status=%d", searchResp.StatusCode)
+	}
+
+	// 3. /api/issues/{id} authoritative summaries beyond 20-item activity slice.
+	detailResp, err := client.Get(endpoint + "/api/issues/" + reviewIssue.DisplayID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detailBytes, _ := io.ReadAll(detailResp.Body)
+	detailResp.Body.Close()
+	if detailResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET detail = %d, %s", detailResp.StatusCode, detailBytes)
+	}
+	var detailDTO struct {
+		ProjectName     string `json:"project_name"`
+		LatestAttempt   *struct{ ID string }
+		OpenReview      *struct{ ID string; Purposes []string }
+		OpenReviewState *struct {
+			TargetFreshness string `json:"target_freshness"`
+			ReviewClaimable bool   `json:"review_claimable"`
+		} `json:"OpenReviewState"`
+		LatestDecision *struct{ Title string }
+		Decisions      []struct{ Title string }
+	}
+	if err := json.Unmarshal(detailBytes, &detailDTO); err != nil {
+		t.Fatal(err)
+	}
+	if detailDTO.ProjectName != "Rhizome Enriched Demo" ||
+		detailDTO.LatestAttempt == nil || detailDTO.LatestAttempt.ID != revClaim.Attempt.ID ||
+		detailDTO.OpenReview == nil || strings.Join(detailDTO.OpenReview.Purposes, ",") != "implementation,security" ||
+		detailDTO.OpenReviewState == nil || detailDTO.OpenReviewState.TargetFreshness != "stale" || detailDTO.OpenReviewState.ReviewClaimable ||
+		detailDTO.LatestDecision == nil || detailDTO.LatestDecision.Title != "Use enriched APIs" ||
+		len(detailDTO.Decisions) != 1 {
+		t.Fatalf("unexpected authoritative detail DTO: %+v", detailDTO)
+	}
+
+	// 4. /api/changes resolves done, cancelled, and archived issue display IDs & titles.
+	changesResp, err := client.Get(endpoint + "/api/changes?since_event_id=0&limit=100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	changesBytes, _ := io.ReadAll(changesResp.Body)
+	changesResp.Body.Close()
+	if changesResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/changes = %d, %s", changesResp.StatusCode, changesBytes)
+	}
+	var changesDTO struct {
+		Events []struct {
+			IssueDisplayID string `json:"issue_display_id"`
+			IssueTitle     string `json:"issue_title"`
+		} `json:"events"`
+	}
+	if err := json.Unmarshal(changesBytes, &changesDTO); err != nil {
+		t.Fatal(err)
+	}
+	seenTitles := map[string]string{}
+	for _, ev := range changesDTO.Events {
+		if ev.IssueDisplayID != "" {
+			seenTitles[ev.IssueDisplayID] = ev.IssueTitle
+		}
+	}
+	for id, want := range map[string]string{
+		doneIssue.DisplayID:      "Done metadata title",
+		cancelledIssue.DisplayID: "Cancelled metadata title",
+		archivedIssue.DisplayID:  "Archived metadata title",
+	} {
+		if got := seenTitles[id]; got != want {
+			t.Fatalf("/api/changes issue %s title = %q, want %q", id, got, want)
+		}
+	}
+
+	// 5. /api/issues/{id}/activity entity_type filtering + enriched summaries + 400 validation.
+	actResp, err := client.Get(endpoint + "/api/issues/" + reviewIssue.DisplayID + "/activity?entity_type=decision&entity_type=attempt&entity_type=review&limit=20")
+	if err != nil {
+		t.Fatal(err)
+	}
+	actBytes, _ := io.ReadAll(actResp.Body)
+	actResp.Body.Close()
+	if actResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET filtered activity = %d, %s", actResp.StatusCode, actBytes)
+	}
+	actText := string(actBytes)
+	for _, want := range []string{"Use enriched APIs — authoritative summaries", "work attempt (completed", "review open (v"} {
+		if !strings.Contains(actText, want) {
+			t.Fatalf("filtered activity missing %q in %s", want, actText)
+		}
+	}
+	if strings.Contains(actText, "session_id") {
+		t.Fatalf("filtered activity leaked session_id: %s", actText)
+	}
+	for _, badQuery := range []string{"?entity_type=", "?entity_type=bogus", "?entity_type=decision&entity_type=decision"} {
+		badResp, err := client.Get(endpoint + "/api/issues/" + reviewIssue.DisplayID + "/activity" + badQuery)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badBody, _ := io.ReadAll(badResp.Body)
+		badResp.Body.Close()
+		if badResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(badBody), `"error"`) {
+			t.Fatalf("GET activity%s = (%d, %s), want 400 JSON", badQuery, badResp.StatusCode, badBody)
+		}
 	}
 }

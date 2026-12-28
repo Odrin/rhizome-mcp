@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -409,7 +410,8 @@ type issueDetailPromptContext struct {
 }
 
 type issueDetailResponse struct {
-	ProjectID string `json:"project_id,omitempty"`
+	ProjectID   string  `json:"project_id,omitempty"`
+	ProjectName *string `json:"project_name,omitempty"`
 	domain.IssueDetail
 	EffectiveStatus string                    `json:"effective_status"`
 	PromptContext   *issueDetailPromptContext `json:"prompt_context,omitempty"`
@@ -445,6 +447,7 @@ func issueDetailPromptContextFromDomain(promptContext *domain.IssuePromptContext
 func issueDetailJSON(detail domain.IssueDetail) ([]byte, string, error) {
 	payload, err := json.Marshal(issueDetailResponse{
 		ProjectID:       detail.ProjectID,
+		ProjectName:     copyOptionalString(detail.ProjectName),
 		IssueDetail:     detail,
 		EffectiveStatus: string(domain.ResolveIssueDetailEffectiveStatus(detail)),
 		PromptContext:   issueDetailPromptContextFromDomain(detail.PromptContext),
@@ -608,13 +611,51 @@ func serveBoardAPI(w http.ResponseWriter, method string, boardService BoardHTTPS
 	writeBoardHTTPResponse(w, http.StatusOK, "application/json; charset=utf-8", payload, true)
 }
 
+func boardETagReviewRequestFromDTO(dto BoardReviewRequest) boardETagReviewRequest {
+	var purposes []string
+	if len(dto.Purposes) > 0 {
+		purposes = slices.Clone(dto.Purposes)
+	}
+	return boardETagReviewRequest{
+		ID:                 dto.ID,
+		IssueID:            dto.IssueID,
+		IssueDisplayID:     dto.IssueDisplayID,
+		IssueTitle:         dto.IssueTitle,
+		Status:             dto.Status,
+		TargetIssueVersion: dto.TargetIssueVersion,
+		TargetEventID:      dto.TargetEventID,
+		TargetFreshness:    dto.TargetFreshness,
+		ReviewClaimable:    dto.ReviewClaimable,
+		Purposes:           purposes,
+		CreatedAt:          dto.CreatedAt,
+	}
+}
+
 func semanticBoardETag(result domain.BoardResult) string {
-	payload := boardETagPayload{ProjectID: result.ProjectID, StatusCounts: make([]boardETagStatusCount, len(result.StatusCounts)), ActiveAttempts: make([]boardETagActiveAttempt, len(result.ActiveAttempts)), AttemptGates: boardAttemptGatesFromDomain(result.AttemptGates), ActiveReservations: make([]boardETagReservation, len(result.ActiveReservations)), BlockedIssues: make([]IssueSummary, len(result.BlockedIssues)), ReviewRequests: make([]boardETagReviewRequest, len(result.ReviewRequests)), PlanningGraph: boardETagGraph{Nodes: make([]IssueSummary, len(result.PlanningGraph.Nodes)), Edges: result.PlanningGraph.Edges, EntryPoints: result.PlanningGraph.EntryPoints, BlockingNodes: result.PlanningGraph.BlockingNodes, Summary: result.PlanningGraph.Summary, Truncated: result.PlanningGraph.Truncated, RetainedNodeCount: len(result.PlanningGraph.Nodes), TruncationReason: boardTruncationReason(result.PlanningGraph.TruncationReason)}, Truncation: BoardTruncation{BlockedIssues: result.Truncation.BlockedIssues, ActiveAttempts: result.Truncation.ActiveAttempts, ActiveReservations: result.Truncation.ActiveReservations, ReviewRequests: result.Truncation.ReviewRequests}}
+	entryPointPrompts := boardEntryPointPromptsFromDomain(result.EntryPointPrompts)
+	etagPrompts := make([]boardETagEntryPointPrompt, 0, len(entryPointPrompts))
+	for _, prompt := range entryPointPrompts {
+		var review *boardETagReviewRequest
+		if prompt.Review != nil {
+			r := boardETagReviewRequestFromDTO(*prompt.Review)
+			review = &r
+		}
+		etagPrompts = append(etagPrompts, boardETagEntryPointPrompt{
+			IssueID:         prompt.IssueID,
+			DisplayID:       prompt.DisplayID,
+			IssueType:       prompt.IssueType,
+			IsClaimable:     prompt.IsClaimable,
+			IsBlocked:       prompt.IsBlocked,
+			ResumeAttemptID: copyOptionalString(prompt.ResumeAttemptID),
+			Review:          review,
+		})
+	}
+	payload := boardETagPayload{ProjectID: result.ProjectID, ProjectName: copyOptionalString(result.ProjectName), StatusCounts: make([]boardETagStatusCount, len(result.StatusCounts)), ActiveAttempts: make([]boardETagActiveAttempt, len(result.ActiveAttempts)), AttemptGates: boardAttemptGatesFromDomain(result.AttemptGates), ActiveReservations: make([]boardETagReservation, len(result.ActiveReservations)), BlockedIssues: make([]IssueSummary, len(result.BlockedIssues)), ReviewRequests: make([]boardETagReviewRequest, len(result.ReviewRequests)), EntryPointPrompts: etagPrompts, PlanningGraph: boardETagGraph{Nodes: make([]IssueSummary, len(result.PlanningGraph.Nodes)), Edges: result.PlanningGraph.Edges, EntryPoints: result.PlanningGraph.EntryPoints, BlockingNodes: result.PlanningGraph.BlockingNodes, Summary: result.PlanningGraph.Summary, Truncated: result.PlanningGraph.Truncated, RetainedNodeCount: len(result.PlanningGraph.Nodes), TruncationReason: boardTruncationReason(result.PlanningGraph.TruncationReason)}, Truncation: BoardTruncation{BlockedIssues: result.Truncation.BlockedIssues, ActiveAttempts: result.Truncation.ActiveAttempts, ActiveReservations: result.Truncation.ActiveReservations, ReviewRequests: result.Truncation.ReviewRequests}}
 	for index, item := range result.StatusCounts {
 		payload.StatusCounts[index] = boardETagStatusCount{EffectiveStatus: string(item.EffectiveStatus), Count: item.Count}
 	}
 	for index, item := range result.ActiveAttempts {
-		payload.ActiveAttempts[index] = boardETagActiveAttempt{AttemptID: item.AttemptID, IssueID: item.IssueID, IssueDisplayID: item.IssueDisplayID, IssueTitle: item.IssueTitle, Kind: string(item.Kind), SessionID: copyOptionalString(item.SessionID), SessionLabel: copyOptionalString(item.SessionLabel), StartedAt: item.StartedAt.UTC(), LeaseExpiresAt: item.LeaseExpiresAt.UTC()}
+		payload.ActiveAttempts[index] = boardETagActiveAttempt{AttemptID: item.AttemptID, IssueID: item.IssueID, IssueDisplayID: item.IssueDisplayID, IssueTitle: item.IssueTitle, Kind: string(item.Kind), SessionID: copyOptionalString(item.SessionID), SessionLabel: copyOptionalString(item.SessionLabel), StartedAt: item.StartedAt.UTC(), LeaseExpiresAt: item.LeaseExpiresAt.UTC(), CheckpointCount: item.CheckpointCount, LastCheckpointAt: copyOptionalTimeUTC(item.LastCheckpointAt)}
 	}
 	issueDisplayIDs := boardIssueDisplayIDMapping(result)
 	issueDisplayIDByAttempt := boardAttemptIssueDisplayIDMap(result.ActiveAttempts)
@@ -636,18 +677,7 @@ func semanticBoardETag(result domain.BoardResult) string {
 	for index, item := range result.ReviewRequests {
 		state, hasState := result.ReviewStates[item.ID]
 		dto := boardReviewRequestFromDomain(item, issueDisplayIDs[item.IssueID], result.IssueTitles[item.IssueID], state, hasState)
-		payload.ReviewRequests[index] = boardETagReviewRequest{
-			ID:                 dto.ID,
-			IssueID:            dto.IssueID,
-			IssueDisplayID:     dto.IssueDisplayID,
-			IssueTitle:         dto.IssueTitle,
-			Status:             dto.Status,
-			TargetIssueVersion: dto.TargetIssueVersion,
-			TargetEventID:      dto.TargetEventID,
-			TargetFreshness:    dto.TargetFreshness,
-			ReviewClaimable:    dto.ReviewClaimable,
-			CreatedAt:          dto.CreatedAt,
-		}
+		payload.ReviewRequests[index] = boardETagReviewRequestFromDTO(dto)
 	}
 	for index, item := range result.PlanningGraph.Nodes {
 		payload.PlanningGraph.Nodes[index] = issueFromDomainProjection(item)
@@ -721,15 +751,27 @@ func etagMatches(candidate string, actual string) bool {
 }
 
 type boardETagPayload struct {
-	ProjectID          string                   `json:"project_id,omitempty"`
-	StatusCounts       []boardETagStatusCount   `json:"status_counts"`
-	ActiveAttempts     []boardETagActiveAttempt `json:"active_attempts"`
-	AttemptGates       []BoardAttemptGates      `json:"attempt_gates"`
-	ActiveReservations []boardETagReservation   `json:"active_reservations"`
-	BlockedIssues      []IssueSummary           `json:"blocked_issues"`
-	ReviewRequests     []boardETagReviewRequest `json:"review_requests"`
-	PlanningGraph      boardETagGraph           `json:"planning_graph"`
-	Truncation         BoardTruncation          `json:"truncation"`
+	ProjectID          string                      `json:"project_id,omitempty"`
+	ProjectName        *string                     `json:"project_name,omitempty"`
+	StatusCounts       []boardETagStatusCount      `json:"status_counts"`
+	ActiveAttempts     []boardETagActiveAttempt    `json:"active_attempts"`
+	AttemptGates       []BoardAttemptGates         `json:"attempt_gates"`
+	ActiveReservations []boardETagReservation      `json:"active_reservations"`
+	BlockedIssues      []IssueSummary              `json:"blocked_issues"`
+	ReviewRequests     []boardETagReviewRequest    `json:"review_requests"`
+	EntryPointPrompts  []boardETagEntryPointPrompt `json:"entry_point_prompts"`
+	PlanningGraph      boardETagGraph              `json:"planning_graph"`
+	Truncation         BoardTruncation             `json:"truncation"`
+}
+
+type boardETagEntryPointPrompt struct {
+	IssueID         string                  `json:"issue_id"`
+	DisplayID       string                  `json:"display_id"`
+	IssueType       string                  `json:"issue_type"`
+	IsClaimable     bool                    `json:"is_claimable"`
+	IsBlocked       bool                    `json:"is_blocked"`
+	ResumeAttemptID *string                 `json:"resume_attempt_id,omitempty"`
+	Review          *boardETagReviewRequest `json:"review,omitempty"`
 }
 
 type boardETagReservation struct {
@@ -749,15 +791,17 @@ type boardETagStatusCount struct {
 }
 
 type boardETagActiveAttempt struct {
-	AttemptID      string    `json:"attempt_id"`
-	IssueID        string    `json:"issue_id"`
-	IssueDisplayID string    `json:"issue_display_id"`
-	IssueTitle     string    `json:"issue_title"`
-	Kind           string    `json:"kind"`
-	SessionID      *string   `json:"session_id,omitempty"`
-	SessionLabel   *string   `json:"session_label,omitempty"`
-	StartedAt      time.Time `json:"started_at"`
-	LeaseExpiresAt time.Time `json:"lease_expires_at"`
+	AttemptID        string     `json:"attempt_id"`
+	IssueID          string     `json:"issue_id"`
+	IssueDisplayID   string     `json:"issue_display_id"`
+	IssueTitle       string     `json:"issue_title"`
+	Kind             string     `json:"kind"`
+	SessionID        *string    `json:"session_id,omitempty"`
+	SessionLabel     *string    `json:"session_label,omitempty"`
+	StartedAt        time.Time  `json:"started_at"`
+	LeaseExpiresAt   time.Time  `json:"lease_expires_at"`
+	CheckpointCount  int        `json:"checkpoint_count"`
+	LastCheckpointAt *time.Time `json:"last_checkpoint_at,omitempty"`
 }
 
 type boardETagReviewRequest struct {
@@ -770,6 +814,7 @@ type boardETagReviewRequest struct {
 	TargetEventID      int64     `json:"target_event_id"`
 	TargetFreshness    string    `json:"target_freshness"`
 	ReviewClaimable    bool      `json:"review_claimable"`
+	Purposes           []string  `json:"purposes,omitempty"`
 	CreatedAt          time.Time `json:"created_at"`
 }
 

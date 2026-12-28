@@ -77,27 +77,74 @@ func summarizeActivityItem(item domain.ActivityItem) string {
 		}
 	case domain.ActivityEntityTypeDecision:
 		if item.Decision != nil {
-			if strings.TrimSpace(item.Decision.Title) != "" {
-				return strings.TrimSpace(item.Decision.Title)
-			}
-			if strings.TrimSpace(item.Decision.Summary) != "" {
-				return strings.TrimSpace(item.Decision.Summary)
+			title := strings.TrimSpace(item.Decision.Title)
+			summary := strings.TrimSpace(item.Decision.Summary)
+			switch {
+			case title != "" && summary != "" && title != summary:
+				return title + " — " + summary
+			case title != "":
+				return title
+			case summary != "":
+				return summary
 			}
 		}
 	case domain.ActivityEntityTypeAttempt:
 		if item.Attempt != nil {
+			kind := strings.TrimSpace(string(item.Attempt.Kind))
+			status := strings.TrimSpace(string(item.Attempt.Status))
+			header := "attempt"
+			if kind != "" {
+				header = kind + " attempt"
+			}
+			meta := make([]string, 0, 2)
+			if status != "" {
+				meta = append(meta, status)
+			}
+			if label := firstNonEmpty(item.Attempt.AgentLabel); label != "" {
+				meta = append(meta, label)
+			}
+			if len(meta) > 0 {
+				header += " (" + strings.Join(meta, ", ") + ")"
+			}
 			var failure *string
 			if item.Attempt.FailureReasonCode != nil {
-				s := string(*item.Attempt.FailureReasonCode)
+				s := strings.TrimSpace(string(*item.Attempt.FailureReasonCode))
 				failure = &s
 			}
-			if s := firstNonEmpty(item.Attempt.ResultSummary, failure); s != "" {
-				return s
+			var interruption *string
+			if item.Attempt.InterruptionReasonCode != nil {
+				s := strings.TrimSpace(string(*item.Attempt.InterruptionReasonCode))
+				interruption = &s
 			}
+			if detail := firstNonEmpty(item.Attempt.ResultSummary, failure, interruption); detail != "" {
+				return header + ": " + detail
+			}
+			return header
 		}
 	case domain.ActivityEntityTypeReview:
-		if item.Review != nil && strings.TrimSpace(string(item.Review.Status)) != "" {
-			return string(item.Review.Status)
+		if item.Review != nil {
+			status := strings.TrimSpace(string(item.Review.Status))
+			header := "review"
+			if status != "" {
+				header = "review " + status
+			}
+			meta := make([]string, 0, 2)
+			if item.Review.TargetIssueVersion > 0 {
+				meta = append(meta, fmt.Sprintf("v%d", item.Review.TargetIssueVersion))
+			}
+			purposes := make([]string, 0, len(item.Review.Purposes))
+			for _, purpose := range item.Review.Purposes {
+				if trimmed := strings.TrimSpace(purpose); trimmed != "" {
+					purposes = append(purposes, trimmed)
+				}
+			}
+			if len(purposes) > 0 {
+				meta = append(meta, strings.Join(purposes, ", "))
+			}
+			if len(meta) > 0 {
+				return header + " (" + strings.Join(meta, ", ") + ")"
+			}
+			return header
 		}
 	case domain.ActivityEntityTypeEvent:
 		if item.Event != nil && strings.TrimSpace(item.Event.EventType) != "" {
@@ -141,6 +188,31 @@ func boardHistoryJSONError(w http.ResponseWriter, method string, statusCode int,
 	writeBoardHTTPResponse(w, statusCode, "application/json; charset=utf-8", payload, method != http.MethodHead)
 }
 
+func activityCategoryForEntityType(entityType domain.ActivityEntityType) (domain.ActivityCategory, bool) {
+	switch entityType {
+	case domain.ActivityEntityTypeComment:
+		return domain.ActivityCategoryComments, true
+	case domain.ActivityEntityTypeDecision:
+		return domain.ActivityCategoryDecisions, true
+	case domain.ActivityEntityTypeReview:
+		return domain.ActivityCategoryReviews, true
+	case domain.ActivityEntityTypeAttempt:
+		return domain.ActivityCategoryAttempts, true
+	case domain.ActivityEntityTypeAttemptNote:
+		return domain.ActivityCategoryAttemptNotes, true
+	case domain.ActivityEntityTypeEvent:
+		return domain.ActivityCategoryEvents, true
+	case domain.ActivityEntityTypeArtifact:
+		return domain.ActivityCategoryArtifacts, true
+	case domain.ActivityEntityTypeGateEvidence:
+		return domain.ActivityCategoryGateEvidence, true
+	case domain.ActivityEntityTypeReservation:
+		return domain.ActivityCategoryReservations, true
+	default:
+		return "", false
+	}
+}
+
 func parseIssueActivityRequest(identifier string, requestURL *url.URL) (domain.GetIssueActivityInput, error) {
 	input := domain.GetIssueActivityInput{
 		IssueID: identifier,
@@ -156,11 +228,32 @@ func parseIssueActivityRequest(identifier string, requestURL *url.URL) (domain.G
 	}
 	for key := range values {
 		switch key {
-		case "cursor", "limit", "order":
+		case "cursor", "limit", "order", "entity_type":
 			continue
 		default:
 			return domain.GetIssueActivityInput{}, fmt.Errorf("unsupported parameter: %s", key)
 		}
+	}
+	if rawValues, exists := values["entity_type"]; exists {
+		seen := make(map[domain.ActivityEntityType]struct{}, len(rawValues))
+		types := make([]domain.ActivityCategory, 0, len(rawValues))
+		for _, raw := range rawValues {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed == "" {
+				return domain.GetIssueActivityInput{}, fmt.Errorf("invalid entity_type")
+			}
+			entityType := domain.ActivityEntityType(trimmed)
+			category, ok := activityCategoryForEntityType(entityType)
+			if !ok {
+				return domain.GetIssueActivityInput{}, fmt.Errorf("invalid entity_type: %s", trimmed)
+			}
+			if _, dup := seen[entityType]; dup {
+				return domain.GetIssueActivityInput{}, fmt.Errorf("duplicate entity_type: %s", trimmed)
+			}
+			seen[entityType] = struct{}{}
+			types = append(types, category)
+		}
+		input.Types = types
 	}
 	singleValue := func(key string) (string, bool, error) {
 		raw, exists := values[key]

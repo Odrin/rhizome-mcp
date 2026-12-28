@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -640,6 +641,7 @@ func (c *CLI) buildScopedBoardSnapshot(ctx context.Context, base domain.BoardRes
 
 	scopedBoard := domain.BoardResult{
 		ProjectID:          base.ProjectID,
+		ProjectName:        copyOptionalString(base.ProjectName),
 		GeneratedAt:        base.GeneratedAt,
 		StatusCounts:       scopedCounts,
 		ActiveAttempts:     scopedAttempts,
@@ -957,16 +959,30 @@ func searchResponseFromDomain(page domain.SearchPage) SearchResponse {
 // BoardResponse is a stable CLI projection of the board's aggregate status
 // summary.
 type BoardResponse struct {
-	ProjectID          string               `json:"project_id,omitempty"`
-	GeneratedAt        time.Time            `json:"generated_at"`
-	StatusCounts       []BoardStatusCount   `json:"status_counts"`
-	ActiveAttempts     []BoardActiveAttempt `json:"active_attempts"`
-	AttemptGates       []BoardAttemptGates  `json:"attempt_gates"`
-	ActiveReservations []BoardReservation   `json:"active_reservations"`
-	BlockedIssues      []IssueSummary       `json:"blocked_issues"`
-	ReviewRequests     []BoardReviewRequest `json:"review_requests"`
-	PlanningGraph      BoardGraph           `json:"planning_graph"`
-	Truncation         BoardTruncation      `json:"truncation"`
+	ProjectID          string                  `json:"project_id,omitempty"`
+	ProjectName        *string                 `json:"project_name,omitempty"`
+	GeneratedAt        time.Time               `json:"generated_at"`
+	StatusCounts       []BoardStatusCount      `json:"status_counts"`
+	ActiveAttempts     []BoardActiveAttempt    `json:"active_attempts"`
+	AttemptGates       []BoardAttemptGates     `json:"attempt_gates"`
+	ActiveReservations []BoardReservation      `json:"active_reservations"`
+	BlockedIssues      []IssueSummary          `json:"blocked_issues"`
+	ReviewRequests     []BoardReviewRequest    `json:"review_requests"`
+	EntryPointPrompts  []BoardEntryPointPrompt `json:"entry_point_prompts"`
+	PlanningGraph      BoardGraph              `json:"planning_graph"`
+	Truncation         BoardTruncation         `json:"truncation"`
+}
+
+// BoardEntryPointPrompt is a stable CLI projection of one planning-graph entry
+// point's server-computed prompt eligibility.
+type BoardEntryPointPrompt struct {
+	IssueID         string              `json:"issue_id"`
+	DisplayID       string              `json:"display_id"`
+	IssueType       string              `json:"issue_type"`
+	IsClaimable     bool                `json:"is_claimable"`
+	IsBlocked       bool                `json:"is_blocked"`
+	ResumeAttemptID *string             `json:"resume_attempt_id,omitempty"`
+	Review          *BoardReviewRequest `json:"review,omitempty"`
 }
 
 // BoardTruncation reports, per bounded board collection, whether that
@@ -989,15 +1005,17 @@ type BoardStatusCount struct {
 
 // BoardActiveAttempt is a stable CLI projection of one currently leased attempt.
 type BoardActiveAttempt struct {
-	AttemptID      string    `json:"attempt_id"`
-	IssueID        string    `json:"issue_id"`
-	IssueDisplayID string    `json:"issue_display_id"`
-	IssueTitle     string    `json:"issue_title"`
-	Kind           string    `json:"kind"`
-	SessionID      *string   `json:"session_id,omitempty"`
-	SessionLabel   *string   `json:"session_label,omitempty"`
-	StartedAt      time.Time `json:"started_at"`
-	LeaseExpiresAt time.Time `json:"lease_expires_at"`
+	AttemptID        string     `json:"attempt_id"`
+	IssueID          string     `json:"issue_id"`
+	IssueDisplayID   string     `json:"issue_display_id"`
+	IssueTitle       string     `json:"issue_title"`
+	Kind             string     `json:"kind"`
+	SessionID        *string    `json:"session_id,omitempty"`
+	SessionLabel     *string    `json:"session_label,omitempty"`
+	StartedAt        time.Time  `json:"started_at"`
+	LeaseExpiresAt   time.Time  `json:"lease_expires_at"`
+	CheckpointCount  int        `json:"checkpoint_count"`
+	LastCheckpointAt *time.Time `json:"last_checkpoint_at,omitempty"`
 }
 
 // BoardAttemptGates is a stable CLI projection of one active attempt's
@@ -1054,6 +1072,7 @@ type BoardReviewRequest struct {
 	TargetEventID      int64     `json:"target_event_id"`
 	TargetFreshness    string    `json:"target_freshness"`
 	ReviewClaimable    bool      `json:"review_claimable"`
+	Purposes           []string  `json:"purposes,omitempty"`
 	CreatedAt          time.Time `json:"created_at"`
 }
 
@@ -1066,6 +1085,10 @@ func boardReviewRequestFromDomain(item domain.ReviewRequest, displayID, title st
 			item.Status == domain.ReviewRequestStatusOpen &&
 			freshness == domain.ReviewTargetFreshnessFresh
 	}
+	var purposes []string
+	if len(item.Purposes) > 0 {
+		purposes = slices.Clone(item.Purposes)
+	}
 	return BoardReviewRequest{
 		ID:                 item.ID,
 		IssueID:            item.IssueID,
@@ -1076,8 +1099,42 @@ func boardReviewRequestFromDomain(item domain.ReviewRequest, displayID, title st
 		TargetEventID:      item.TargetEventID,
 		TargetFreshness:    string(freshness),
 		ReviewClaimable:    claimable,
+		Purposes:           purposes,
 		CreatedAt:          item.CreatedAt.UTC(),
 	}
+}
+
+func boardEntryPointPromptsFromDomain(items []domain.BoardEntryPointPrompt) []BoardEntryPointPrompt {
+	prompts := make([]BoardEntryPointPrompt, 0, len(items))
+	for _, item := range items {
+		var review *BoardReviewRequest
+		if item.Review != nil {
+			state := domain.BoardReviewState{
+				TargetFreshness: item.Review.TargetFreshness,
+				ReviewClaimable: item.Review.ReviewClaimable,
+			}
+			dto := boardReviewRequestFromDomain(item.Review.Request, item.Review.IssueDisplayID, item.Review.IssueTitle, state, true)
+			review = &dto
+		}
+		prompts = append(prompts, BoardEntryPointPrompt{
+			IssueID:         item.IssueID,
+			DisplayID:       item.DisplayID,
+			IssueType:       string(item.IssueType),
+			IsClaimable:     item.IsClaimable,
+			IsBlocked:       item.IsBlocked,
+			ResumeAttemptID: copyOptionalString(item.ResumeAttemptID),
+			Review:          review,
+		})
+	}
+	return prompts
+}
+
+func copyOptionalTimeUTC(value *time.Time) *time.Time {
+	if value == nil {
+		return nil
+	}
+	utc := value.UTC()
+	return &utc
 }
 
 // BoardGraph is a stable CLI projection of the board's planning graph.
@@ -1110,6 +1167,7 @@ func boardResponseFromDomain(result domain.BoardResult) BoardResponse {
 			AttemptID: item.AttemptID, IssueID: item.IssueID, IssueDisplayID: item.IssueDisplayID, IssueTitle: item.IssueTitle,
 			Kind: string(item.Kind), SessionID: copyOptionalString(item.SessionID), SessionLabel: copyOptionalString(item.SessionLabel),
 			StartedAt: item.StartedAt.UTC(), LeaseExpiresAt: item.LeaseExpiresAt.UTC(),
+			CheckpointCount: item.CheckpointCount, LastCheckpointAt: copyOptionalTimeUTC(item.LastCheckpointAt),
 		}
 	}
 	issueDisplayIDs := boardIssueDisplayIDMapping(result)
@@ -1137,6 +1195,7 @@ func boardResponseFromDomain(result domain.BoardResult) BoardResponse {
 	}
 	return BoardResponse{
 		ProjectID:          result.ProjectID,
+		ProjectName:        copyOptionalString(result.ProjectName),
 		GeneratedAt:        result.GeneratedAt.UTC(),
 		StatusCounts:       counts,
 		ActiveAttempts:     attempts,
@@ -1144,6 +1203,7 @@ func boardResponseFromDomain(result domain.BoardResult) BoardResponse {
 		ActiveReservations: reservations,
 		BlockedIssues:      blocked,
 		ReviewRequests:     reviews,
+		EntryPointPrompts:  boardEntryPointPromptsFromDomain(result.EntryPointPrompts),
 		PlanningGraph: BoardGraph{
 			Nodes: nodes, Edges: result.PlanningGraph.Edges, EntryPoints: result.PlanningGraph.EntryPoints,
 			BlockingNodes: result.PlanningGraph.BlockingNodes, Summary: result.PlanningGraph.Summary, Truncated: result.PlanningGraph.Truncated,

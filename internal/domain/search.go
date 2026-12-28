@@ -1,6 +1,9 @@
 package domain
 
-import "strings"
+import (
+	"maps"
+	"strings"
+)
 
 const (
 	MaxSearchQueryRunes = 1_000
@@ -214,10 +217,12 @@ func (input GetChangesInput) Validate() (GetChangesInput, error) {
 }
 
 type ChangesPage struct {
-	Events        []IssueEvent
-	LatestEventID int64
-	HasMore       bool
-	NextEventID   int64
+	Events          []IssueEvent
+	LatestEventID   int64
+	HasMore         bool
+	NextEventID     int64
+	IssueDisplayIDs map[string]string `json:"-"`
+	IssueTitles     map[string]string `json:"-"`
 }
 
 func CloneChangesPage(page ChangesPage) ChangesPage {
@@ -229,5 +234,7 @@ func CloneChangesPage(page ChangesPage) ChangesPage {
 	if page.Events == nil {
 		page.Events = []IssueEvent{}
 	}
+	page.IssueDisplayIDs = maps.Clone(page.IssueDisplayIDs)
+	page.IssueTitles = maps.Clone(page.IssueTitles)
 	return page
 }

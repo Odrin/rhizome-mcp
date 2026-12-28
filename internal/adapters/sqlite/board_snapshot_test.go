@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -306,9 +307,19 @@ func TestBoardSnapshotRepositoryGetBoardParityWithComposedServiceAndSingleConnec
 	}) {
 		t.Fatalf("snapshot ReviewStates = %#v, want fresh claimable review", snapshotResult.ReviewStates)
 	}
+	if len(snapshotResult.EntryPointPrompts) != len(snapshotResult.PlanningGraph.EntryPoints) {
+		t.Fatalf("len(EntryPointPrompts) = %d, want %d", len(snapshotResult.EntryPointPrompts), len(snapshotResult.PlanningGraph.EntryPoints))
+	}
+	for i, ep := range snapshotResult.PlanningGraph.EntryPoints {
+		if snapshotResult.EntryPointPrompts[i].IssueID != ep {
+			t.Fatalf("EntryPointPrompts[%d].IssueID = %q, want %q", i, snapshotResult.EntryPointPrompts[i].IssueID, ep)
+		}
+	}
 	snapshotComparable := snapshotResult
 	snapshotComparable.ProjectID = ""
+	snapshotComparable.ProjectName = nil
 	snapshotComparable.ReviewStates = nil
+	snapshotComparable.EntryPointPrompts = nil
 	if !reflect.DeepEqual(snapshotComparable, composedResult) {
 		t.Fatalf("snapshot GetBoard mismatch with composed GetBoard:\nsnapshot = %#v\ncomposed = %#v", snapshotComparable, composedResult)
 	}
@@ -345,7 +356,9 @@ func TestBoardSnapshotRepositoryGetBoardParityWithComposedServiceAndSingleConnec
 	}
 	singleConnComparable := singleConnResult
 	singleConnComparable.ProjectID = ""
+	singleConnComparable.ProjectName = nil
 	singleConnComparable.ReviewStates = nil
+	singleConnComparable.EntryPointPrompts = nil
 	if !reflect.DeepEqual(singleConnComparable, composedResult) {
 		t.Fatalf("single-conn GetBoard mismatch: got %#v, want %#v", singleConnComparable, composedResult)
 	}
@@ -644,11 +657,37 @@ func TestBoardSnapshotRepositoryGetIssueDetailParityAndArchivedSupport(t *testin
 		} else if snapshot.PromptContext.IsClaimable || snapshot.PromptContext.Review != nil || snapshot.PromptContext.ResumeAttemptID != nil {
 			t.Fatalf("archived snapshot GetIssueDetail(%s) PromptContext = %#v, want non-claimable nil review/resume", id, snapshot.PromptContext)
 		}
+		if id == target.ID || id == target.DisplayID {
+			if snapshot.OpenReviewState == nil || snapshot.OpenReviewState.TargetFreshness != domain.ReviewTargetFreshnessFresh || snapshot.OpenReviewState.ReviewClaimable {
+				t.Fatalf("snapshot GetIssueDetail(%s) OpenReviewState = %#v, want fresh non-claimable", id, snapshot.OpenReviewState)
+			}
+			if snapshot.OpenReview == nil || snapshot.PromptContext.Review == nil || snapshot.OpenReview.ID != snapshot.PromptContext.Review.Request.ID {
+				t.Fatalf("snapshot GetIssueDetail(%s) OpenReview = %#v, want %#v", id, snapshot.OpenReview, snapshot.PromptContext.Review)
+			}
+			if len(snapshot.Decisions) != 1 || snapshot.LatestDecision == nil || snapshot.LatestDecision.ID != snapshot.Decisions[0].ID {
+				t.Fatalf("snapshot GetIssueDetail(%s) Decisions = %#v, LatestDecision = %#v", id, snapshot.Decisions, snapshot.LatestDecision)
+			}
+		} else if snapshot.OpenReviewState != nil || snapshot.Decisions == nil || len(snapshot.Decisions) != 0 {
+			t.Fatalf("archived snapshot GetIssueDetail(%s) OpenReviewState=%#v Decisions=%#v, want nil and empty slice", id, snapshot.OpenReviewState, snapshot.Decisions)
+		}
 		snapshotComparable := snapshot
 		snapshotComparable.ProjectID = ""
+		snapshotComparable.ProjectName = nil
 		snapshotComparable.PromptContext = nil
+		snapshotComparable.OpenReviewState = nil
+		snapshotComparable.Decisions = []domain.Decision{}
+		if snapshotComparable.OpenReview != nil && composed.OpenReview != nil &&
+			len(snapshotComparable.OpenReview.ArtifactIDs) == 0 && len(composed.OpenReview.ArtifactIDs) == 0 {
+			copiedReview := *snapshotComparable.OpenReview
+			copiedReview.ArtifactIDs = composed.OpenReview.ArtifactIDs
+			snapshotComparable.OpenReview = &copiedReview
+		}
 		if !reflect.DeepEqual(snapshotComparable, composed) {
-			t.Fatalf("snapshot GetIssueDetail(%s) mismatch:\nsnapshot = %#v\ncomposed = %#v", id, snapshotComparable, composed)
+			t.Fatalf("snapshot GetIssueDetail(%s) mismatch:\n  LatestAttempt equal=%v snap=%#v comp=%#v\n  OpenReview equal=%v snap=%#v comp=%#v\n  LatestDecision equal=%v snap=%#v comp=%#v",
+				id,
+				reflect.DeepEqual(snapshotComparable.LatestAttempt, composed.LatestAttempt), snapshotComparable.LatestAttempt, composed.LatestAttempt,
+				reflect.DeepEqual(snapshotComparable.OpenReview, composed.OpenReview), snapshotComparable.OpenReview, composed.OpenReview,
+				reflect.DeepEqual(snapshotComparable.LatestDecision, composed.LatestDecision), snapshotComparable.LatestDecision, composed.LatestDecision)
 		}
 	}
 
@@ -1171,8 +1210,8 @@ func TestIssueDetailSnapshotEffectiveStatusAcrossLifecycleStates(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if detail.LatestAttempt != nil {
-			t.Fatalf("expected LatestAttempt outside 20-row window to be nil, got %#v", detail.LatestAttempt)
+		if detail.LatestAttempt == nil || detail.LatestAttempt.Status != domain.AttemptStatusActive {
+			t.Fatalf("expected authoritative LatestAttempt outside 20-row window to be active, got %#v", detail.LatestAttempt)
 		}
 		assertStatus(t, detail, domain.EffectiveStatusInProgress)
 	})
@@ -1537,4 +1576,237 @@ func TestBoardSnapshotBatchedAttemptGatesParity(t *testing.T) {
 			t.Fatalf("issue %s board gates = %#v, want work context gates %#v", issueID, got, wc.Gates)
 		}
 	}
+}
+
+func TestBoardAndIssueDetailProjectName(t *testing.T) {
+	db, _, _, _, bundle := openBoardSnapshotFixture(t)
+	ctx := context.Background()
+
+	issue, err := bundle.IssueService.CreateIssue(ctx, domain.CreateIssueInput{
+		Type: domain.TypeTask, Title: "Project metadata task", Status: domain.StatusReady,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	board, err := bundle.BoardService.GetBoard(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if board.ProjectName != nil {
+		t.Fatalf("unset board ProjectName = %#v, want nil", board.ProjectName)
+	}
+	detail, err := bundle.IssueDetailService.GetIssueDetail(ctx, issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.ProjectName != nil {
+		t.Fatalf("unset detail ProjectName = %#v, want nil", detail.ProjectName)
+	}
+
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `UPDATE projects SET name = ? WHERE id = ?`, "Rhizome Demo", sqliteTestProjectID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	board, err = bundle.BoardService.GetBoard(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if board.ProjectName == nil || *board.ProjectName != "Rhizome Demo" {
+		t.Fatalf("set board ProjectName = %#v, want %q", board.ProjectName, "Rhizome Demo")
+	}
+	detail, err = bundle.IssueDetailService.GetIssueDetail(ctx, issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.ProjectName == nil || *detail.ProjectName != "Rhizome Demo" {
+		t.Fatalf("set detail ProjectName = %#v, want %q", detail.ProjectName, "Rhizome Demo")
+	}
+}
+
+func TestBoardSnapshotActiveAttemptCheckpointProgress(t *testing.T) {
+	db, _, now, fakeClock, bundle := openBoardSnapshotFixture(t)
+	ctx := context.Background()
+
+	taskNone, err := bundle.IssueService.CreateIssue(ctx, domain.CreateIssueInput{
+		Type: domain.TypeTask, Title: "No notes", Status: domain.StatusReady,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskTwo, err := bundle.IssueService.CreateIssue(ctx, domain.CreateIssueInput{
+		Type: domain.TypeTask, Title: "Two notes", Status: domain.StatusReady,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	claimNone, err := bundle.AttemptService.ClaimIssue(ctx, domain.ClaimIssueInput{IssueID: taskNone.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimTwo, err := bundle.AttemptService.ClaimIssue(ctx, domain.ClaimIssueInput{IssueID: taskTwo.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fakeClock.Advance(2 * time.Minute)
+	if _, err := bundle.AttemptService.SaveAttemptNote(ctx, domain.SaveAttemptNoteInput{
+		AttemptID: claimTwo.Attempt.ID, LeaseToken: claimTwo.LeaseToken,
+		Kind: domain.AttemptNoteKindProgress, Content: "SECRET_PROGRESS_NOTE_BODY",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fakeClock.Advance(3 * time.Minute)
+	lastTime := fakeClock.Now().UTC()
+	if _, err := bundle.AttemptService.SaveAttemptNote(ctx, domain.SaveAttemptNoteInput{
+		AttemptID: claimTwo.Attempt.ID, LeaseToken: claimTwo.LeaseToken,
+		Kind: domain.AttemptNoteKindCheckpoint, Content: "SECRET_CHECKPOINT_NOTE_BODY",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	board, err := bundle.BoardService.GetBoard(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(board.ActiveAttempts) != 2 {
+		t.Fatalf("len(ActiveAttempts) = %d, want 2", len(board.ActiveAttempts))
+	}
+	byID := make(map[string]domain.ActiveAttemptSummary, len(board.ActiveAttempts))
+	for _, attempt := range board.ActiveAttempts {
+		byID[attempt.AttemptID] = attempt
+	}
+	if got := byID[claimNone.Attempt.ID]; got.CheckpointCount != 0 || got.LastCheckpointAt != nil {
+		t.Fatalf("attempt with no notes = %#v, want count=0 last=nil", got)
+	}
+	gotTwo := byID[claimTwo.Attempt.ID]
+	if gotTwo.CheckpointCount != 2 || gotTwo.LastCheckpointAt == nil || !gotTwo.LastCheckpointAt.Equal(lastTime) || gotTwo.LastCheckpointAt.Location() != time.UTC {
+		t.Fatalf("attempt with two notes = %#v, want count=2 last=%v UTC", gotTwo, lastTime)
+	}
+	raw := fmt.Sprintf("%#v", board)
+	for _, forbidden := range []string{"SECRET_PROGRESS_NOTE_BODY", "SECRET_CHECKPOINT_NOTE_BODY", claimTwo.LeaseToken} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("board leaked %q", forbidden)
+		}
+	}
+	_ = db
+	_ = now
+}
+
+func TestIssueDetailSnapshotAuthoritativeSummariesBeyondActivityLimit(t *testing.T) {
+	db, _, now, fakeClock, bundle := openBoardSnapshotFixture(t)
+	ctx := context.Background()
+
+	// Issue with active attempt, open review, and active + superseded decisions
+	// all pushed beyond the 20-item activity slice by >25 comments.
+	issue, err := bundle.IssueService.CreateIssue(ctx, domain.CreateIssueInput{
+		Type: domain.TypeTask, Title: "Rich summaries", Status: domain.StatusReady,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := bundle.AttemptService.ClaimIssue(ctx, domain.ClaimIssueInput{IssueID: issue.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeClock.Advance(time.Second)
+	targetReview := domain.StatusReview
+	if _, err := bundle.AttemptService.FinishAttempt(ctx, domain.FinishAttemptInput{
+		AttemptID: claim.Attempt.ID, LeaseToken: claim.LeaseToken,
+		Outcome: domain.AttemptOutcomeCompleted, ResultSummary: "ready for review",
+		TargetIssueStatus: &targetReview,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fakeClock.Advance(time.Second)
+	dOld, err := bundle.DecisionService.RecordDecision(ctx, domain.RecordDecisionInput{
+		IssueID: &issue.ID, Title: "Old decision", Summary: "old summary", Content: "old content", Status: domain.DecisionStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeClock.Advance(time.Second)
+	dActive, err := bundle.DecisionService.RecordDecision(ctx, domain.RecordDecisionInput{
+		IssueID: &issue.ID, Title: "Active decision", Summary: "active summary", Content: "active content",
+		Status: domain.DecisionStatusActive, SupersedesID: &dOld.Decision.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeClock.Advance(time.Second)
+	targetEventID := latestEventIDForIssue(t, db, issue.ID)
+	createdReview, err := bundle.ReviewService.CreateReviewRequest(ctx, application.CreateReviewRequestInput{
+		IssueID: issue.ID, TargetIssueVersion: 2, TargetEventID: targetEventID,
+		Purposes: []string{"implementation", "security"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 26 {
+		fakeClock.Advance(time.Second)
+		if _, err := bundle.CommentService.AddComment(ctx, domain.AddCommentInput{
+			IssueID: issue.ID, Content: fmt.Sprintf("push comment %d", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	detail, err := bundle.IssueDetailService.GetIssueDetail(ctx, issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.LatestAttempt == nil || detail.LatestAttempt.ID != claim.Attempt.ID {
+		t.Fatalf("LatestAttempt = %#v, want %q", detail.LatestAttempt, claim.Attempt.ID)
+	}
+	if detail.OpenReview == nil || detail.OpenReview.ID != createdReview.Request.ID || !reflect.DeepEqual(detail.OpenReview.Purposes, []string{"implementation", "security"}) {
+		t.Fatalf("OpenReview = %#v, want %q with purposes", detail.OpenReview, createdReview.Request.ID)
+	}
+	if detail.OpenReviewState == nil || detail.OpenReviewState.TargetFreshness != domain.ReviewTargetFreshnessStale || detail.OpenReviewState.ReviewClaimable {
+		t.Fatalf("OpenReviewState = %#v, want stale non-claimable after comment_added events", detail.OpenReviewState)
+	}
+	if len(detail.Decisions) != 1 || detail.Decisions[0].ID != dActive.Decision.ID {
+		t.Fatalf("Decisions = %#v, want only active decision %q", detail.Decisions, dActive.Decision.ID)
+	}
+	if detail.LatestDecision == nil || detail.LatestDecision.ID != dActive.Decision.ID {
+		t.Fatalf("LatestDecision = %#v, want %q", detail.LatestDecision, dActive.Decision.ID)
+	}
+
+	// Issue with only rejected/superseded decisions still surfaces LatestDecision
+	// while Decisions is a non-nil empty slice.
+	rejectedIssue, err := bundle.IssueService.CreateIssue(ctx, domain.CreateIssueInput{
+		Type: domain.TypeTask, Title: "Rejected decision only", Status: domain.StatusReady,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeClock.Advance(time.Second)
+	dRej, err := bundle.DecisionService.RecordDecision(ctx, domain.RecordDecisionInput{
+		IssueID: &rejectedIssue.ID, Title: "Rejected option", Summary: "not chosen", Content: "details", Status: domain.DecisionStatusRejected,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 26 {
+		fakeClock.Advance(time.Second)
+		if _, err := bundle.CommentService.AddComment(ctx, domain.AddCommentInput{
+			IssueID: rejectedIssue.ID, Content: fmt.Sprintf("comment %d", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rejDetail, err := bundle.IssueDetailService.GetIssueDetail(ctx, rejectedIssue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rejDetail.Decisions == nil || len(rejDetail.Decisions) != 0 {
+		t.Fatalf("rejDetail.Decisions = %#v, want non-nil empty slice", rejDetail.Decisions)
+	}
+	if rejDetail.LatestDecision == nil || rejDetail.LatestDecision.ID != dRej.Decision.ID {
+		t.Fatalf("rejDetail.LatestDecision = %#v, want %q", rejDetail.LatestDecision, dRej.Decision.ID)
+	}
+	_ = now
 }

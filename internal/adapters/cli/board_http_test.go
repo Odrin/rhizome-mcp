@@ -3768,3 +3768,415 @@ func TestBoardIssueHistoryAPI(t *testing.T) {
 		}
 	}
 }
+
+func TestBoardEnrichedFieldsProjectNameETagsAndRedaction(t *testing.T) {
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	projectID := "01ARZ3NDEKTSV4RRFFQ69G5FA0"
+	projectName := "Rhizome Demo"
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	attemptID := "01ARZ3NDEKTSV4RRFFQ69G5FA2"
+	resumeID := "01ARZ3NDEKTSV4RRFFQ69G5FA3"
+	reviewID := "01ARZ3NDEKTSV4RRFFQ69G5FA4"
+	targetID := "01ARZ3NDEKTSV4RRFFQ69G5FA5"
+	lastCheckpoint := now.Add(-2 * time.Minute)
+	sessionID := "01ARZ3NDEKTSV4RRFFQ69G5FS0"
+
+	makeFixtures := func() (domain.BoardResult, domain.IssueDetail) {
+		pName := projectName
+		rID := resumeID
+		lc := lastCheckpoint
+		rev := domain.ReviewRequest{
+			ID: reviewID, IssueID: issueID, TargetID: targetID,
+			TargetIssueVersion: 3, TargetEventID: 17,
+			Purposes: []string{"implementation", "security"},
+			Status:   domain.ReviewRequestStatusOpen,
+			Version:  1, CreatedAt: now.Add(-time.Minute),
+		}
+		board := domain.BoardResult{
+			ProjectID:    projectID,
+			ProjectName:  &pName,
+			GeneratedAt:  now,
+			StatusCounts: []domain.EffectiveStatusCount{{EffectiveStatus: domain.EffectiveStatusReady, Count: 1}},
+			ActiveAttempts: []domain.ActiveAttemptSummary{{
+				AttemptID: attemptID, IssueID: issueID, IssueDisplayID: "ISSUE-1", IssueTitle: "Active",
+				Kind: domain.AttemptKindWork, StartedAt: now.Add(-10 * time.Minute), LeaseExpiresAt: now.Add(10 * time.Minute),
+				CheckpointCount: 2, LastCheckpointAt: &lc,
+			}},
+			AttemptGates:       []domain.AttemptGateProgress{},
+			ActiveReservations: []domain.Reservation{},
+			BlockedIssues:      []domain.IssueProjection{},
+			ReviewRequests:     []domain.ReviewRequest{rev},
+			ReviewStates: map[string]domain.BoardReviewState{
+				reviewID: {TargetFreshness: domain.ReviewTargetFreshnessFresh, ReviewClaimable: true},
+			},
+			EntryPointPrompts: []domain.BoardEntryPointPrompt{{
+				IssueID: issueID, DisplayID: "ISSUE-1", IssueType: domain.TypeTask,
+				IsClaimable: true, IsBlocked: false, ResumeAttemptID: &rID,
+				Review: &domain.IssuePromptReview{
+					Request: rev, IssueDisplayID: "ISSUE-1", IssueTitle: "Active",
+					TargetFreshness: domain.ReviewTargetFreshnessFresh, ReviewClaimable: true,
+				},
+			}},
+			PlanningGraph:   domain.GraphResult{Nodes: []domain.IssueProjection{}, Edges: []domain.GraphEdge{}, EntryPoints: []string{issueID}, BlockingNodes: []string{}},
+			IssueDisplayIDs: map[string]string{issueID: "ISSUE-1"},
+			IssueTitles:     map[string]string{issueID: "Active"},
+		}
+		state := domain.BoardReviewState{TargetFreshness: domain.ReviewTargetFreshnessFresh, ReviewClaimable: true}
+		decision := domain.Decision{
+			ID: "01ARZ3NDEKTSV4RRFFQ69G5FD1", IssueID: &issueID,
+			Title: "Use snapshots", Summary: "single read tx", Content: "body",
+			Status: domain.DecisionStatusActive, CreatedAt: now,
+		}
+		detail := domain.IssueDetail{
+			ProjectID:       projectID,
+			ProjectName:     &pName,
+			Issue:           domain.Issue{ID: issueID, DisplayID: "ISSUE-1", SequenceNo: 1, Type: domain.TypeTask, Title: "Active", Status: domain.StatusReady, Priority: domain.PriorityMedium, Version: 1, CreatedAt: now, UpdatedAt: now},
+			Graph:           domain.GraphResult{Nodes: []domain.IssueProjection{}, Edges: []domain.GraphEdge{}},
+			Activity:        domain.IssueActivity{Items: []domain.ActivityItem{}},
+			OpenReview:      &rev,
+			OpenReviewState: &state,
+			LatestDecision:  &decision,
+			Decisions:       []domain.Decision{decision},
+			Reservations:    []domain.ReservationSummary{},
+		}
+		return board, detail
+	}
+
+	board, detail := makeFixtures()
+	handler := NewBoardHTTPHandler(&stubBoardService{board: board, detail: detail})
+
+	// /api/board fields, purposes non-aliasing, 200/304 validator.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/board", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board = %d", rec.Code)
+	}
+	boardETag := rec.Header().Get("ETag")
+	var apiBoard BoardResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &apiBoard); err != nil {
+		t.Fatal(err)
+	}
+	if apiBoard.ProjectName == nil || *apiBoard.ProjectName != projectName {
+		t.Fatalf("apiBoard.ProjectName = %#v, want %q", apiBoard.ProjectName, projectName)
+	}
+	if apiBoard.ActiveAttempts[0].CheckpointCount != 2 || apiBoard.ActiveAttempts[0].LastCheckpointAt == nil || !apiBoard.ActiveAttempts[0].LastCheckpointAt.Equal(lastCheckpoint) {
+		t.Fatalf("unexpected active attempt progress: %+v", apiBoard.ActiveAttempts[0])
+	}
+	if !reflect.DeepEqual(apiBoard.ReviewRequests[0].Purposes, []string{"implementation", "security"}) {
+		t.Fatalf("unexpected review purposes: %+v", apiBoard.ReviewRequests[0].Purposes)
+	}
+	if len(apiBoard.EntryPointPrompts) != 1 || apiBoard.EntryPointPrompts[0].ResumeAttemptID == nil || *apiBoard.EntryPointPrompts[0].ResumeAttemptID != resumeID || apiBoard.EntryPointPrompts[0].Review == nil {
+		t.Fatalf("unexpected entry_point_prompts: %+v", apiBoard.EntryPointPrompts)
+	}
+	condReq := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	condReq.Header.Set("If-None-Match", boardETag)
+	condRec := httptest.NewRecorder()
+	handler.ServeHTTP(condRec, condReq)
+	if condRec.Code != http.StatusNotModified {
+		t.Fatalf("conditional GET /api/board = %d, want 304", condRec.Code)
+	}
+
+	// Verify entry_point_prompts is always serialized as [] when empty, and unset project_name is omitted.
+	emptyBoard, emptyDetail := makeFixtures()
+	emptyBoard.ProjectName = nil
+	emptyBoard.EntryPointPrompts = nil
+	emptyJSON, err := json.Marshal(boardResponseFromDomain(emptyBoard))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(emptyJSON), `"entry_point_prompts":[]`) || strings.Contains(string(emptyJSON), `"project_name"`) {
+		t.Fatalf("unexpected empty board JSON: %s", emptyJSON)
+	}
+	emptyDetail.ProjectName = nil
+	emptyDetailJSON, _, err := issueDetailJSON(emptyDetail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(emptyDetailJSON), `"project_name"`) {
+		t.Fatalf("unset detail project_name leaked: %s", emptyDetailJSON)
+	}
+
+	// Verify /search bootstrap includes project_name only when non-empty.
+	searchRec := httptest.NewRecorder()
+	handler.ServeHTTP(searchRec, httptest.NewRequest(http.MethodGet, "/search", nil))
+	if searchRec.Code != http.StatusOK {
+		t.Fatalf("GET /search = %d", searchRec.Code)
+	}
+	if !strings.Contains(html.UnescapeString(searchRec.Body.String()), `"project_name":"Rhizome Demo"`) {
+		t.Fatalf("/search bootstrap missing project_name")
+	}
+	blank := "   "
+	emptyBoard.ProjectName = &blank
+	blankSearchHTML, err := renderSearchPageAppHTML(emptyBoard, domain.SearchInput{}, domain.SearchPage{}, servedBoardSearchState{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(html.UnescapeString(blankSearchHTML), `"project_name"`) {
+		t.Fatalf("blank project_name leaked into /search bootstrap")
+	}
+
+	// Semantic board ETag changes for every new field.
+	for name, mutate := range map[string]func(*domain.BoardResult){
+		"project_name": func(b *domain.BoardResult) {
+			next := "Renamed Project"
+			b.ProjectName = &next
+		},
+		"checkpoint_count": func(b *domain.BoardResult) {
+			b.ActiveAttempts[0].CheckpointCount = 3
+		},
+		"last_checkpoint_at": func(b *domain.BoardResult) {
+			next := lastCheckpoint.Add(time.Minute)
+			b.ActiveAttempts[0].LastCheckpointAt = &next
+		},
+		"review_purposes": func(b *domain.BoardResult) {
+			b.ReviewRequests[0].Purposes = []string{"implementation"}
+		},
+		"entry_point_claimable": func(b *domain.BoardResult) {
+			b.EntryPointPrompts[0].IsClaimable = false
+		},
+		"entry_point_blocked": func(b *domain.BoardResult) {
+			b.EntryPointPrompts[0].IsBlocked = true
+		},
+		"entry_point_resume": func(b *domain.BoardResult) {
+			b.EntryPointPrompts[0].ResumeAttemptID = nil
+		},
+		"entry_point_review_purposes": func(b *domain.BoardResult) {
+			b.EntryPointPrompts[0].Review.Request.Purposes = []string{"security"}
+		},
+		"entry_point_review_freshness": func(b *domain.BoardResult) {
+			b.EntryPointPrompts[0].Review.TargetFreshness = domain.ReviewTargetFreshnessStale
+		},
+		"entry_point_review_claimable": func(b *domain.BoardResult) {
+			b.EntryPointPrompts[0].Review.ReviewClaimable = false
+		},
+	} {
+		b, _ := makeFixtures()
+		mutate(&b)
+		if got := semanticBoardETag(b); got == boardETag {
+			t.Fatalf("semanticBoardETag unchanged after mutating %s", name)
+		}
+	}
+
+	// Cloned purposes slice must not alias domain slice.
+	clonedDTO := boardReviewRequestFromDomain(board.ReviewRequests[0], "ISSUE-1", "Active", board.ReviewStates[reviewID], true)
+	clonedDTO.Purposes[0] = "MUTATED"
+	if board.ReviewRequests[0].Purposes[0] != "implementation" {
+		t.Fatal("boardReviewRequestFromDomain aliased Purposes slice")
+	}
+
+	// Issue detail ETag changes for project_name, OpenReviewState, and Decisions.
+	_, baseDetailETag, err := issueDetailJSON(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*domain.IssueDetail){
+		"project_name": func(d *domain.IssueDetail) {
+			next := "Other Project"
+			d.ProjectName = &next
+		},
+		"open_review_state_freshness": func(d *domain.IssueDetail) {
+			s := domain.BoardReviewState{TargetFreshness: domain.ReviewTargetFreshnessStale, ReviewClaimable: false}
+			d.OpenReviewState = &s
+		},
+		"decisions": func(d *domain.IssueDetail) {
+			d.Decisions = []domain.Decision{}
+		},
+	} {
+		_, d := makeFixtures()
+		mutate(&d)
+		_, nextETag, err := issueDetailJSON(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nextETag == baseDetailETag {
+			t.Fatalf("issueDetailJSON ETag unchanged after mutating %s", name)
+		}
+	}
+
+	// /api/changes emits issue_display_id and issue_title while keeping strict redaction.
+	changesSvc := &stubChangesBoardService{
+		stubBoardService: stubBoardService{board: board},
+		page: domain.ChangesPage{
+			Events: []domain.IssueEvent{
+				{ID: 1, IssueID: &issueID, SessionID: &sessionID, EventType: "status_changed", Payload: json.RawMessage(`{"to_status":"review","secret":"HIDE"}`), CreatedAt: now},
+				{ID: 2, EventType: "project_updated", Payload: json.RawMessage(`{}`), CreatedAt: now},
+			},
+			IssueDisplayIDs: map[string]string{issueID: "ISSUE-1"},
+			IssueTitles:     map[string]string{issueID: "Active Issue Title"},
+			LatestEventID:   2,
+			NextEventID:     2,
+		},
+	}
+	changesRec := httptest.NewRecorder()
+	NewBoardHTTPHandler(changesSvc).ServeHTTP(changesRec, httptest.NewRequest(http.MethodGet, "/api/changes", nil))
+	if changesRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/changes = %d", changesRec.Code)
+	}
+	if strings.Contains(changesRec.Body.String(), "HIDE") || strings.Contains(changesRec.Body.String(), sessionID) {
+		t.Fatalf("/api/changes leaked secret or session_id: %s", changesRec.Body.String())
+	}
+	var changesResp BoardChangesResponse
+	if err := json.Unmarshal(changesRec.Body.Bytes(), &changesResp); err != nil {
+		t.Fatal(err)
+	}
+	if changesResp.Events[0].IssueDisplayID == nil || *changesResp.Events[0].IssueDisplayID != "ISSUE-1" ||
+		changesResp.Events[0].IssueTitle == nil || *changesResp.Events[0].IssueTitle != "Active Issue Title" {
+		t.Fatalf("unexpected event metadata: %+v", changesResp.Events[0])
+	}
+	if changesResp.Events[1].IssueDisplayID != nil || changesResp.Events[1].IssueTitle != nil {
+		t.Fatalf("project-level event unexpectedly had issue metadata: %+v", changesResp.Events[1])
+	}
+}
+
+func TestBoardIssueActivityEntityTypeFilterAndEnrichedSummaries(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	issueID := "01ARZ3NDEKTSV4RRFFQ69G5FA1"
+	sessionID := "01ARZ3NDEKTSV4RRFFQ69G5FS9"
+	workerLabel := "worker-1"
+	resultSummary := "implemented feature"
+	failure := domain.FailureReasonTestsFailed
+	interruption := domain.InterruptionReasonHandoff
+
+	svc := &stubHistoryBoardService{
+		stubBoardService: stubBoardService{board: boardResultFixture()},
+		activityPage: domain.IssueActivity{
+			Items: []domain.ActivityItem{
+				{
+					EntityType: domain.ActivityEntityTypeDecision,
+					EntityID:   "01ARZ3NDEKTSV4RRFFQ69G5FD1",
+					IssueID:    issueID,
+					OccurredAt: now,
+					Decision:   &domain.Decision{Title: "Adopt SQLite", Summary: "single-file WAL"},
+				},
+				{
+					EntityType: domain.ActivityEntityTypeDecision,
+					EntityID:   "01ARZ3NDEKTSV4RRFFQ69G5FD2",
+					IssueID:    issueID,
+					OccurredAt: now,
+					Decision:   &domain.Decision{Title: "Same text", Summary: "Same text"},
+				},
+				{
+					EntityType: domain.ActivityEntityTypeDecision,
+					EntityID:   "01ARZ3NDEKTSV4RRFFQ69G5FD3",
+					IssueID:    issueID,
+					OccurredAt: now,
+					Decision:   &domain.Decision{Summary: "Summary only"},
+				},
+				{
+					EntityType: domain.ActivityEntityTypeAttempt,
+					EntityID:   "01ARZ3NDEKTSV4RRFFQ69G5FA2",
+					IssueID:    issueID,
+					OccurredAt: now,
+					Attempt: &domain.WorkAttempt{
+						Kind: domain.AttemptKindWork, Status: domain.AttemptStatusCompleted,
+						SessionID: &sessionID, AgentLabel: &workerLabel, ResultSummary: &resultSummary,
+					},
+				},
+				{
+					EntityType: domain.ActivityEntityTypeAttempt,
+					EntityID:   "01ARZ3NDEKTSV4RRFFQ69G5FA3",
+					IssueID:    issueID,
+					OccurredAt: now,
+					Attempt: &domain.WorkAttempt{
+						Kind: domain.AttemptKindReview, Status: domain.AttemptStatusActive,
+						SessionID: &sessionID,
+					},
+				},
+				{
+					EntityType: domain.ActivityEntityTypeAttempt,
+					EntityID:   "01ARZ3NDEKTSV4RRFFQ69G5FA4",
+					IssueID:    issueID,
+					OccurredAt: now,
+					Attempt: &domain.WorkAttempt{
+						Kind: domain.AttemptKindWork, Status: domain.AttemptStatusFailed,
+						FailureReasonCode: &failure,
+					},
+				},
+				{
+					EntityType: domain.ActivityEntityTypeAttempt,
+					EntityID:   "01ARZ3NDEKTSV4RRFFQ69G5FA5",
+					IssueID:    issueID,
+					OccurredAt: now,
+					Attempt: &domain.WorkAttempt{
+						Kind: domain.AttemptKindWork, Status: domain.AttemptStatusInterrupted,
+						InterruptionReasonCode: &interruption,
+					},
+				},
+				{
+					EntityType: domain.ActivityEntityTypeReview,
+					EntityID:   "01ARZ3NDEKTSV4RRFFQ69G5FR1",
+					IssueID:    issueID,
+					OccurredAt: now,
+					Review: &domain.ReviewRequest{
+						Status: domain.ReviewRequestStatusOpen, TargetIssueVersion: 3,
+						Purposes: []string{"implementation"},
+					},
+				},
+				{
+					EntityType: domain.ActivityEntityTypeReview,
+					EntityID:   "01ARZ3NDEKTSV4RRFFQ69G5FR2",
+					IssueID:    issueID,
+					OccurredAt: now,
+					Review: &domain.ReviewRequest{
+						Status: domain.ReviewRequestStatusApproved, TargetIssueVersion: 2,
+					},
+				},
+			},
+		},
+	}
+	handler := NewBoardHTTPHandler(svc)
+
+	// Valid repeatable entity_type mapping to ActivityCategory.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/issues/ISSUE-1/activity?entity_type=decision&entity_type=attempt&entity_type=review&entity_type=attempt_note&entity_type=gate_evidence", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET activity with valid entity_type = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	wantTypes := []domain.ActivityCategory{
+		domain.ActivityCategoryDecisions,
+		domain.ActivityCategoryAttempts,
+		domain.ActivityCategoryReviews,
+		domain.ActivityCategoryAttemptNotes,
+		domain.ActivityCategoryGateEvidence,
+	}
+	if !reflect.DeepEqual(svc.lastActivity.Types, wantTypes) {
+		t.Fatalf("mapped Types = %#v, want %#v", svc.lastActivity.Types, wantTypes)
+	}
+	if strings.Contains(rec.Body.String(), sessionID) || strings.Contains(rec.Body.String(), "session_id") {
+		t.Fatalf("activity summary leaked session_id: %s", rec.Body.String())
+	}
+	var resp BoardIssueActivityResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	wantSummaries := []string{
+		"Adopt SQLite — single-file WAL",
+		"Same text",
+		"Summary only",
+		"work attempt (completed, worker-1): implemented feature",
+		"review attempt (active)",
+		"work attempt (failed): tests_failed",
+		"work attempt (interrupted): handoff",
+		"review open (v3, implementation)",
+		"review approved (v2)",
+	}
+	for i, want := range wantSummaries {
+		if resp.Items[i].Summary != want {
+			t.Fatalf("summary[%d] = %q, want %q", i, resp.Items[i].Summary, want)
+		}
+	}
+
+	// Reject empty, unknown, and duplicate entity_type values with 400 JSON.
+	for _, bad := range []string{
+		"/api/issues/ISSUE-1/activity?entity_type=",
+		"/api/issues/ISSUE-1/activity?entity_type=bogus",
+		"/api/issues/ISSUE-1/activity?entity_type=comments",
+		"/api/issues/ISSUE-1/activity?entity_type=comment&entity_type=comment",
+	} {
+		badRec := httptest.NewRecorder()
+		handler.ServeHTTP(badRec, httptest.NewRequest(http.MethodGet, bad, nil))
+		if badRec.Code != http.StatusBadRequest || !strings.Contains(badRec.Body.String(), `"error"`) {
+			t.Fatalf("GET %s = (%d, %s), want 400 JSON error", bad, badRec.Code, badRec.Body.String())
+		}
+	}
+}

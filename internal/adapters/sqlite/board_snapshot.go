@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -110,7 +111,7 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 			repository.afterFirstReadForTest()
 		}
 
-		projectID, err := readBoardProjectID(ctx, query)
+		projectID, projectName, err := readBoardProjectMetadata(ctx, query)
 		if err != nil {
 			return err
 		}
@@ -122,6 +123,9 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 
 		activeAttempts, err := listActiveAttemptsSnapshot(ctx, query, now, domain.MaxBoardCollectionLimit)
 		if err != nil {
+			return err
+		}
+		if err := enrichActiveAttemptCheckpointProgress(ctx, query, activeAttempts.Items); err != nil {
 			return err
 		}
 
@@ -149,8 +153,14 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 			return err
 		}
 
+		entryPointPrompts, err := loadBoardEntryPointPromptsSnapshot(ctx, query, planningGraph.EntryPoints, now)
+		if err != nil {
+			return err
+		}
+
 		result = domain.BoardResult{
 			ProjectID:          projectID,
+			ProjectName:        projectName,
 			GeneratedAt:        now,
 			StatusCounts:       statusCounts,
 			ActiveAttempts:     activeAttempts.Items,
@@ -159,6 +169,7 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 			BlockedIssues:      blockedIssues,
 			ReviewRequests:     reviewRequests,
 			ReviewStates:       reviewStates,
+			EntryPointPrompts:  entryPointPrompts,
 			PlanningGraph:      planningGraph,
 			IssueDisplayIDs:    issueDisplayIDs,
 			IssueTitles:        issueTitles,
@@ -200,7 +211,7 @@ func (repository *BoardSnapshotRepository) LoadIssueDetailSnapshot(ctx context.C
 			return err
 		}
 
-		projectID, err := readBoardProjectID(ctx, query)
+		projectID, projectName, err := readBoardProjectMetadata(ctx, query)
 		if err != nil {
 			return err
 		}
@@ -238,11 +249,18 @@ func (repository *BoardSnapshotRepository) LoadIssueDetailSnapshot(ctx context.C
 			return err
 		}
 
+		summaries, err := loadIssueDetailSummariesSnapshot(ctx, query, issue.ID, promptContext)
+		if err != nil {
+			return err
+		}
+
 		assembled, err := domain.AssembleIssueDetail(issue, graph, activity, reservationRows, hasMoreReservations, gates)
 		if err != nil {
 			return err
 		}
+		domain.ApplyIssueDetailSummaries(&assembled, summaries)
 		assembled.ProjectID = projectID
+		assembled.ProjectName = projectName
 		assembled.PromptContext = promptContext
 		detail = assembled
 		return nil
@@ -251,6 +269,157 @@ func (repository *BoardSnapshotRepository) LoadIssueDetailSnapshot(ctx context.C
 		return domain.IssueDetail{}, err
 	}
 	return detail, nil
+}
+
+func enrichActiveAttemptCheckpointProgress(ctx context.Context, query Queryer, activeAttempts []domain.ActiveAttemptSummary) error {
+	if len(activeAttempts) == 0 {
+		return nil
+	}
+	uniqueAttemptIDs := make([]string, 0, len(activeAttempts))
+	seen := make(map[string]struct{}, len(activeAttempts))
+	for _, attempt := range activeAttempts {
+		if _, exists := seen[attempt.AttemptID]; exists {
+			continue
+		}
+		seen[attempt.AttemptID] = struct{}{}
+		uniqueAttemptIDs = append(uniqueAttemptIDs, attempt.AttemptID)
+	}
+	type progress struct {
+		count int
+		last  *time.Time
+	}
+	byAttempt := make(map[string]progress, len(uniqueAttemptIDs))
+	if err := forEachSQLiteChunk(uniqueAttemptIDs, func(chunk []string) error {
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := query.QueryContext(ctx, `SELECT attempt_id, COUNT(*), MAX(created_at)
+			FROM attempt_notes
+			WHERE attempt_id IN (`+graphPlaceholders(len(chunk))+`)
+			GROUP BY attempt_id`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				attemptID string
+				count     int
+				lastText  sql.NullString
+			)
+			if err := rows.Scan(&attemptID, &count, &lastText); err != nil {
+				return err
+			}
+			var last *time.Time
+			if lastText.Valid && strings.TrimSpace(lastText.String) != "" {
+				parsed, err := parseStorageTime(lastText.String)
+				if err != nil {
+					return wrapProjectionCorrupt(err, "stored attempt note timestamp is invalid")
+				}
+				utc := parsed.UTC()
+				last = &utc
+			}
+			byAttempt[attemptID] = progress{count: count, last: last}
+		}
+		return rows.Err()
+	}); err != nil {
+		return err
+	}
+	for i := range activeAttempts {
+		entry, ok := byAttempt[activeAttempts[i].AttemptID]
+		if !ok {
+			continue
+		}
+		activeAttempts[i].CheckpointCount = entry.count
+		if entry.last != nil {
+			utc := entry.last.UTC()
+			activeAttempts[i].LastCheckpointAt = &utc
+		}
+	}
+	return nil
+}
+
+func loadIssueDetailSummariesSnapshot(ctx context.Context, query Queryer, issueID string, promptContext *domain.IssuePromptContext) (domain.IssueDetailSummaries, error) {
+	var summaries domain.IssueDetailSummaries
+	attempt, err := scanActivityAttempt(query.QueryRowContext(ctx, `SELECT id, issue_id, session_id, agent_label, kind, status,
+			issue_version_at_start, context_event_id_at_start, lease_expires_at,
+			started_at, last_heartbeat_at, finished_at, result_summary, next_steps_json,
+			verification_json, failure_reason_code, interruption_reason_code, reason_details
+		FROM work_attempts
+		WHERE issue_id = ?
+		ORDER BY started_at DESC, id DESC
+		LIMIT 1`, issueID))
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return domain.IssueDetailSummaries{}, err
+		}
+	} else {
+		summaries.LatestAttempt = &attempt
+	}
+
+	if promptContext != nil && promptContext.Review != nil {
+		rev := promptContext.Review.Request
+		rev.ArtifactIDs = slices.Clone(rev.ArtifactIDs)
+		rev.Purposes = slices.Clone(rev.Purposes)
+		rev.SupersedesID = copyOptionalString(rev.SupersedesID)
+		rev.ActiveAttemptID = copyOptionalString(rev.ActiveAttemptID)
+		if rev.ResolvedAt != nil {
+			t := rev.ResolvedAt.UTC()
+			rev.ResolvedAt = &t
+		}
+		summaries.OpenReview = &rev
+		summaries.OpenReviewState = &domain.BoardReviewState{
+			TargetFreshness: promptContext.Review.TargetFreshness,
+			ReviewClaimable: promptContext.Review.ReviewClaimable,
+		}
+	}
+
+	rows, err := query.QueryContext(ctx, `SELECT id, issue_id, title, summary, content, status, supersedes_id, created_by_session_id, created_at
+		FROM decisions
+		WHERE issue_id = ? AND status = 'active'
+		ORDER BY created_at DESC, id DESC
+		LIMIT 20`, issueID)
+	if err != nil {
+		return domain.IssueDetailSummaries{}, err
+	}
+	decisions := make([]domain.Decision, 0)
+	for rows.Next() {
+		decision, err := scanActivityDecision(rows)
+		if err != nil {
+			rows.Close()
+			return domain.IssueDetailSummaries{}, err
+		}
+		decisions = append(decisions, decision)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return domain.IssueDetailSummaries{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return domain.IssueDetailSummaries{}, err
+	}
+	summaries.Decisions = decisions
+
+	if len(decisions) > 0 {
+		latest := domain.CloneDecision(decisions[0])
+		summaries.LatestDecision = &latest
+	} else {
+		latest, err := scanActivityDecision(query.QueryRowContext(ctx, `SELECT id, issue_id, title, summary, content, status, supersedes_id, created_by_session_id, created_at
+			FROM decisions
+			WHERE issue_id = ?
+			ORDER BY created_at DESC, id DESC
+			LIMIT 1`, issueID))
+		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return domain.IssueDetailSummaries{}, err
+			}
+		} else {
+			summaries.LatestDecision = &latest
+		}
+	}
+
+	return summaries, nil
 }
 
 func loadBoardBlockedIssues(ctx context.Context, query Queryer, now time.Time) ([]domain.IssueProjection, bool, error) {

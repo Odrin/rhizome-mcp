@@ -12,19 +12,27 @@ import (
 	"rhizome-mcp/internal/ids"
 )
 
-// readBoardProjectID reads the canonical project ULID from projects using
-// readProjectRow. It returns an empty string when the project table has no
-// row so minimal test fixtures without project initialization continue to
-// load, while propagating CodeStorageCorrupt and all other storage errors.
-func readBoardProjectID(ctx context.Context, query Queryer) (string, error) {
+// readBoardProjectMetadata reads the canonical project ULID and optional
+// display name from projects using readProjectRow. It returns ("", nil, nil)
+// when the project table has no row so minimal test fixtures without project
+// initialization continue to load, while propagating CodeStorageCorrupt and
+// all other storage errors.
+func readBoardProjectMetadata(ctx context.Context, query Queryer) (string, *string, error) {
 	project, err := readProjectRow(ctx, query)
 	if err != nil {
 		if errors.Is(err, &domain.Error{Code: domain.CodeProjectNotInitialized}) {
-			return "", nil
+			return "", nil, nil
 		}
-		return "", err
+		return "", nil, err
 	}
-	return project.ID, nil
+	return project.ID, copyOptionalString(project.Name), nil
+}
+
+// readBoardProjectID reads the canonical project ULID from projects using
+// readBoardProjectMetadata.
+func readBoardProjectID(ctx context.Context, query Queryer) (string, error) {
+	projectID, _, err := readBoardProjectMetadata(ctx, query)
+	return projectID, err
 }
 
 const issueReviewClaimableJoinedSQL = `(CASE
@@ -264,4 +272,295 @@ func loadIssueResumeAttemptID(ctx context.Context, query Queryer, issueID string
 		return nil, nil
 	}
 	return &attemptID, nil
+}
+
+type entryPointIssueRow struct {
+	id              string
+	displayID       string
+	issueType       domain.Type
+	status          domain.Status
+	title           string
+	archived        bool
+	isBlocked       bool
+	isClaimable     bool
+	activeAttemptID *string
+}
+
+// loadBoardEntryPointPromptsSnapshot loads safe, server-computed prompt
+// eligibility for planningGraph.EntryPoints in the caller's single read
+// snapshot using a constant number of batched queries (zero N+1 reads). It
+// never reads checkpoint bodies, lease tokens, or token hashes.
+func loadBoardEntryPointPromptsSnapshot(ctx context.Context, query Queryer, entryPointIDs []string, now time.Time) ([]domain.BoardEntryPointPrompt, error) {
+	if len(entryPointIDs) == 0 {
+		return []domain.BoardEntryPointPrompt{}, nil
+	}
+
+	uniqueIDs := make([]string, 0, len(entryPointIDs))
+	seen := make(map[string]struct{}, len(entryPointIDs))
+	for _, issueID := range entryPointIDs {
+		if _, exists := seen[issueID]; exists {
+			continue
+		}
+		seen[issueID] = struct{}{}
+		uniqueIDs = append(uniqueIDs, issueID)
+	}
+
+	nowText := formatStorageTime(now.UTC())
+	issueRows := make(map[string]entryPointIssueRow, len(uniqueIDs))
+	unarchivedIDs := make([]string, 0, len(uniqueIDs))
+	resumeCandidateIDs := make([]string, 0, len(uniqueIDs))
+
+	if err := forEachSQLiteChunk(uniqueIDs, func(chunk []string) error {
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, nowText)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := query.QueryContext(ctx, `SELECT
+				issues.id, issues.sequence_no, issues.type, issues.status, issues.title, issues.archived_at,
+				`+issueBlockedJoinedSQL+`, `+issueClaimableJoinedSQL+`, active_attempt.id
+			FROM issues
+			LEFT JOIN work_attempts AS active_attempt
+				ON active_attempt.issue_id = issues.id
+				AND active_attempt.status = 'active'
+				AND active_attempt.lease_expires_at > ?
+			WHERE issues.id IN (`+graphPlaceholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				id, typeText, statusText, title string
+				sequenceNo                      int64
+				archivedAt, activeAttemptID     sql.NullString
+				isBlocked, isClaimable          bool
+			)
+			if err := rows.Scan(&id, &sequenceNo, &typeText, &statusText, &title, &archivedAt, &isBlocked, &isClaimable, &activeAttemptID); err != nil {
+				return corruptIssueProjection(err)
+			}
+			issueType, err := domain.ParseType(typeText)
+			if err != nil {
+				return corruptIssueProjection(err)
+			}
+			issueStatus, err := domain.ParseStatus(statusText)
+			if err != nil {
+				return corruptIssueProjection(err)
+			}
+			identifier, err := domain.ParseIssueIdentifier(fmt.Sprintf("ISSUE-%d", sequenceNo))
+			if err != nil {
+				return corruptIssueProjection(err)
+			}
+			row := entryPointIssueRow{
+				id:              id,
+				displayID:       identifier.Value,
+				issueType:       issueType,
+				status:          issueStatus,
+				title:           title,
+				archived:        archivedAt.Valid,
+				isBlocked:       isBlocked,
+				isClaimable:     isClaimable,
+				activeAttemptID: nullableStringPointer(activeAttemptID),
+			}
+			issueRows[id] = row
+			if !row.archived {
+				unarchivedIDs = append(unarchivedIDs, id)
+			}
+			if row.isClaimable && !row.isBlocked && row.status == domain.StatusReady && row.activeAttemptID == nil {
+				resumeCandidateIDs = append(resumeCandidateIDs, id)
+			}
+		}
+		return rows.Err()
+	}); err != nil {
+		return nil, err
+	}
+
+	reviewsByIssue := make(map[string]*domain.IssuePromptReview)
+	if len(unarchivedIDs) > 0 {
+		openReviews := make([]domain.ReviewRequest, 0)
+		if err := forEachSQLiteChunk(unarchivedIDs, func(chunk []string) error {
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			rows, err := query.QueryContext(ctx, `WITH ranked_reviews AS (
+					SELECT `+reviewRequestColumnsQualified+`,
+						ROW_NUMBER() OVER (
+							PARTITION BY review_requests.issue_id
+							ORDER BY review_requests.created_at DESC, review_requests.id DESC
+						) AS rn
+					FROM review_requests
+					JOIN issues ON issues.id = review_requests.issue_id
+					WHERE review_requests.status = 'open'
+						AND issues.archived_at IS NULL
+						AND review_requests.issue_id IN (`+graphPlaceholders(len(chunk))+`)
+				)
+				SELECT id, target_id, issue_id, target_issue_version, target_event_id,
+					artifact_ids_json, purposes_json, status, supersedes_id,
+					active_attempt_id, version, created_at, resolved_at
+				FROM ranked_reviews
+				WHERE rn = 1`, args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				review, err := scanReviewRequestRow(rows)
+				if err != nil {
+					return err
+				}
+				openReviews = append(openReviews, review)
+			}
+			return rows.Err()
+		}); err != nil {
+			return nil, err
+		}
+
+		if len(openReviews) > 0 {
+			reviewStates, err := evaluateBoardReviewRequests(ctx, query, openReviews, now)
+			if err != nil {
+				return nil, err
+			}
+			for _, review := range openReviews {
+				row, ok := issueRows[review.IssueID]
+				if !ok {
+					return nil, domain.NewError(domain.CodeStorageCorrupt, "review request issue mismatch", false)
+				}
+				state := reviewStates[review.ID]
+				freshness := state.TargetFreshness
+				if !freshness.Valid() {
+					freshness = domain.ReviewTargetFreshnessUnknown
+				}
+				claimable := review.Status == domain.ReviewRequestStatusOpen &&
+					freshness == domain.ReviewTargetFreshnessFresh &&
+					row.isClaimable &&
+					row.status == domain.StatusReview
+				reviewsByIssue[review.IssueID] = &domain.IssuePromptReview{
+					Request:         review,
+					IssueDisplayID:  row.displayID,
+					IssueTitle:      row.title,
+					TargetFreshness: freshness,
+					ReviewClaimable: claimable,
+				}
+			}
+		}
+	}
+
+	interruptedAttemptByIssue := make(map[string]string)
+	hasCheckpoint := make(map[string]bool)
+	if len(resumeCandidateIDs) > 0 {
+		interruptedAttemptIDs := make([]string, 0)
+		if err := forEachSQLiteChunk(resumeCandidateIDs, func(chunk []string) error {
+			args := make([]any, 0, len(chunk)+1)
+			for _, id := range chunk {
+				args = append(args, id)
+			}
+			args = append(args, nowText)
+			rows, err := query.QueryContext(ctx, `WITH ranked_attempts AS (
+					SELECT issue_id, id, kind, status,
+						ROW_NUMBER() OVER (
+							PARTITION BY issue_id
+							ORDER BY
+								CASE WHEN status = 'active' THEN lease_expires_at ELSE finished_at END DESC,
+								id ASC
+						) AS rn
+					FROM work_attempts
+					WHERE issue_id IN (`+graphPlaceholders(len(chunk))+`)
+						AND (
+							status IN ('completed', 'failed', 'interrupted', 'expired', 'cancelled')
+							OR (status = 'active' AND lease_expires_at <= ?)
+						)
+				)
+				SELECT issue_id, id, kind, status
+				FROM ranked_attempts
+				WHERE rn = 1`, args...)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var issueID, attemptID, kind, status string
+				if err := rows.Scan(&issueID, &attemptID, &kind, &status); err != nil {
+					return err
+				}
+				if kind != string(domain.AttemptKindWork) || status != string(domain.AttemptStatusInterrupted) {
+					continue
+				}
+				if _, err := ids.ParseStrict(attemptID); err != nil {
+					return domain.NewError(domain.CodeStorageCorrupt, "stored attempt projection is invalid", false)
+				}
+				interruptedAttemptByIssue[issueID] = attemptID
+				interruptedAttemptIDs = append(interruptedAttemptIDs, attemptID)
+			}
+			return rows.Err()
+		}); err != nil {
+			return nil, err
+		}
+
+		if len(interruptedAttemptIDs) > 0 {
+			if err := forEachSQLiteChunk(interruptedAttemptIDs, func(chunk []string) error {
+				args := make([]any, len(chunk))
+				for i, id := range chunk {
+					args[i] = id
+				}
+				rows, err := query.QueryContext(ctx, `SELECT DISTINCT attempt_id
+					FROM attempt_notes
+					WHERE kind = 'checkpoint' AND attempt_id IN (`+graphPlaceholders(len(chunk))+`)`, args...)
+				if err != nil {
+					return err
+				}
+				defer rows.Close()
+				for rows.Next() {
+					var attemptID string
+					if err := rows.Scan(&attemptID); err != nil {
+						return err
+					}
+					hasCheckpoint[attemptID] = true
+				}
+				return rows.Err()
+			}); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	prompts := make([]domain.BoardEntryPointPrompt, 0, len(entryPointIDs))
+	for _, issueID := range entryPointIDs {
+		row, ok := issueRows[issueID]
+		if !ok {
+			continue
+		}
+		var resumeAttemptID *string
+		if attemptID, ok := interruptedAttemptByIssue[issueID]; ok && hasCheckpoint[attemptID] {
+			copied := attemptID
+			resumeAttemptID = &copied
+		}
+		var review *domain.IssuePromptReview
+		if src := reviewsByIssue[issueID]; src != nil {
+			cloned := *src
+			if src.Request.ArtifactIDs != nil {
+				cloned.Request.ArtifactIDs = append([]string(nil), src.Request.ArtifactIDs...)
+			}
+			if src.Request.Purposes != nil {
+				cloned.Request.Purposes = append([]string(nil), src.Request.Purposes...)
+			}
+			cloned.Request.SupersedesID = copyOptionalString(src.Request.SupersedesID)
+			cloned.Request.ActiveAttemptID = copyOptionalString(src.Request.ActiveAttemptID)
+			if src.Request.ResolvedAt != nil {
+				t := src.Request.ResolvedAt.UTC()
+				cloned.Request.ResolvedAt = &t
+			}
+			review = &cloned
+		}
+		prompts = append(prompts, domain.BoardEntryPointPrompt{
+			IssueID:         row.id,
+			DisplayID:       row.displayID,
+			IssueType:       row.issueType,
+			IsClaimable:     row.isClaimable,
+			IsBlocked:       row.isBlocked,
+			ResumeAttemptID: resumeAttemptID,
+			Review:          review,
+		})
+	}
+	return prompts, nil
 }

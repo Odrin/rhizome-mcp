@@ -582,3 +582,71 @@ func TestSearchOwnerMetadataPreservesStaleIndexedID(t *testing.T) {
 		}
 	}
 }
+
+func TestGetChangesResolvesDoneCancelledAndArchivedIssueMetadata(t *testing.T) {
+	service, db, now := openIssueService(t)
+	ctx := context.Background()
+
+	doneIssue, err := service.CreateIssue(ctx, domain.CreateIssueInput{
+		Type: domain.TypeTask, Title: "Completed Task", Status: domain.StatusDone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelledIssue, err := service.CreateIssue(ctx, domain.CreateIssueInput{
+		Type: domain.TypeBug, Title: "Cancelled Bug", Status: domain.StatusCancelled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archivedIssue, err := service.CreateIssue(ctx, domain.CreateIssueInput{
+		Type: domain.TypeTask, Title: "Archived Task", Status: domain.StatusDone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.ArchiveIssue(ctx, domain.ArchiveIssueInput{
+		IssueID: archivedIssue.ID, ExpectedVersion: archivedIssue.Issue.Version,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(ctx context.Context, tx sqlite.Executor) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO issue_events(issue_id, event_type, session_id, attempt_id, payload, created_at)
+			VALUES (NULL, 'project_updated', NULL, NULL, '{}', ?)`, sqlite.FormatStorageTime(now))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	repo, err := sqlite.NewSearchRepository(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := repo.GetChanges(ctx, ports.GetChangesCommand{
+		Input: domain.GetChangesInput{SinceEventID: 0, Limit: 50},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []domain.Issue{doneIssue.Issue, cancelledIssue.Issue, archivedIssue.Issue} {
+		if got := page.IssueDisplayIDs[want.ID]; got != want.DisplayID {
+			t.Fatalf("IssueDisplayIDs[%s] = %q, want %q", want.ID, got, want.DisplayID)
+		}
+		if got := page.IssueTitles[want.ID]; got != want.Title {
+			t.Fatalf("IssueTitles[%s] = %q, want %q", want.ID, got, want.Title)
+		}
+	}
+	encoded, err := json.Marshal(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "IssueDisplayIDs") || strings.Contains(string(encoded), "IssueTitles") {
+		t.Fatalf("ChangesPage leaked internal metadata maps: %s", encoded)
+	}
+	cloned := domain.CloneChangesPage(page)
+	cloned.IssueDisplayIDs[doneIssue.ID] = "MUTATED"
+	cloned.IssueTitles[doneIssue.ID] = "MUTATED"
+	if page.IssueDisplayIDs[doneIssue.ID] != doneIssue.DisplayID || page.IssueTitles[doneIssue.ID] != doneIssue.Issue.Title {
+		t.Fatal("CloneChangesPage aliased metadata maps")
+	}
+}

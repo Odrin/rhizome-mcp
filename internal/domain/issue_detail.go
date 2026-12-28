@@ -31,6 +31,7 @@ type IssuePromptContext struct {
 // must never reach that response.
 type IssueDetail struct {
 	ProjectID           string              `json:"-"`
+	ProjectName         *string             `json:"-"`
 	PromptContext       *IssuePromptContext `json:"-"`
 	Issue               Issue
 	RootIssueProjection *IssueProjection
@@ -39,7 +40,9 @@ type IssueDetail struct {
 	Activity            IssueActivity
 	LatestAttempt       *WorkAttempt
 	OpenReview          *ReviewRequest
+	OpenReviewState     *BoardReviewState `json:"OpenReviewState,omitempty"`
 	LatestDecision      *Decision
+	Decisions           []Decision
 	Reservations        []ReservationSummary
 	HasMoreReservations bool
 	// Gates is the issue's compact workflow-gate summary -- the same
@@ -48,6 +51,35 @@ type IssueDetail struct {
 	// AC2). Always populated; a project with no matching policies reports
 	// requirement_count 0 and an empty unmet list.
 	Gates WorkContextGateSummary
+}
+
+// IssueDetailSummaries carries authoritative issue-detail summary fields
+// loaded directly from durable tables rather than inferred from the bounded
+// activity page.
+type IssueDetailSummaries struct {
+	LatestAttempt   *WorkAttempt
+	OpenReview      *ReviewRequest
+	OpenReviewState *BoardReviewState
+	LatestDecision  *Decision
+	Decisions       []Decision
+}
+
+// ApplyIssueDetailSummaries overwrites IssueDetail's summary fields with
+// authoritative values, normalizing a nil Decisions slice to a non-nil empty
+// slice.
+func ApplyIssueDetailSummaries(detail *IssueDetail, summaries IssueDetailSummaries) {
+	if detail == nil {
+		return
+	}
+	detail.LatestAttempt = summaries.LatestAttempt
+	detail.OpenReview = summaries.OpenReview
+	detail.OpenReviewState = summaries.OpenReviewState
+	detail.LatestDecision = summaries.LatestDecision
+	if summaries.Decisions == nil {
+		detail.Decisions = []Decision{}
+	} else {
+		detail.Decisions = summaries.Decisions
+	}
 }
 
 // AssembleIssueDetail derives RootIssueProjection, latest activity highlights,
@@ -111,6 +143,7 @@ func AssembleIssueDetail(issue Issue, graph GraphResult, activity IssueActivity,
 		LatestAttempt:       latestAttempt,
 		OpenReview:          openReview,
 		LatestDecision:      latestDecision,
+		Decisions:           []Decision{},
 		Reservations:        SummarizeReservations(reservations),
 		HasMoreReservations: hasMoreReservations,
 		Gates:               gates,
