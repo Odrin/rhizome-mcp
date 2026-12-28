@@ -300,3 +300,93 @@ test("boolean spelling and multi-value priority/type deep links survive sort and
     await fixture.close();
   }
 });
+
+test("issues live-update banner preserves draft, focus, and loaded pages until Refresh and ignores initial 304", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "101");
+  const app = page.locator("#board-app");
+  try {
+    await page.goto(`${fixture.url}/#issues?effective_status=ready`);
+    await expect(app.locator(".connection")).toHaveText("Live");
+    await expect(app.locator("[data-registry-list] .registry-row")).toHaveCount(50);
+    // Initial SSE 304 handshake must NOT show a false live-update banner.
+    await expect(app.locator("[data-live-updates-banner]")).toHaveCount(0);
+
+    // Load a second page so we verify loaded pages survive until Refresh.
+    await app.getByRole("button", { name: "Load more" }).click();
+    await expect(app.locator("[data-registry-list] .registry-row")).toHaveCount(100);
+
+    const labelsInput = app.getByLabel("Labels");
+    await labelsInput.focus();
+    await labelsInput.fill("draft-filter");
+
+    await fixture.call("update_issue", {
+      issue_id: "ISSUE-1",
+      expected_version: 1,
+      changes: { title: "Updated while browsing issues" },
+    });
+
+    const banner = app.locator("[data-live-updates-banner]");
+    await expect(banner).toBeVisible({ timeout: 10_000 });
+    await expect(banner).toContainText("New project updates available");
+    await expect(labelsInput).toHaveValue("draft-filter");
+    await expect(labelsInput).toBeFocused();
+    await expect(app.locator("[data-registry-list] .registry-row")).toHaveCount(100);
+
+    await banner.getByRole("button", { name: "Refresh" }).click();
+    await expect(banner).toHaveCount(0);
+    await expect(app.locator("[data-registry-list] .registry-row")).toHaveCount(50);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("issues and graph issue navigation preserve exact return context across reloads", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "empty");
+  const app = page.locator("#board-app");
+  try {
+    await fixture.plan(
+      [
+        { ref: "t1", type: "task", title: "Ready graph source", status: "ready", priority: "high" },
+        { ref: "t2", type: "task", title: "Done filtered item", status: "done", priority: "medium" },
+      ],
+      [],
+    );
+
+    // From /#issues?effective_status=done -> /issues/ISSUE-2 -> Back to issues restores exact URL (even after reload).
+    await page.goto(`${fixture.url}/#issues?effective_status=done`);
+    await expect(app.locator("[data-registry-list] .registry-row")).toHaveCount(1);
+    await app.locator("[data-registry-list]").getByRole("link", { name: "ISSUE-2" }).click();
+    await expect(page).toHaveURL(`${fixture.url}/issues/ISSUE-2`);
+    const backIssues = app.getByRole("link", { name: "← Back to issues" });
+    await expect(backIssues).toHaveAttribute("href", "/#issues?effective_status=done");
+    await page.reload();
+    await expect(app.getByRole("link", { name: "← Back to issues" })).toHaveAttribute(
+      "href",
+      "/#issues?effective_status=done",
+    );
+    await app.getByRole("link", { name: "← Back to issues" }).click();
+    await expect(page).toHaveURL(/\/#issues\?effective_status=done$/);
+
+    // From /#graph?focus=ISSUE-1 -> /issues/ISSUE-1 -> Back to graph restores exact focus URL.
+    await page.goto(`${fixture.url}/#graph?focus=ISSUE-1`);
+    await expect(app.locator("[data-graph-focus-summary]")).toContainText("ISSUE-1");
+    await app
+      .locator("[data-graph-focus-summary]")
+      .getByRole("link", { name: "ISSUE-1" })
+      .click();
+    await expect(page).toHaveURL(`${fixture.url}/issues/ISSUE-1`);
+    const backGraph = app.getByRole("link", { name: "← Back to graph" });
+    await expect(backGraph).toHaveAttribute("href", "/#graph?focus=ISSUE-1");
+    await backGraph.click();
+    await expect(page).toHaveURL(/\/#graph\?focus=ISSUE-1$/);
+    await expect(app.locator("[data-graph-focus-summary]")).toContainText("ISSUE-1");
+  } finally {
+    await fixture.close();
+  }
+});

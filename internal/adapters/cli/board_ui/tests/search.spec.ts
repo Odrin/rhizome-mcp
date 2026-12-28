@@ -378,3 +378,49 @@ test("archived switch responds to keyboard and clearing resets results", async (
     expect(requests).toHaveLength(1);
   } finally { await fixture.close(); }
 });
+
+test("search live-update banner ignores initial ready, preserves draft typing and focus, and refreshes committed query", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "seeded");
+  const app = page.locator("#board-app");
+  const searchQueries: string[] = [];
+  page.on("request", (req) => {
+    const url = new URL(req.url());
+    if (url.pathname === "/api/search") {
+      searchQueries.push(url.searchParams.get("q") ?? "");
+    }
+  });
+  try {
+    await page.goto(`${fixture.url}/search?q=payment`);
+    await expect(app.locator(".connection")).toHaveText("Live");
+    await expect(app.locator("[data-board-search-results] li")).toHaveCount(2);
+    // Initial SSE ready handshake must NOT show a false live-update banner.
+    await expect(app.locator("[data-live-updates-banner]")).toHaveCount(0);
+
+    const input = app.getByLabel("Search query");
+    await input.focus();
+    await input.fill("unsubmitted draft");
+
+    await fixture.call("update_issue", {
+      issue_id: "ISSUE-6",
+      expected_version: 1,
+      changes: { title: "Updated during active search" },
+    });
+
+    const banner = app.locator("[data-live-updates-banner]");
+    await expect(banner).toBeVisible({ timeout: 10_000 });
+    await expect(banner).toContainText("New project updates available");
+    await expect(input).toHaveValue("unsubmitted draft");
+    await expect(input).toBeFocused();
+    await expect(app.locator("[data-board-search-results] li")).toHaveCount(2);
+
+    await banner.getByRole("button", { name: "Refresh" }).click();
+    await expect(banner).toHaveCount(0);
+    await expect.poll(() => searchQueries.length).toBe(1);
+    expect(searchQueries[0]).toBe("payment");
+  } finally {
+    await fixture.close();
+  }
+});

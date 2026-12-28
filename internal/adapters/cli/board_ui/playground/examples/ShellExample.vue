@@ -10,6 +10,8 @@ const fixture = shellFixture(props.variant);
   <BoardShell
     :page="fixture.page"
     :initial-hash="variant === 'graph' ? '#graph' : ''"
+    :project-id="fixture.projectId"
+    :changes-enabled="false"
     connection="connecting"
     ><div class="board-columns">
       <SectionPanel :title="fixture.title" :count="0"

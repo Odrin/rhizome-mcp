@@ -158,11 +158,15 @@ test("examples show their prescribed states and active navigation", async ({
     await expect(
       page.getByRole("link", { name: link, exact: true }),
     ).toHaveAttribute("aria-current", "page");
+    await expect(page.locator("[data-saved-views-toggle]")).toBeVisible();
+    await expect(page.locator("[data-changes-toggle]")).toBeVisible();
   }
   await page.goto("/playground/?example=shell&variant=issue");
   await expect(
     page.locator('nav[aria-label="Main navigation"] a[aria-current="page"]'),
   ).toHaveCount(0);
+  await expect(page.locator("[data-saved-views-toggle]")).toBeVisible();
+  await expect(page.locator("[data-changes-toggle]")).toBeVisible();
   await page.getByRole("link", { name: "Overview", exact: true }).focus();
   expect(
     await page

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import type { BoardDTO } from "../api/decoders";
+import { saveBoardReturnContext } from "../api/issue";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
 import { normalizeBoardGraph } from "../graph/layout";
 import { computeBlockerImpact } from "../graph/impact";
@@ -110,11 +111,39 @@ function formatUTC(value: string | Date): string {
 const lastSyncUTC = computed(() =>
   props.lastSuccess ? formatUTC(props.lastSuccess) : null,
 );
+
+function onGraphPageClick(event: MouseEvent): void {
+  if (
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return;
+  }
+  const anchor = (event.target as Element | null)?.closest?.(
+    'a[href^="/issues/"]',
+  ) as HTMLAnchorElement | null;
+  if (!anchor) return;
+  const hrefRaw = anchor.getAttribute("href")?.slice("/issues/".length) ?? "";
+  const hrefId = decodeURIComponent(hrefRaw.split(/[?#]/)[0] ?? "");
+  const ids = [hrefId];
+  const resolved = resolveGraphNode(normalized.value, hrefId);
+  if (resolved) {
+    ids.push(resolved.id, resolved.displayId);
+  }
+  saveBoardReturnContext(
+    ids,
+    `${window.location.pathname}${window.location.search}${window.location.hash}`,
+  );
+}
 </script>
 
 <template>
   <div
     class="graph-page"
+    @click="onGraphPageClick"
     @keydown.escape="if (activeFocusQuery) clearFocus();"
   >
     <header class="graph-header">

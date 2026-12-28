@@ -6,27 +6,43 @@ import ChangesFeed from "./ChangesFeed.vue";
 import SavedViews from "./SavedViews.vue";
 import { isIssuesHash } from "../api/issues";
 import { isGraphHash } from "../graph/focus";
-const props = defineProps<{
-  page: "board" | "search" | "issue";
-  connection?: "connecting" | "live" | "polling" | "stale";
-  lastSuccess?: string;
-  initialHash?: string;
-  projectId?: string;
-  boardRevision?: string;
-  issueDisplayById?: ReadonlyMap<string, string>;
-}>();
+import { useChangesSummary } from "../composables/useChangesSummary";
+const props = withDefaults(
+  defineProps<{
+    page: "board" | "search" | "issue";
+    connection?: "connecting" | "live" | "polling" | "stale";
+    lastSuccess?: string;
+    initialHash?: string;
+    projectId?: string;
+    boardRevision?: string;
+    issueDisplayById?: ReadonlyMap<string, string>;
+    changesEnabled?: boolean;
+  }>(),
+  {
+    changesEnabled: true,
+  },
+);
+const showProjectTools = computed(() => Boolean(props.projectId?.trim()));
 const changesOpen = ref(false);
 const changesMounted = ref(false);
 const savedViewsOpen = ref(false);
-const unreadChanges = ref(0);
+const changesSummary = useChangesSummary({
+  projectId: () => props.projectId,
+  boardRevision: () => props.boardRevision ?? "",
+  enabled: () => showProjectTools.value && props.changesEnabled !== false,
+  suspended: () => changesOpen.value,
+});
 function toggleChanges() {
   changesOpen.value = !changesOpen.value;
-  if (changesOpen.value) {
+  if (changesOpen.value && props.changesEnabled !== false) {
     changesMounted.value = true;
   }
 }
 function toggleSavedViews() {
   savedViewsOpen.value = !savedViewsOpen.value;
+}
+function handleUnreadState(payload: { count: number; hasMore: boolean }) {
+  changesSummary.syncFromFeed(payload.count, payload.hasMore);
 }
 const hash = ref(props.initialHash ?? location.hash);
 const sync = () => {
@@ -114,7 +130,7 @@ const active = computed(() =>
         </nav>
         <div class="board-actions">
           <button
-            v-if="page === 'board' || page === 'search'"
+            v-if="showProjectTools"
             type="button"
             class="changes-toggle-btn"
             :aria-expanded="savedViewsOpen"
@@ -124,7 +140,7 @@ const active = computed(() =>
             Views
           </button>
           <button
-            v-if="page === 'board'"
+            v-if="showProjectTools"
             type="button"
             class="changes-toggle-btn"
             :aria-expanded="changesOpen"
@@ -132,10 +148,10 @@ const active = computed(() =>
             @click="toggleChanges"
           >
             Changes<span
-              v-if="unreadChanges > 0"
+              v-if="changesSummary.unreadCount.value > 0"
               class="changes-toggle-badge"
               data-changes-badge
-              >{{ unreadChanges }}</span
+              >{{ changesSummary.badgeLabel.value }}</span
             >
           </button>
           <slot name="actions" /><ConnectionStatus
@@ -148,17 +164,18 @@ const active = computed(() =>
     </header>
     <div class="board-wrap board-content">
       <SavedViews
-        v-if="(page === 'board' || page === 'search') && savedViewsOpen"
+        v-if="showProjectTools && savedViewsOpen"
         :project-id="projectId"
         @close="savedViewsOpen = false"
       />
       <ChangesFeed
-        v-if="page === 'board' && changesMounted"
+        v-if="showProjectTools && changesEnabled !== false && changesMounted"
         v-show="changesOpen"
         :project-id="projectId"
         :board-revision="boardRevision"
         :issue-display-by-id="issueDisplayById"
-        @unread-count="unreadChanges = $event"
+        :initial-first-visit="changesSummary.anchoredFirstVisit.value"
+        @unread-state="handleUnreadState"
         @close="changesOpen = false"
       />
       <slot :active="active" />
@@ -170,6 +187,15 @@ const active = computed(() =>
 </template>
 
 <style scoped>
+.board-actions {
+  max-width: 100%;
+  min-width: 0;
+}
+@media (max-width: 720px) {
+  .board-actions {
+    gap: var(--s2);
+  }
+}
 .changes-toggle-btn {
   display: inline-flex;
   align-items: center;

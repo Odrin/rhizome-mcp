@@ -397,8 +397,146 @@ export function normalizeIssueDetail(dto: IssueDTO): NormalizedIssueDetail {
   };
 }
 
-const SEARCH_RETURN_KEY = "rhizome.board.searchReturn";
-const SEARCH_RETURN_TTL_MS = 60_000;
+export const RETURN_CONTEXT_KEY = "rhizome.board.returnContext.v1";
+
+export interface BoardReturnContext {
+  targetIds: string[];
+  label: string;
+  path: string;
+}
+
+export function normalizeSafeBoardPath(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (
+    /[\u0000-\u001f\u007f\\]/.test(trimmed) ||
+    trimmed.startsWith("//") ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  ) {
+    return null;
+  }
+  if (!trimmed.startsWith("/") || trimmed.includes("..")) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed, "http://rhizome.local");
+  } catch {
+    return null;
+  }
+  if (parsed.origin !== "http://rhizome.local") {
+    return null;
+  }
+  const { pathname, search, hash } = parsed;
+  if (pathname === "/search") {
+    if (hash) return null;
+    return `/search${search}`;
+  }
+  if (pathname === "/") {
+    if (search) return null;
+    if (!hash || hash === "#") return "/";
+    if (/^#issues(?:\?.*)?$/i.test(hash)) {
+      const qIdx = hash.indexOf("?");
+      if (qIdx < 0) return "/#issues";
+      const rawQuery = hash.slice(qIdx + 1);
+      return rawQuery ? `/#issues?${rawQuery}` : "/#issues";
+    }
+    if (/^#graph(?:\?.*)?$/i.test(hash)) {
+      const qIdx = hash.indexOf("?");
+      if (qIdx < 0) return "/#graph";
+      const rawQuery = hash.slice(qIdx + 1);
+      return rawQuery ? `/#graph?${rawQuery}` : "/#graph";
+    }
+  }
+  return null;
+}
+
+export function returnLabelForBoardPath(path: string): string {
+  if (path.startsWith("/search")) return "Back to search";
+  if (path.startsWith("/#issues")) return "Back to issues";
+  if (path.startsWith("/#graph")) return "Back to graph";
+  return "Overview";
+}
+
+export function saveBoardReturnContext(
+  targetIds: string | readonly string[],
+  path: string,
+  label?: string,
+): void {
+  const safePath = normalizeSafeBoardPath(path);
+  if (!safePath) return;
+  const rawList = Array.isArray(targetIds) ? targetIds : [targetIds];
+  const ids = Array.from(
+    new Set(
+      rawList
+        .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
+        .filter(Boolean),
+    ),
+  );
+  if (ids.length === 0) return;
+  const resolvedLabel = label?.trim() || returnLabelForBoardPath(safePath);
+  try {
+    window.sessionStorage.setItem(
+      RETURN_CONTEXT_KEY,
+      JSON.stringify({
+        targetIds: ids,
+        label: resolvedLabel,
+        path: safePath,
+      } satisfies BoardReturnContext),
+    );
+  } catch {
+    // Storage may be disabled; native browser Back remains available.
+  }
+}
+
+export function readBoardReturnContext(
+  issueIds: readonly string[],
+): BoardReturnContext | null {
+  try {
+    const raw = window.sessionStorage.getItem(RETURN_CONTEXT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      targetIds?: unknown;
+      label?: unknown;
+      path?: unknown;
+    };
+    const safePath = normalizeSafeBoardPath(parsed?.path);
+    if (!safePath) {
+      window.sessionStorage.removeItem(RETURN_CONTEXT_KEY);
+      return null;
+    }
+    const storedIds = Array.isArray(parsed?.targetIds)
+      ? parsed.targetIds
+          .map((entry) =>
+            typeof entry === "string" ? entry.trim().toUpperCase() : "",
+          )
+          .filter(Boolean)
+      : [];
+    if (storedIds.length === 0) {
+      window.sessionStorage.removeItem(RETURN_CONTEXT_KEY);
+      return null;
+    }
+    const lookup = new Set(storedIds);
+    const matched = issueIds.some((candidate) =>
+      lookup.has(candidate.trim().toUpperCase()),
+    );
+    if (!matched) {
+      return null;
+    }
+    const label =
+      typeof parsed?.label === "string" && parsed.label.trim()
+        ? parsed.label.trim()
+        : returnLabelForBoardPath(safePath);
+    return {
+      targetIds: storedIds,
+      label,
+      path: safePath,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export function isSafeSearchReturnPath(value: unknown): value is string {
   return (
@@ -410,55 +548,18 @@ export function isSafeSearchReturnPath(value: unknown): value is string {
 export function saveSearchReturnMarker(
   targetId: string,
   returnPath: string,
-  nowMs = Date.now(),
+  _nowMs = Date.now(),
 ): void {
-  const target = targetId.trim();
-  if (!target || !isSafeSearchReturnPath(returnPath)) {
-    return;
-  }
-  try {
-    window.sessionStorage.setItem(
-      SEARCH_RETURN_KEY,
-      JSON.stringify({
-        target,
-        returnPath,
-        createdAt: nowMs,
-      }),
-    );
-  } catch {
-    // Storage may be disabled; native browser Back remains available.
-  }
+  saveBoardReturnContext([targetId], returnPath, "Back to search");
 }
 
 export function consumeSearchReturnMarker(
   issueIds: string[],
-  nowMs = Date.now(),
+  _nowMs = Date.now(),
 ): string | null {
-  try {
-    const raw = window.sessionStorage.getItem(SEARCH_RETURN_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as {
-      target?: unknown;
-      returnPath?: unknown;
-      createdAt?: unknown;
-    };
-    const createdAt = typeof parsed?.createdAt === "number" ? parsed.createdAt : 0;
-    if (!createdAt || nowMs - createdAt > SEARCH_RETURN_TTL_MS || nowMs < createdAt) {
-      window.sessionStorage.removeItem(SEARCH_RETURN_KEY);
-      return null;
-    }
-    if (!isSafeSearchReturnPath(parsed.returnPath)) {
-      window.sessionStorage.removeItem(SEARCH_RETURN_KEY);
-      return null;
-    }
-    const target = typeof parsed.target === "string" ? parsed.target.trim().toUpperCase() : "";
-    const matched = issueIds.some((candidate) => candidate.trim().toUpperCase() === target);
-    if (!matched) {
-      return null;
-    }
-    window.sessionStorage.removeItem(SEARCH_RETURN_KEY);
-    return parsed.returnPath;
-  } catch {
+  const ctx = readBoardReturnContext(issueIds);
+  if (!ctx || !isSafeSearchReturnPath(ctx.path)) {
     return null;
   }
+  return ctx.path;
 }

@@ -19,6 +19,14 @@ import {
   type WindowLike,
 } from "../src/composables/liveController.ts";
 import { decodeBoard, type BoardDTO, type IssueDTO } from "../src/api/decoders.ts";
+import {
+  RETURN_CONTEXT_KEY,
+  normalizeSafeBoardPath,
+  readBoardReturnContext,
+  returnLabelForBoardPath,
+  saveBoardReturnContext,
+  saveSearchReturnMarker,
+} from "../src/api/issue.ts";
 
 const testsDir = path.dirname(fileURLToPath(import.meta.url));
 const uiRoot = path.resolve(testsDir, "..");
@@ -1349,5 +1357,90 @@ test("browser issue-scoped refresh isolates unrelated 304s and handles vanished 
   } finally {
     await context.close();
     await fixture.close();
+  }
+});
+
+test("board return context sanitizes paths, persists across reads without 60s expiry, and supports legacy wrapper", () => {
+  expect(normalizeSafeBoardPath("/")).toBe("/");
+  expect(normalizeSafeBoardPath("/#issues")).toBe("/#issues");
+  expect(
+    normalizeSafeBoardPath("/#issues?effective_status=done&include_archived=true"),
+  ).toBe("/#issues?effective_status=done&include_archived=true");
+  expect(normalizeSafeBoardPath("/#graph?focus=ISSUE-2")).toBe(
+    "/#graph?focus=ISSUE-2",
+  );
+  expect(normalizeSafeBoardPath("/search?q=payment&entity_type=issue")).toBe(
+    "/search?q=payment&entity_type=issue",
+  );
+
+  for (const unsafe of [
+    "",
+    "//evil.example/search?q=x",
+    "https://evil.example/search",
+    "javascript:alert(1)",
+    "/search/../issues/ISSUE-1",
+    "/other/path",
+    "/search?q=x#hash",
+    "/?unexpected=1#issues",
+    "/\nsearch",
+  ]) {
+    expect(normalizeSafeBoardPath(unsafe), unsafe).toBeNull();
+  }
+
+  expect(returnLabelForBoardPath("/search?q=x")).toBe("Back to search");
+  expect(returnLabelForBoardPath("/#issues?effective_status=done")).toBe(
+    "Back to issues",
+  );
+  expect(returnLabelForBoardPath("/#graph?focus=ISSUE-1")).toBe("Back to graph");
+  expect(returnLabelForBoardPath("/")).toBe("Overview");
+
+  const store = new Map<string, string>();
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      sessionStorage: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, value: string) => {
+          store.set(key, value);
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+      },
+    },
+  });
+  try {
+    saveBoardReturnContext(
+      ["01J00000000000000000000002", "ISSUE-2"],
+      "/#issues?effective_status=done",
+    );
+    expect(store.has(RETURN_CONTEXT_KEY)).toBe(true);
+    expect(readBoardReturnContext(["issue-2"])).toEqual({
+      targetIds: ["01J00000000000000000000002", "ISSUE-2"],
+      label: "Back to issues",
+      path: "/#issues?effective_status=done",
+    });
+    // Remains readable on reload and does not match unrelated issue.
+    expect(readBoardReturnContext(["01J00000000000000000000002"])?.label).toBe(
+      "Back to issues",
+    );
+    expect(readBoardReturnContext(["ISSUE-9"])).toBeNull();
+
+    saveSearchReturnMarker("ISSUE-4", "/search?q=webhook");
+    expect(readBoardReturnContext(["ISSUE-4"])).toEqual({
+      targetIds: ["ISSUE-4"],
+      label: "Back to search",
+      path: "/search?q=webhook",
+    });
+  } finally {
+    if (originalWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: originalWindow,
+      });
+    }
   }
 });

@@ -15,16 +15,19 @@ const props = withDefaults(
     projectId?: string;
     boardRevision?: string;
     issueDisplayById?: ReadonlyMap<string, string>;
+    initialFirstVisit?: boolean;
   }>(),
   {
     projectId: undefined,
     boardRevision: "",
     issueDisplayById: undefined,
+    initialFirstVisit: false,
   },
 );
 
 const emit = defineEmits<{
   (event: "unread-count", count: number): void;
+  (event: "unread-state", payload: { count: number; hasMore: boolean }): void;
   (event: "close"): void;
 }>();
 
@@ -68,13 +71,11 @@ const displayedEvents = computed(() =>
 
 const unreadCount = computed(() => events.value.length);
 
-watch(
-  unreadCount,
-  (count) => {
-    emit("unread-count", count);
-  },
-  { immediate: true },
-);
+watch([unreadCount, hasMore, initialized], ([count, more, ready]) => {
+  if (!ready || errorMessage.value) return;
+  emit("unread-count", count);
+  emit("unread-state", { count, hasMore: more });
+});
 
 function cancelActive(): void {
   if (activeController) {
@@ -94,9 +95,12 @@ function mergeEvents(incoming: BoardChangeEventDTO[]): void {
   events.value = [...byId.values()].sort((a, b) => a.id - b.id);
 }
 
-function issueLabel(issueId: string | null | undefined): string | null {
-  if (!issueId) return null;
-  return props.issueDisplayById?.get(issueId) ?? issueId;
+function issueLabel(item: BoardChangeEventDTO): string | null {
+  if (item.issue_display_id && item.issue_display_id.trim()) {
+    return item.issue_display_id.trim();
+  }
+  if (!item.issue_id) return null;
+  return props.issueDisplayById?.get(item.issue_id) ?? item.issue_id;
 }
 
 async function initialize(): Promise<void> {
@@ -154,6 +158,9 @@ async function initialize(): Promise<void> {
       events.value = page.events;
       hasMore.value = page.has_more;
       nextEventId.value = page.next_event_id;
+      if (props.initialFirstVisit && page.events.length === 0) {
+        firstVisit.value = true;
+      }
     }
     initialized.value = true;
   } catch (err) {
@@ -330,9 +337,9 @@ watch(
 watch(
   () => props.boardRevision,
   (next, prev) => {
-    if (next && prev && next !== prev) {
-      void refreshTail();
-    }
+    if (!next || next === prev) return;
+    if (!prev && !initialized.value) return;
+    void refreshTail();
   },
 );
 
@@ -492,10 +499,16 @@ onUnmounted(() => {
               </span>
               <span class="change-summary">{{ item.summary }}</span>
               <IssueLink
-                v-if="item.issue_id"
+                v-if="item.issue_id || item.issue_display_id"
                 :id="item.issue_id"
-                :display-id="issueLabel(item.issue_id)"
+                :display-id="issueLabel(item)"
               />
+              <span
+                v-if="item.issue_title"
+                class="change-issue-title"
+                :title="item.issue_title"
+                >{{ item.issue_title }}</span
+              >
             </div>
             <div class="change-meta mono">
               <span>#{{ item.id }}</span>
@@ -663,6 +676,14 @@ onUnmounted(() => {
   color: var(--ink);
   font: var(--small);
   font-weight: 500;
+}
+.change-issue-title {
+  max-width: 28ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font: var(--small);
 }
 .change-meta {
   display: flex;

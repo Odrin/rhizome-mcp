@@ -219,3 +219,123 @@ test("issue detail separates prose headings from borders and preceding lists", a
     await fixture.close();
   }
 });
+
+test("issue detail lease clock ticks live, warns, pauses when hidden, marks stale uncertain, and revalidates at zero", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "seeded");
+  const app = page.locator("#board-app");
+  let deliverCustomLease = false;
+  let revalidationCount = 0;
+  let issueExpiry = "";
+
+  try {
+    await page.clock.install({ time: Date.now() });
+    await page.route("**/api/issues/ISSUE-2", async (route) => {
+      if (route.request().resourceType() !== "fetch") {
+        await route.continue();
+        return;
+      }
+      if (deliverCustomLease) {
+        deliverCustomLease = false;
+        const resp = await route.fetch();
+        const body = await resp.json();
+        const baseMs = await page.evaluate(() => Date.now());
+        issueExpiry = new Date(baseMs + 125_000).toISOString();
+        body.LatestAttempt = {
+          ...body.LatestAttempt,
+          Status: "active",
+          FinishedAt: null,
+          LeaseExpiresAt: issueExpiry,
+        };
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json; charset=utf-8",
+          headers: {
+            ETag: '"synthetic-issue-lease"',
+            "cache-control": "no-store",
+          },
+          body: JSON.stringify(body),
+        });
+        return;
+      }
+      if (issueExpiry) {
+        revalidationCount += 1;
+        await route.fulfill({
+          status: 304,
+          headers: { ETag: '"synthetic-issue-lease"' },
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`${fixture.url}/issues/ISSUE-2`);
+    await expect(app.locator(".connection")).toHaveText("Live");
+    await page.clock.pauseAt(await page.evaluate(() => Date.now()));
+
+    deliverCustomLease = true;
+    await fixture.call("update_issue", {
+      issue_id: "ISSUE-2",
+      expected_version: 1,
+      changes: { title: "Trigger live issue lease" },
+    });
+
+    await expect.poll(() => issueExpiry).not.toBe("");
+    const leaseCell = app.locator("[data-lease-state]");
+    await expect(leaseCell).toHaveAttribute("data-lease-state", "normal");
+    await expect(leaseCell.locator("time")).toHaveText("2m 5s");
+
+    // Advance 10s -> crosses <= 120s warning threshold ("Expiring").
+    await page.clock.runFor(10_000);
+    await expect(leaseCell).toHaveAttribute("data-lease-state", "warning");
+    await expect(leaseCell.locator("time")).toHaveText("1m 55s");
+    await expect(leaseCell.locator(".lease-note")).toHaveText("Expiring");
+    expect(revalidationCount).toBe(0);
+
+    // Pause while document is hidden.
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "hidden",
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const textWhileHidden = await leaseCell.locator("time").textContent();
+    await page.clock.runFor(5_000);
+    expect(await leaseCell.locator("time").textContent()).toBe(textWhileHidden);
+
+    // Restore visibility and advance past zero -> triggers revalidation once.
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "visible",
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await page.clock.runFor(115_000);
+    await expect(leaseCell).toHaveAttribute("data-lease-state", "expired");
+    await expect(leaseCell.locator("time")).toHaveText("0s");
+    await expect(leaseCell.locator(".lease-note")).toHaveText("Checking…");
+    await expect.poll(() => revalidationCount).toBeGreaterThanOrEqual(1);
+
+    // Drop SSE / fail fetch to enter stale -> marks lease Uncertain.
+    await page.unroute("**/api/issues/ISSUE-2");
+    await page.route("**/api/issues/ISSUE-2", async (route) => {
+      await route.fulfill({ status: 503, body: "unavailable" });
+    });
+    await fixture.call("update_issue", {
+      issue_id: "ISSUE-2",
+      expected_version: 2,
+      changes: { title: "Trigger stale issue lease" },
+    });
+    await expect(app.locator(".connection")).toContainText("Stale", {
+      timeout: 10_000,
+    });
+    await expect(leaseCell).toHaveAttribute("data-lease-state", "stale");
+    await expect(leaseCell.locator(".lease-note")).toHaveText("Uncertain");
+  } finally {
+    await fixture.close();
+  }
+});

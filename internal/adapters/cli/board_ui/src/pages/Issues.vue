@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, useId } from "vue";
+import { computed, onMounted, onUnmounted, ref, useId, watch } from "vue";
+import { saveBoardReturnContext } from "../api/issue";
 import {
   buildIssuesHash,
   buildIssuesQueryParams,
@@ -18,10 +19,18 @@ import EmptyState from "../components/EmptyState.vue";
 import IssueLink from "../components/IssueLink.vue";
 import StatusLabel from "../components/StatusLabel.vue";
 
-const props = defineProps<{
-  status: LiveResourceStatus;
-  lastSuccess: Date | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    status: LiveResourceStatus;
+    lastSuccess: Date | null;
+    boardRevision?: string;
+    dataGeneratedAt?: string;
+  }>(),
+  {
+    boardRevision: "",
+    dataGeneratedAt: "",
+  },
+);
 
 const statusSelectId = useId();
 const prioritySelectId = useId();
@@ -40,6 +49,8 @@ const loading = ref(false);
 const loadingMore = ref(false);
 const errorMessage = ref<string | null>(null);
 const loadMoreError = ref<string | null>(null);
+const hasLoadedOnce = ref(false);
+const updatesAvailable = ref(false);
 
 let activeQueryParams = new URLSearchParams();
 let abortController: AbortController | null = null;
@@ -108,6 +119,7 @@ async function loadPage(options: { append: boolean }): Promise<void> {
     }
   } else {
     cancelActive();
+    updatesAvailable.value = false;
     items.value = [];
     nextCursor.value = null;
     hasMore.value = false;
@@ -149,6 +161,7 @@ async function loadPage(options: { append: boolean }): Promise<void> {
     }
     nextCursor.value = page.next_cursor;
     hasMore.value = page.has_more;
+    hasLoadedOnce.value = true;
   } catch (err) {
     if (seq !== requestSeq) return;
     if (err instanceof DOMException && err.name === "AbortError") return;
@@ -263,6 +276,58 @@ function resetFilters(): void {
   commitFilters(defaultIssueListFilters());
 }
 
+function refreshList(): void {
+  updatesAvailable.value = false;
+  void loadPage({ append: false });
+}
+
+function parseRevisionTimestamp(revision: string): number {
+  const idx = revision.lastIndexOf("|");
+  if (idx < 0) return 0;
+  const parsed = Number.parseInt(revision.slice(idx + 1), 10);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+watch(
+  [() => props.boardRevision, () => props.dataGeneratedAt],
+  ([nextRev, nextGen], [prevRev, prevGen]) => {
+    if (!hasLoadedOnce.value) return;
+    if (!nextRev || nextRev === prevRev) return;
+    if (prevRev && prevRev.endsWith("|0") && nextGen === prevGen) {
+      return;
+    }
+    const prevTs = parseRevisionTimestamp(prevRev ?? "");
+    if (nextGen !== prevGen || (prevTs > 0 && nextRev !== prevRev)) {
+      updatesAvailable.value = true;
+    }
+  },
+);
+
+function onIssueListClick(event: MouseEvent): void {
+  if (
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return;
+  }
+  const anchor = (event.target as Element | null)?.closest?.(
+    'a[href^="/issues/"]',
+  ) as HTMLAnchorElement | null;
+  if (!anchor) return;
+  const row = anchor.closest("[data-issue-id]");
+  const id = row?.getAttribute("data-issue-id") ?? "";
+  const displayId = row?.getAttribute("data-display-id") ?? "";
+  const hrefRaw = anchor.getAttribute("href")?.slice("/issues/".length) ?? "";
+  const hrefId = decodeURIComponent(hrefRaw.split(/[?#]/)[0] ?? "");
+  saveBoardReturnContext(
+    [id, displayId, hrefId],
+    `${window.location.pathname}${window.location.search}${window.location.hash}`,
+  );
+}
+
 onMounted(() => {
   syncFromHash();
   window.addEventListener("hashchange", syncFromHash);
@@ -289,6 +354,18 @@ onUnmounted(() => {
         >.
       </p>
     </header>
+
+    <div
+      v-if="updatesAvailable"
+      class="live-updates-banner"
+      role="status"
+      data-live-updates-banner
+    >
+      <span>New project updates available</span>
+      <button type="button" class="registry-btn" @click="refreshList">
+        Refresh
+      </button>
+    </div>
 
     <section class="board-panel">
       <form class="registry-filters" @submit.prevent="applyLabels">
@@ -444,7 +521,11 @@ onUnmounted(() => {
         </div>
 
         <template v-else>
-          <ul class="registry-list" data-registry-list>
+          <ul
+            class="registry-list"
+            data-registry-list
+            @click="onIssueListClick"
+          >
             <li
               v-for="item in items"
               :key="item.id"
@@ -540,6 +621,19 @@ onUnmounted(() => {
   border: 1px solid var(--blocked);
   border-radius: var(--control);
   background: color-mix(in srgb, var(--blocked) 10%, var(--panel));
+  font: var(--small);
+  color: var(--ink);
+}
+.live-updates-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2) var(--s3);
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--accent);
+  border-radius: var(--control);
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
   font: var(--small);
   color: var(--ink);
 }

@@ -20,19 +20,25 @@ test("first visit anchors cursor, SSE reveals new changes without auto-advancing
       [],
     );
 
-    // First visit records initial cursor at latest event without showing prior history.
+    // First visit records initial cursor eagerly at latest event without showing prior history.
     await page.goto(fixture.url);
     await expect(app.locator(".connection")).toHaveText("Live");
-    await app.locator("[data-changes-toggle]").click();
-    await expect(app.locator("[data-changes-first-visit]")).toBeVisible();
-    await expect(app.getByRole("button", { name: "Load recent history" })).toBeVisible();
-
     const storedKey = `rhizome.board.changes.v1.${fixture.projectId}`;
+    await expect
+      .poll(() =>
+        page.evaluate((k) => window.localStorage.getItem(k), storedKey),
+      )
+      .not.toBeNull();
     const initialAnchor = await page.evaluate(
       (k) => window.localStorage.getItem(k),
       storedKey,
     );
     expect(Number(initialAnchor)).toBeGreaterThan(0);
+    await expect(app.locator("[data-changes-badge]")).toHaveCount(0);
+
+    await app.locator("[data-changes-toggle]").click();
+    await expect(app.locator("[data-changes-first-visit]")).toBeVisible();
+    await expect(app.getByRole("button", { name: "Load recent history" })).toBeVisible();
 
     // Create a blocker, complete an attempt, and open a review request -> appear live via SSE invalidation.
     await fixture.call("manage_issue_relation", {
@@ -64,29 +70,76 @@ test("first visit anchors cursor, SSE reveals new changes without auto-advancing
     await expect(list).toContainText("Review requested");
     await expect(list).not.toContainText("PRIVATE SUMMARY");
 
-    // Reload must NOT auto-advance the saved cursor; same unread items remain when reopened.
+    // Reload must NOT auto-advance the saved cursor AND eagerly shows the unread badge before opening the drawer.
     await page.reload();
     await expect(app.locator(".connection")).toHaveText("Live");
-    await app.locator("[data-changes-toggle]").click();
-    await expect(app.locator("[data-changes-list]")).toContainText("Review requested");
     await expect(app.locator("[data-changes-badge]")).toBeVisible();
     expect(
       await page.evaluate((k) => window.localStorage.getItem(k), storedKey),
     ).toBe(initialAnchor);
 
-    // Explicit Mark all read advances cursor and clears unread state.
+    // Both Views and Changes toggles appear consistently on /search and /issues/{id} with eager unread badge.
+    await page.goto(`${fixture.url}/search?q=Alpha`);
+    await expect(app.locator("[data-saved-views-toggle]")).toBeVisible();
+    await expect(app.locator("[data-changes-toggle]")).toBeVisible();
+    await expect(app.locator("[data-changes-badge]")).toBeVisible();
+    const badgeBeforeSearchChange = Number(
+      await app.locator("[data-changes-badge]").textContent(),
+    );
+    await fixture.call("update_issue", {
+      issue_id: "ISSUE-2",
+      expected_version: 1,
+      changes: { title: "Beta task updated from search" },
+    });
+    await expect
+      .poll(async () => Number(await app.locator("[data-changes-badge]").textContent()))
+      .toBeGreaterThan(badgeBeforeSearchChange);
+    expect(
+      await page.evaluate((k) => window.localStorage.getItem(k), storedKey),
+    ).toBe(initialAnchor);
+
+    await page.goto(`${fixture.url}/issues/ISSUE-2`);
+    await expect(app.locator("[data-saved-views-toggle]")).toBeVisible();
+    await expect(app.locator("[data-changes-toggle]")).toBeVisible();
+    await expect(app.locator("[data-changes-badge]")).toBeVisible();
+    const badgeBeforeIssueChange = Number(
+      await app.locator("[data-changes-badge]").textContent(),
+    );
+    await fixture.call("update_issue", {
+      issue_id: "ISSUE-2",
+      expected_version: 2,
+      changes: { title: "Beta task updated from issue" },
+    });
+    await expect
+      .poll(async () => Number(await app.locator("[data-changes-badge]").textContent()))
+      .toBeGreaterThan(badgeBeforeIssueChange);
+    expect(
+      await page.evaluate((k) => window.localStorage.getItem(k), storedKey),
+    ).toBe(initialAnchor);
+
+    await page.goto(fixture.url);
+    await expect(app.locator(".connection")).toHaveText("Live");
+    await expect(app.locator("[data-changes-badge]")).toBeVisible();
+    await app.locator("[data-changes-toggle]").click();
+    await expect(app.locator("[data-changes-list]")).toContainText("Review requested");
+    expect(
+      await page.evaluate((k) => window.localStorage.getItem(k), storedKey),
+    ).toBe(initialAnchor);
+
+    // Explicit Mark all read advances cursor and clears unread badge.
     await app.getByRole("button", { name: "Mark all read" }).click();
     await expect(app.getByText("No new changes since your last visit.")).toBeVisible();
+    await expect(app.locator("[data-changes-badge]")).toHaveCount(0);
     const afterRead = await page.evaluate(
       (k) => window.localStorage.getItem(k),
       storedKey,
     );
     expect(Number(afterRead)).toBeGreaterThan(Number(initialAnchor));
 
-    // Strictly GET requests and only one SSE stream endpoint.
+    // Strictly GET requests and at most one SSE stream per full page navigation (5 loads total).
     expect(requests.every((r) => r.method === "GET")).toBe(true);
     const sseStarts = requests.filter((r) => r.path === "/api/events").length;
-    expect(sseStarts).toBeLessThanOrEqual(2);
+    expect(sseStarts).toBeLessThanOrEqual(5);
   } finally {
     await fixture.close();
   }
@@ -111,16 +164,42 @@ test("handles cursor expiration, project isolation, unavailable storage, and res
 
     await page.goto(fixture.url);
     await expect(app.locator(".connection")).toHaveText("Live");
-    await app.locator("[data-changes-toggle]").click();
-    await expect(app.locator("[data-changes-cursor-reset]")).toBeVisible();
-    await app.getByRole("button", { name: "Reset cursor to current head" }).click();
-    await expect(app.locator("[data-changes-cursor-reset]")).toHaveCount(0);
+    // Eager summary check automatically re-anchors stale future cursor without error badge.
+    const storedKey = `rhizome.board.changes.v1.${fixture.projectId}`;
+    await expect
+      .poll(async () =>
+        Number(
+          await page.evaluate((k) => window.localStorage.getItem(k), storedKey),
+        ),
+      )
+      .toBeLessThan(999999);
+    await expect(app.locator("[data-changes-badge]")).toHaveCount(0);
     // Unrelated project cursor stays untouched.
     expect(
       await page.evaluate(() =>
         window.localStorage.getItem("rhizome.board.changes.v1.OTHERPROJECT00000000000000"),
       ),
     ).toBe("42");
+
+    // Drawer cursor_reset recovery UI still works if cursor_reset occurs when opening the drawer.
+    await page.route("**/api/changes?*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          events: [],
+          latest_event_id: 5,
+          next_event_id: 5,
+          has_more: false,
+          cursor_reset: true,
+        }),
+      });
+    });
+    await app.locator("[data-changes-toggle]").click();
+    await expect(app.locator("[data-changes-cursor-reset]")).toBeVisible();
+    await app.getByRole("button", { name: "Reset cursor to current head" }).click();
+    await expect(app.locator("[data-changes-cursor-reset]")).toHaveCount(0);
+    await page.unroute("**/api/changes?*");
 
     for (const width of [390, 1440]) {
       await page.setViewportSize({ width, height: 900 });
@@ -148,6 +227,66 @@ test("handles cursor expiration, project isolation, unavailable storage, and res
     await page2.locator("[data-changes-toggle]").click();
     await expect(page2.locator("[data-changes-storage-warning]")).toBeVisible();
     await ctx.close();
+  } finally {
+    await fixture.close();
+  }
+});
+
+test("eager badge shows 50+ when has_more and renders issue_display_id and issue_title for terminal issues outside planning_graph", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "empty");
+  const app = page.locator("#board-app");
+  const storedKey = `rhizome.board.changes.v1.${fixture.projectId}`;
+
+  try {
+    await page.addInitScript(
+      ({ key }) => {
+        window.localStorage.setItem(key, "1");
+      },
+      { key: storedKey },
+    );
+
+    const terminalUlid = "01JZZZZZZZZZZZZZZZZZZZZZZZ";
+    const events = Array.from({ length: 50 }, (_, idx) => ({
+      id: idx + 2,
+      category: "attempt",
+      event_type: "attempt_finished",
+      issue_id: idx === 49 ? terminalUlid : `01J000000000000000000000${String(idx).padStart(2, "0")}`,
+      issue_display_id: idx === 49 ? "ISSUE-999" : `ISSUE-${idx + 1}`,
+      issue_title: idx === 49 ? "Completed terminal issue title" : `Task ${idx + 1}`,
+      attempt_id: null,
+      summary: "Attempt completed",
+      created_at: "2026-12-28T12:00:00Z",
+    }));
+
+    await page.route("**/api/changes?*", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          events,
+          latest_event_id: 60,
+          next_event_id: 51,
+          has_more: true,
+          cursor_reset: false,
+        }),
+      });
+    });
+
+    await page.goto(fixture.url);
+    await expect(app.locator("[data-changes-badge]")).toHaveText("50+");
+    expect(
+      await page.evaluate((k) => window.localStorage.getItem(k), storedKey),
+    ).toBe("1");
+
+    await app.locator("[data-changes-toggle]").click();
+    const list = app.locator("[data-changes-list]");
+    await expect(list).toContainText("ISSUE-999");
+    await expect(list).toContainText("Completed terminal issue title");
+    await expect(list).not.toContainText(terminalUlid);
+    await expect(app.locator("[data-changes-badge]")).toHaveText("50+");
   } finally {
     await fixture.close();
   }

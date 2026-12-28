@@ -6,11 +6,13 @@ import {
   fetchIssueReservationsPage,
 } from "../api/history";
 import {
-  consumeSearchReturnMarker,
   normalizeIssueDetail,
+  readBoardReturnContext,
+  type BoardReturnContext,
   type NormalizedActivityItem,
   type NormalizedReservation,
 } from "../api/issue";
+import { useLeaseClock, type LeaseTarget } from "../composables/useLeaseClock";
 import type { LiveResourceStatus } from "../composables/useLiveResource";
 import { normalizeIssueGraph } from "../graph/layout";
 import { selectIssuePromptActions } from "../prompts/selectPromptActions";
@@ -33,6 +35,10 @@ const props = defineProps<{
   lastSuccess: Date | null;
 }>();
 
+const emit = defineEmits<{
+  (event: "revalidate"): void;
+}>();
+
 const detail = computed(() => normalizeIssueDetail(props.data));
 const promptActions = computed(() =>
   selectIssuePromptActions(props.data, props.status),
@@ -50,21 +56,67 @@ const parentIssue = computed(() => {
     ? { id: parent.id, displayId: parent.displayId, title: parent.title }
     : detail.value.rootIssue;
 });
-const leaseLeft = computed(() => {
-  if (!detail.value.latestAttempt) return "Unavailable";
-  const expiry = Date.parse(
-    detail.value.latestAttempt.leaseExpiresAt
-      .replace(" UTC", "Z")
-      .replace(" ", "T"),
-  );
-  const snapshot = props.lastSuccess?.getTime() ?? Date.now();
-  const seconds = Math.max(0, Math.floor((expiry - snapshot) / 1000));
-  if (!Number.isFinite(seconds)) return "Unavailable";
-  return seconds >= 60
-    ? `${Math.floor(seconds / 60)}m ${seconds % 60}s`
-    : `${seconds}s`;
+const rawLatestAttempt = computed(() => {
+  const raw = props.data.LatestAttempt;
+  return raw && typeof raw === "object"
+    ? (raw as Record<string, unknown>)
+    : null;
 });
-const searchReturnPath = ref<string | null>(null);
+
+const activeLeaseTargets = computed<LeaseTarget[]>(() => {
+  const latest = rawLatestAttempt.value;
+  if (!latest) return [];
+  const finishedAt = latest.FinishedAt;
+  const status = typeof latest.Status === "string" ? latest.Status : "";
+  const id = typeof latest.ID === "string" ? latest.ID : "";
+  const expiresAt =
+    typeof latest.LeaseExpiresAt === "string"
+      ? latest.LeaseExpiresAt.trim()
+      : "";
+  if (finishedAt || status !== "active" || !id || !expiresAt) {
+    return [];
+  }
+  return [{ attempt_id: id, lease_expires_at: expiresAt }];
+});
+
+const leaseSnapshotAt = computed(() =>
+  props.lastSuccess ? props.lastSuccess.toISOString() : "",
+);
+
+const leaseClock = useLeaseClock({
+  snapshotAt: () => leaseSnapshotAt.value,
+  attempts: () => activeLeaseTargets.value,
+  connectionStatus: () => props.status,
+  onRevalidate: () => emit("revalidate"),
+});
+
+const activeLeaseEval = computed(() => {
+  const target = activeLeaseTargets.value[0];
+  if (!target) return null;
+  return leaseClock.evaluate(target.lease_expires_at);
+});
+
+const activeLeaseNote = computed<string | null>(() => {
+  const state = activeLeaseEval.value?.state;
+  if (state === "warning") return "Expiring";
+  if (state === "expired") return "Checking…";
+  if (state === "stale") return "Uncertain";
+  return null;
+});
+
+const returnContext = ref<BoardReturnContext | null>(null);
+function syncReturnContext(): void {
+  returnContext.value = readBoardReturnContext([
+    detail.value.id,
+    detail.value.displayId,
+  ]);
+}
+watch(
+  () => [detail.value.id, detail.value.displayId] as const,
+  () => {
+    syncReturnContext();
+  },
+);
 const expandedSections = ref<Record<string, boolean>>({});
 const gateTarget = ref<ParsedGateHash | null>(null);
 
@@ -300,10 +352,7 @@ function syncGateTargetFromHash() {
 }
 
 onMounted(() => {
-  searchReturnPath.value = consumeSearchReturnMarker([
-    detail.value.id,
-    detail.value.displayId,
-  ]);
+  syncReturnContext();
   syncGateTargetFromHash();
   window.addEventListener("hashchange", syncGateTargetFromHash);
 });
@@ -312,11 +361,34 @@ onUnmounted(() => {
   window.removeEventListener("hashchange", syncGateTargetFromHash);
 });
 
-function handleBackToSearch(event: MouseEvent) {
-  if (!searchReturnPath.value) return;
-  if (window.history.length > 1) {
-    event.preventDefault();
-    window.history.back();
+function handleReturnClick(event: MouseEvent) {
+  if (!returnContext.value) return;
+  if (
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return;
+  }
+  if (
+    returnContext.value.path.startsWith("/search") &&
+    window.history.length > 1 &&
+    document.referrer
+  ) {
+    try {
+      const ref = new URL(document.referrer);
+      if (
+        ref.origin === window.location.origin &&
+        `${ref.pathname}${ref.search}` === returnContext.value.path
+      ) {
+        event.preventDefault();
+        window.history.back();
+      }
+    } catch {
+      // Fall through to normal href navigation.
+    }
   }
 }
 
@@ -352,12 +424,13 @@ function setExpanded(key: string, event: Event) {
   <div class="issue-page">
     <nav class="issue-nav" aria-label="Issue navigation">
       <a
-        v-if="searchReturnPath"
-        :href="searchReturnPath"
+        v-if="returnContext"
+        :href="returnContext.path"
         class="back-link"
-        @click="handleBackToSearch"
+        data-return-link
+        @click="handleReturnClick"
       >
-        ← Back to search
+        ← {{ returnContext.label }}
       </a>
       <a v-else href="/" class="back-link">← Overview</a>
     </nav>
@@ -524,8 +597,34 @@ function setExpanded(key: string, event: Event) {
           <dl class="detail-meta">
             <dt>Session</dt>
             <dd>{{ detail.latestAttempt.agentLabel || "Unnamed session" }}</dd>
-            <dt>Lease left</dt>
-            <dd>{{ leaseLeft }}</dd>
+            <template v-if="activeLeaseEval">
+              <dt>Lease left</dt>
+              <dd :data-lease-state="activeLeaseEval.state">
+                <time
+                  v-if="activeLeaseEval.state !== 'unavailable'"
+                  class="mono"
+                  :class="{
+                    warning: activeLeaseEval.state === 'warning',
+                    expired: activeLeaseEval.state === 'expired',
+                    'stale-lease': activeLeaseEval.state === 'stale',
+                  }"
+                  :datetime="activeLeaseTargets[0]!.lease_expires_at"
+                  :title="`Expires ${detail.latestAttempt.leaseExpiresAt}`"
+                  >{{ activeLeaseEval.formatted }}</time
+                >
+                <span v-else class="mono">Unavailable</span>
+                <span
+                  v-if="activeLeaseNote"
+                  class="lease-note"
+                  :class="{
+                    warning: activeLeaseEval.state === 'warning',
+                    expired: activeLeaseEval.state === 'expired',
+                    'stale-lease': activeLeaseEval.state === 'stale',
+                  }"
+                  >{{ activeLeaseNote }}</span
+                >
+              </dd>
+            </template>
             <template
               v-if="
                 detail.reservations.some((item) => item.status === 'active')
@@ -874,5 +973,23 @@ function setExpanded(key: string, event: Event) {
 }
 .issue-graph-wrap {
   margin-top: var(--s3);
+}
+.mono {
+  font: var(--code);
+}
+.warning {
+  color: var(--running);
+  font-weight: 600;
+}
+.expired {
+  color: var(--blocked);
+  font-weight: 600;
+}
+.stale-lease {
+  color: var(--muted);
+}
+.lease-note {
+  margin-left: var(--s2);
+  font: var(--small);
 }
 </style>

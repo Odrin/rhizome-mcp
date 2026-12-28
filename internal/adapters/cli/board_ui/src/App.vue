@@ -44,7 +44,23 @@ const issueLive =
 
 const activeLive = boardLive ?? issueLive;
 const searchConnection = ref<"connecting" | "live" | "stale">("connecting");
+const searchRevision = ref(0);
+let searchReadyWatermark: string | null = null;
 let searchEvents: EventSource | undefined;
+
+function extractEventWatermark(event: Event): string | null {
+  const data = (event as MessageEvent).data;
+  if (typeof data !== "string" || !data.trim()) return null;
+  try {
+    const parsed = JSON.parse(data) as { watermark?: unknown };
+    return typeof parsed?.watermark === "string" && parsed.watermark.trim()
+      ? parsed.watermark.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function stopSearchEvents() {
   searchEvents?.close();
   searchEvents = undefined;
@@ -62,8 +78,25 @@ function startSearchEvents() {
     searchEvents.addEventListener("open", () => {
       searchConnection.value = "live";
     });
-    searchEvents.addEventListener("ready", () => {
+    searchEvents.addEventListener("ready", (event) => {
       searchConnection.value = "live";
+      const watermark = extractEventWatermark(event);
+      if (watermark) {
+        if (searchReadyWatermark === null) {
+          searchReadyWatermark = watermark;
+        } else if (watermark !== searchReadyWatermark) {
+          searchReadyWatermark = watermark;
+          searchRevision.value += 1;
+        }
+      }
+    });
+    searchEvents.addEventListener("board_changed", (event) => {
+      searchConnection.value = "live";
+      const watermark = extractEventWatermark(event);
+      if (watermark) {
+        searchReadyWatermark = watermark;
+      }
+      searchRevision.value += 1;
     });
     searchEvents.addEventListener("board_error", () => {
       searchConnection.value = "stale";
@@ -108,8 +141,16 @@ const formattedLastSuccess = computed(() => {
 });
 
 const boardRevision = computed(() => {
-  if (!boardLive) return "";
-  return `${boardLive.data.value.generated_at}|${boardLive.lastSuccess.value?.getTime() ?? 0}`;
+  if (boardLive) {
+    return `${boardLive.data.value.generated_at}|${boardLive.lastSuccess.value?.getTime() ?? 0}`;
+  }
+  if (issueLive) {
+    return `${issueLive.data.value.Issue.Version}|${issueLive.lastSuccess.value?.getTime() ?? 0}`;
+  }
+  if (props.seed.page === "search") {
+    return searchRevision.value > 0 ? `search|${searchRevision.value}` : "";
+  }
+  return "";
 });
 
 const shellProjectId = computed(() => {
@@ -167,6 +208,8 @@ const issueDisplayById = computed<Map<string, string>>(() => {
         v-else-if="seed.page === 'board' && boardLive && active === 'issues'"
         :status="boardLive.status.value"
         :last-success="boardLive.lastSuccess.value"
+        :board-revision="boardRevision"
+        :data-generated-at="boardLive.data.value.generated_at"
       />
       <Overview
         v-else-if="seed.page === 'board' && boardLive"
@@ -176,12 +219,17 @@ const issueDisplayById = computed<Map<string, string>>(() => {
         :last-success="boardLive.lastSuccess.value"
         @revalidate="boardLive.refresh()"
       />
-      <Search v-else-if="seed.page === 'search'" :seed="seed.data" />
+      <Search
+        v-else-if="seed.page === 'search'"
+        :seed="seed.data"
+        :live-revision="searchRevision"
+      />
       <Issue
         v-else-if="seed.page === 'issue' && issueLive"
         :data="issueLive.data.value"
         :status="issueLive.status.value"
         :last-success="issueLive.lastSuccess.value"
+        @revalidate="issueLive.refresh()"
       />
     </template>
   </BoardShell>

@@ -2,17 +2,24 @@
 import { nextTick, onUnmounted, ref, watch } from "vue";
 import { SwitchRoot, SwitchThumb } from "reka-ui";
 import type { SearchDTO } from "../api/decoders";
-import { saveSearchReturnMarker } from "../api/issue";
+import { saveBoardReturnContext } from "../api/issue";
 import { useSearch } from "../composables/useSearch";
 import SearchHit from "../components/SearchHit.vue";
 import SectionPanel from "../components/SectionPanel.vue";
 import EmptyState from "../components/EmptyState.vue";
 
-const props = defineProps<{
-  seed: SearchDTO;
-}>();
+const props = withDefaults(
+  defineProps<{
+    seed: SearchDTO;
+    liveRevision?: number;
+  }>(),
+  {
+    liveRevision: 0,
+  },
+);
 
 const search = useSearch(props.seed);
+const updatesAvailable = ref(false);
 
 const filters = [
   ["all", "All"],
@@ -44,6 +51,33 @@ watch(
     copyFeedback.value = "";
   },
 );
+
+watch(
+  () => props.liveRevision,
+  (next, prev) => {
+    if (next <= prev) return;
+    if (
+      search.viewState.value === "success" ||
+      Boolean(search.committedQuery.value)
+    ) {
+      updatesAvailable.value = true;
+    }
+  },
+);
+
+watch(
+  () => search.viewState.value,
+  (state) => {
+    if (state === "loading" || state === "initial") {
+      updatesAvailable.value = false;
+    }
+  },
+);
+
+function refreshSearch(): void {
+  updatesAvailable.value = false;
+  search.retry();
+}
 
 onUnmounted(() => {
   clearCopiedTimer();
@@ -96,11 +130,40 @@ function selectInput(event: Event) {
   (event.target as HTMLInputElement | null)?.select();
 }
 
-function handleNavigateIssue(target: string) {
+function handleNavigateIssue() {
   search.saveScrollSnapshot();
-  saveSearchReturnMarker(
-    target,
-    `${window.location.pathname}${window.location.search}`,
+}
+
+function onSearchResultsClick(event: MouseEvent): void {
+  if (
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return;
+  }
+  const anchor = (event.target as Element | null)?.closest?.(
+    'a[href^="/issues/"]',
+  ) as HTMLAnchorElement | null;
+  if (!anchor) return;
+  const hrefRaw = anchor.getAttribute("href")?.slice("/issues/".length) ?? "";
+  const hrefId = decodeURIComponent(hrefRaw.split(/[?#]/)[0] ?? "");
+  const ids = [hrefId];
+  const matchingHit = search.results.value.find(
+    (hit) =>
+      hit.issue_display_id?.toUpperCase() === hrefId.toUpperCase() ||
+      hit.issue_id?.toUpperCase() === hrefId.toUpperCase(),
+  );
+  if (matchingHit) {
+    if (matchingHit.issue_id) ids.push(matchingHit.issue_id);
+    if (matchingHit.issue_display_id) ids.push(matchingHit.issue_display_id);
+  }
+  search.saveScrollSnapshot();
+  saveBoardReturnContext(
+    ids,
+    `${window.location.pathname}${window.location.search}${window.location.hash}`,
   );
 }
 </script>
@@ -247,6 +310,18 @@ function handleNavigateIssue(target: string) {
       Change Type to replace.
     </p>
 
+    <div
+      v-if="updatesAvailable"
+      class="live-updates-banner"
+      role="status"
+      data-live-updates-banner
+    >
+      <span>New project updates available</span>
+      <button type="button" class="search-refresh-btn" @click="refreshSearch">
+        Refresh
+      </button>
+    </div>
+
     <p
       class="search-status"
       :class="{ 'visually-hidden': search.viewState.value === 'success' }"
@@ -295,7 +370,11 @@ function handleNavigateIssue(target: string) {
       </template>
 
       <template v-else>
-        <ul class="search-results-list" data-board-search-results>
+        <ul
+          class="search-results-list"
+          data-board-search-results
+          @click="onSearchResultsClick"
+        >
           <SearchHit
             v-for="item in search.results.value"
             :key="`${item.entity_type}::${item.entity_id}`"
@@ -360,6 +439,35 @@ function handleNavigateIssue(target: string) {
   margin: var(--s1) 0 0;
   font: var(--small);
   color: var(--muted);
+}
+.live-updates-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2) var(--s3);
+  padding: var(--s2) var(--s3);
+  border: 1px solid var(--accent);
+  border-radius: var(--control);
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  font: var(--small);
+  color: var(--ink);
+}
+.search-refresh-btn {
+  min-height: 32px;
+  padding: 5px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--panel);
+  color: var(--ink);
+  font: var(--small);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.search-refresh-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .search-form {
   display: flex;
