@@ -1,7 +1,18 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { BoardFixture, expect, root, test } from "./fixtures.js";
-import { computeGraphLayers, layoutFullGraph, type GraphEdgeInput, type GraphNodeInput } from "../src/graph/layout.ts";
+import {
+  applyNodePositionOverrides,
+  computeGraphLayers,
+  FULL_BOX_HEIGHT,
+  FULL_BOX_WIDTH,
+  FULL_PADDING,
+  layoutFullGraph,
+  routeCoordinateEdge,
+  type GraphEdgeInput,
+  type GraphNodeInput,
+  type PositionedNode,
+} from "../src/graph/layout.ts";
 import { renderMermaid } from "../src/graph/mermaid.ts";
 import { parseGraphHash, buildGraphHash } from "../src/graph/focus.ts";
 import { normalizeSafeBoardPath } from "../src/composables/useSavedViews.ts";
@@ -103,6 +114,172 @@ test("barycenter ordering clusters epic children, reduces crossings deterministi
   const elapsed = performance.now() - start;
   expect(largeResult.nodes).toHaveLength(500);
   expect(elapsed, `500-node layout took ${elapsed.toFixed(2)}ms`).toBeLessThan(16);
+});
+
+test("applyNodePositionOverrides preserves parity, re-routes 4 quadrants, clamps/expands bounds, and stays <16ms for 500 nodes", () => {
+  const nodes: GraphNodeInput[] = [
+    { id: "a", displayId: "ISSUE-1", title: "A", effectiveStatus: "ready" },
+    { id: "b", displayId: "ISSUE-2", title: "B", effectiveStatus: "blocked" },
+    { id: "c", displayId: "ISSUE-3", title: "C", effectiveStatus: "open" },
+    { id: "d", displayId: "ISSUE-4", title: "D", effectiveStatus: "open" },
+  ];
+  const edges: GraphEdgeInput[] = [
+    { source_issue_id: "a", target_issue_id: "b", type: "blocks" },
+    { source_issue_id: "c", target_issue_id: "d", type: "related_to" },
+  ];
+  const base = layoutFullGraph(nodes, edges);
+  const snapshot = structuredClone(base);
+
+  // 1. Empty / no-op / unknown / non-finite overrides return base unchanged.
+  expect(applyNodePositionOverrides(base, null)).toBe(base);
+  expect(applyNodePositionOverrides(base, undefined)).toBe(base);
+  expect(applyNodePositionOverrides(base, {})).toBe(base);
+  expect(applyNodePositionOverrides(base, { a: { dx: 0, dy: 0 } })).toBe(base);
+  expect(applyNodePositionOverrides(base, { unknown: { dx: 50, dy: 50 } })).toBe(base);
+  expect(
+    applyNodePositionOverrides(base, {
+      a: { dx: Number.NaN, dy: Number.POSITIVE_INFINITY },
+    }),
+  ).toBe(base);
+  expect(base).toEqual(snapshot);
+
+  // 2. Pure immutability & selective edge reuse.
+  const movedRight = applyNodePositionOverrides(base, { b: { dx: 120, dy: 40 } });
+  expect(movedRight).not.toBe(base);
+  expect(base).toEqual(snapshot);
+  const untouchedEdgeBase = base.edges.find((e) => e.source_issue_id === "c")!;
+  const untouchedEdgeNext = movedRight.edges.find((e) => e.source_issue_id === "c")!;
+  expect(untouchedEdgeNext).toBe(untouchedEdgeBase);
+  const movedEdgeBase = base.edges.find((e) => e.source_issue_id === "a")!;
+  const movedEdgeNext = movedRight.edges.find((e) => e.source_issue_id === "a")!;
+  expect(movedEdgeNext).not.toBe(movedEdgeBase);
+  expect(movedEdgeNext.path).not.toBe(movedEdgeBase.path);
+
+  // 3. 4-quadrant + overlapping routeCoordinateEdge geometry.
+  const makeNode = (id: string, x: number, y: number): PositionedNode => ({
+    id,
+    displayId: id,
+    title: id,
+    effectiveStatus: "ready",
+    x,
+    y,
+    width: FULL_BOX_WIDTH,
+    height: FULL_BOX_HEIGHT,
+    layer: 0,
+    column: 0,
+  });
+  const parseEndpoints = (pathStr: string) => {
+    const match = /^M (-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?) C /.exec(pathStr);
+    const endMatch = /, (-?\d+(?:\.\d+)?) (-?\d+(?:\.\d+)?)$/.exec(pathStr);
+    expect(match, `invalid path: ${pathStr}`).not.toBeNull();
+    expect(endMatch, `invalid path: ${pathStr}`).not.toBeNull();
+    expect(pathStr).not.toContain("NaN");
+    expect(pathStr).not.toContain("Infinity");
+    return {
+      sx: Number(match![1]),
+      sy: Number(match![2]),
+      tx: Number(endMatch![1]),
+      ty: Number(endMatch![2]),
+    };
+  };
+
+  const center = makeNode("src", 300, 200);
+  // Right
+  const rightGeom = routeCoordinateEdge(center, makeNode("tgt", 600, 200));
+  expect(parseEndpoints(rightGeom.path)).toEqual({
+    sx: 300 + FULL_BOX_WIDTH,
+    sy: 200 + FULL_BOX_HEIGHT / 2,
+    tx: 600,
+    ty: 200 + FULL_BOX_HEIGHT / 2,
+  });
+  // Left (no overhead back-edge arc)
+  const leftGeom = routeCoordinateEdge(center, makeNode("tgt", 40, 200));
+  expect(parseEndpoints(leftGeom.path)).toEqual({
+    sx: 300,
+    sy: 200 + FULL_BOX_HEIGHT / 2,
+    tx: 40 + FULL_BOX_WIDTH,
+    ty: 200 + FULL_BOX_HEIGHT / 2,
+  });
+  // Below
+  const belowGeom = routeCoordinateEdge(center, makeNode("tgt", 300, 360));
+  expect(parseEndpoints(belowGeom.path)).toEqual({
+    sx: 300 + FULL_BOX_WIDTH / 2,
+    sy: 200 + FULL_BOX_HEIGHT,
+    tx: 300 + FULL_BOX_WIDTH / 2,
+    ty: 360,
+  });
+  // Above
+  const aboveGeom = routeCoordinateEdge(center, makeNode("tgt", 300, 40));
+  expect(parseEndpoints(aboveGeom.path)).toEqual({
+    sx: 300 + FULL_BOX_WIDTH / 2,
+    sy: 200,
+    tx: 300 + FULL_BOX_WIDTH / 2,
+    ty: 40 + FULL_BOX_HEIGHT,
+  });
+  // Overlapping boxes fallback (horizontal dominant & vertical dominant)
+  const overlapH = routeCoordinateEdge(center, makeNode("tgt", 340, 210));
+  expect(parseEndpoints(overlapH.path)).toEqual({
+    sx: 300 + FULL_BOX_WIDTH,
+    sy: 200 + FULL_BOX_HEIGHT / 2,
+    tx: 340,
+    ty: 210 + FULL_BOX_HEIGHT / 2,
+  });
+  const overlapV = routeCoordinateEdge(center, makeNode("tgt", 305, 230));
+  expect(parseEndpoints(overlapV.path)).toEqual({
+    sx: 300 + FULL_BOX_WIDTH / 2,
+    sy: 200 + FULL_BOX_HEIGHT,
+    tx: 305 + FULL_BOX_WIDTH / 2,
+    ty: 230,
+  });
+
+  // 4. Minimum padding clamp & dynamic bounds expansion (never shrinks below base).
+  const clamped = applyNodePositionOverrides(base, {
+    a: { dx: -5000, dy: -5000 },
+  });
+  const clampedA = clamped.nodes.find((n) => n.id === "a")!;
+  expect(clampedA.x).toBe(FULL_PADDING);
+  expect(clampedA.y).toBe(FULL_PADDING);
+  expect(clamped.width).toBeGreaterThanOrEqual(base.width);
+  expect(clamped.height).toBeGreaterThanOrEqual(base.height);
+
+  const expanded = applyNodePositionOverrides(base, {
+    b: { dx: 900, dy: 700 },
+  });
+  const expandedB = expanded.nodes.find((n) => n.id === "b")!;
+  expect(expanded.width).toBe(expandedB.x + expandedB.width + FULL_PADDING);
+  expect(expanded.height).toBe(expandedB.y + expandedB.height + FULL_PADDING);
+
+  // 5. 500-node frame performance (< 16ms, target < 2ms).
+  const largeNodes: GraphNodeInput[] = Array.from({ length: 500 }, (_, i) => ({
+    id: `n-${i}`,
+    displayId: `ISSUE-${i + 1}`,
+    title: `Node ${i + 1}`,
+    effectiveStatus: i % 3 === 0 ? "blocked" : "ready",
+    type: i < 20 ? "epic" : "task",
+  }));
+  const largeEdges: GraphEdgeInput[] = [];
+  for (let i = 20; i < 500; i += 1) {
+    largeEdges.push({
+      source_issue_id: largeNodes[i % 20]!.id,
+      target_issue_id: largeNodes[i]!.id,
+      type: "contains",
+    });
+    if (i >= 40 && i % 2 === 0) {
+      largeEdges.push({
+        source_issue_id: largeNodes[i - 20]!.id,
+        target_issue_id: largeNodes[i]!.id,
+        type: "blocks",
+      });
+    }
+  }
+  const largeBase = layoutFullGraph(largeNodes, largeEdges);
+  const dragOverrides = { [largeNodes[25]!.id]: { dx: 45, dy: -30 } };
+  applyNodePositionOverrides(largeBase, dragOverrides); // warmup
+  const start = performance.now();
+  const largeMoved = applyNodePositionOverrides(largeBase, dragOverrides);
+  const elapsed = performance.now() - start;
+  expect(largeMoved.nodes).toHaveLength(500);
+  expect(elapsed, `500-node override apply took ${elapsed.toFixed(2)}ms`).toBeLessThan(16);
 });
 
 test("graph hash parsing and saved views normalize scoped graph params cleanly", () => {

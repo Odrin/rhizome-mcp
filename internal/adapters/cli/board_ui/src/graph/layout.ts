@@ -58,6 +58,236 @@ export interface GraphLayout {
   layers: Record<string, number>;
 }
 
+export interface NodePositionOffset {
+  dx: number;
+  dy: number;
+}
+
+export type NodePositionOverrides = Readonly<
+  Record<string, NodePositionOffset>
+>;
+
+export interface EdgeGeometry {
+  path: string;
+  labelX: number;
+  labelY: number;
+}
+
+function routeColumnEdge(
+  source: PositionedNode,
+  target: PositionedNode,
+): EdgeGeometry {
+  if (target.column > source.column) {
+    const sx = source.x + source.width;
+    const sy = source.y + source.height / 2;
+    const tx = target.x;
+    const ty = target.y + target.height / 2;
+    const dx = Math.max(24, (tx - sx) * 0.5);
+    return {
+      path: `M ${sx} ${sy} C ${sx + dx} ${sy}, ${tx - dx} ${ty}, ${tx} ${ty}`,
+      labelX: (sx + tx) / 2,
+      labelY: (sy + ty) / 2 - 6,
+    };
+  }
+  if (target.column === source.column) {
+    const sx = source.x + source.width;
+    const sy = source.y + source.height / 2;
+    const tx = target.x + target.width;
+    const ty = target.y + target.height / 2;
+    const offset = 36 + Math.min(24, Math.abs(ty - sy) * 0.15);
+    return {
+      path: `M ${sx} ${sy} C ${sx + offset} ${sy}, ${tx + offset} ${ty}, ${tx} ${ty}`,
+      labelX: sx + offset - 6,
+      labelY: (sy + ty) / 2,
+    };
+  }
+  const sx = source.x + source.width / 2;
+  const sy = source.y;
+  const tx = target.x + target.width / 2;
+  const ty = target.y;
+  const arcY = Math.max(8, Math.min(sy, ty) - 34);
+  return {
+    path: `M ${sx} ${sy} C ${sx} ${arcY}, ${tx} ${arcY}, ${tx} ${ty}`,
+    labelX: (sx + tx) / 2,
+    labelY: arcY - 2,
+  };
+}
+
+export function routeCoordinateEdge(
+  source: PositionedNode,
+  target: PositionedNode,
+): EdgeGeometry {
+  const scx = source.x + source.width / 2;
+  const scy = source.y + source.height / 2;
+  const tcx = target.x + target.width / 2;
+  const tcy = target.y + target.height / 2;
+  const deltaX = tcx - scx;
+  const deltaY = tcy - scy;
+
+  // Target is to the right of source.
+  if (target.x >= source.x + source.width - 12) {
+    const sx = source.x + source.width;
+    const sy = scy;
+    const tx = target.x;
+    const ty = tcy;
+    const dx = Math.max(24, Math.abs(tx - sx) * 0.5);
+    return {
+      path: `M ${sx} ${sy} C ${sx + dx} ${sy}, ${tx - dx} ${ty}, ${tx} ${ty}`,
+      labelX: (sx + tx) / 2,
+      labelY: (sy + ty) / 2 - 6,
+    };
+  }
+
+  // Target is to the left of source.
+  if (source.x >= target.x + target.width - 12) {
+    const sx = source.x;
+    const sy = scy;
+    const tx = target.x + target.width;
+    const ty = tcy;
+    const dx = Math.max(24, Math.abs(sx - tx) * 0.5);
+    return {
+      path: `M ${sx} ${sy} C ${sx - dx} ${sy}, ${tx + dx} ${ty}, ${tx} ${ty}`,
+      labelX: (sx + tx) / 2,
+      labelY: (sy + ty) / 2 - 6,
+    };
+  }
+
+  // Target is below source.
+  if (deltaY >= 0 && target.y >= source.y + source.height - 12) {
+    const sx = scx;
+    const sy = source.y + source.height;
+    const tx = tcx;
+    const ty = target.y;
+    const dy = Math.max(24, Math.abs(ty - sy) * 0.5);
+    return {
+      path: `M ${sx} ${sy} C ${sx} ${sy + dy}, ${tx} ${ty - dy}, ${tx} ${ty}`,
+      labelX: (sx + tx) / 2 + 6,
+      labelY: (sy + ty) / 2,
+    };
+  }
+
+  // Target is above source.
+  if (deltaY < 0 && source.y >= target.y + target.height - 12) {
+    const sx = scx;
+    const sy = source.y;
+    const tx = tcx;
+    const ty = target.y + target.height;
+    const dy = Math.max(24, Math.abs(sy - ty) * 0.5);
+    return {
+      path: `M ${sx} ${sy} C ${sx} ${sy - dy}, ${tx} ${ty + dy}, ${tx} ${ty}`,
+      labelX: (sx + tx) / 2 + 6,
+      labelY: (sy + ty) / 2,
+    };
+  }
+
+  // Overlapping boxes fallback.
+  if (Math.abs(deltaX) >= Math.abs(deltaY)) {
+    const right = deltaX >= 0;
+    const sx = right ? source.x + source.width : source.x;
+    const sy = scy;
+    const tx = right ? target.x : target.x + target.width;
+    const ty = tcy;
+    const dx = 28;
+    return {
+      path: right
+        ? `M ${sx} ${sy} C ${sx + dx} ${sy}, ${tx - dx} ${ty}, ${tx} ${ty}`
+        : `M ${sx} ${sy} C ${sx - dx} ${sy}, ${tx + dx} ${ty}, ${tx} ${ty}`,
+      labelX: (sx + tx) / 2,
+      labelY: (sy + ty) / 2 - 6,
+    };
+  }
+
+  const below = deltaY >= 0;
+  const sx = scx;
+  const sy = below ? source.y + source.height : source.y;
+  const tx = tcx;
+  const ty = below ? target.y : target.y + target.height;
+  const dy = 28;
+  return {
+    path: below
+      ? `M ${sx} ${sy} C ${sx} ${sy + dy}, ${tx} ${ty - dy}, ${tx} ${ty}`
+      : `M ${sx} ${sy} C ${sx} ${sy - dy}, ${tx} ${ty + dy}, ${tx} ${ty}`,
+    labelX: (sx + tx) / 2 + 6,
+    labelY: (sy + ty) / 2,
+  };
+}
+
+export function applyNodePositionOverrides(
+  base: GraphLayout,
+  overrides: NodePositionOverrides | null | undefined,
+): GraphLayout {
+  if (!overrides || base.nodes.length === 0) {
+    return base;
+  }
+
+  const cleanOffsets = new Map<string, NodePositionOffset>();
+  for (const [id, offset] of Object.entries(overrides)) {
+    if (!offset) continue;
+    const dx = Number.isFinite(offset.dx) ? offset.dx : 0;
+    const dy = Number.isFinite(offset.dy) ? offset.dy : 0;
+    if (dx !== 0 || dy !== 0) {
+      cleanOffsets.set(id, { dx, dy });
+    }
+  }
+  if (cleanOffsets.size === 0) {
+    return base;
+  }
+
+  const movedIds = new Set<string>();
+  const nextNodes: PositionedNode[] = base.nodes.map((node) => {
+    const offset = cleanOffsets.get(node.id);
+    if (!offset) {
+      return node;
+    }
+    const x = Math.max(FULL_PADDING, node.x + offset.dx);
+    const y = Math.max(FULL_PADDING, node.y + offset.dy);
+    if (x === node.x && y === node.y) {
+      return node;
+    }
+    movedIds.add(node.id);
+    return { ...node, x, y };
+  });
+
+  if (movedIds.size === 0) {
+    return base;
+  }
+
+  let width = base.width;
+  let height = base.height;
+  const byId = new Map<string, PositionedNode>();
+  for (const node of nextNodes) {
+    byId.set(node.id, node);
+    if (movedIds.has(node.id)) {
+      width = Math.max(width, node.x + node.width + FULL_PADDING);
+      height = Math.max(height, node.y + node.height + FULL_PADDING);
+    }
+  }
+
+  const nextEdges: PositionedEdge[] = base.edges.map((edge) => {
+    if (
+      !movedIds.has(edge.source_issue_id) &&
+      !movedIds.has(edge.target_issue_id)
+    ) {
+      return edge;
+    }
+    const source = byId.get(edge.source_issue_id);
+    const target = byId.get(edge.target_issue_id);
+    if (!source || !target) {
+      return edge;
+    }
+    const geom = routeCoordinateEdge(source, target);
+    return { ...edge, ...geom };
+  });
+
+  return {
+    width,
+    height,
+    nodes: nextNodes,
+    edges: nextEdges,
+    layers: base.layers,
+  };
+}
+
 export const FULL_BOX_WIDTH = 184;
 export const FULL_BOX_HEIGHT = 66;
 export const FULL_COLUMN_GAP = 72;
@@ -545,38 +775,7 @@ export function layoutFullGraph(
     const source = byId.get(edge.source_issue_id)!;
     const target = byId.get(edge.target_issue_id)!;
     const directed = edge.type !== "related_to";
-    let path: string;
-    let labelX: number;
-    let labelY: number;
-
-    if (target.column > source.column) {
-      const sx = source.x + source.width;
-      const sy = source.y + source.height / 2;
-      const tx = target.x;
-      const ty = target.y + target.height / 2;
-      const dx = Math.max(24, (tx - sx) * 0.5);
-      path = `M ${sx} ${sy} C ${sx + dx} ${sy}, ${tx - dx} ${ty}, ${tx} ${ty}`;
-      labelX = (sx + tx) / 2;
-      labelY = (sy + ty) / 2 - 6;
-    } else if (target.column === source.column) {
-      const sx = source.x + source.width;
-      const sy = source.y + source.height / 2;
-      const tx = target.x + target.width;
-      const ty = target.y + target.height / 2;
-      const offset = 36 + Math.min(24, Math.abs(ty - sy) * 0.15);
-      path = `M ${sx} ${sy} C ${sx + offset} ${sy}, ${tx + offset} ${ty}, ${tx} ${ty}`;
-      labelX = sx + offset - 6;
-      labelY = (sy + ty) / 2;
-    } else {
-      const sx = source.x + source.width / 2;
-      const sy = source.y;
-      const tx = target.x + target.width / 2;
-      const ty = target.y;
-      const arcY = Math.max(8, Math.min(sy, ty) - 34);
-      path = `M ${sx} ${sy} C ${sx} ${arcY}, ${tx} ${arcY}, ${tx} ${ty}`;
-      labelX = (sx + tx) / 2;
-      labelY = arcY - 2;
-    }
+    const { path, labelX, labelY } = routeColumnEdge(source, target);
 
     return {
       ...edge,
