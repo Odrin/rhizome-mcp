@@ -104,6 +104,8 @@ let activePan: PanState | null = null;
 let activeNodeDrag: NodeDragState | null = null;
 let suppressNextClick = false;
 let suppressTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+let persistTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+let globalDragListenersAttached = false;
 
 const previewSelection = computed(() =>
   props.mode === "preview" ? selectPreviewGraph(props.graph) : null,
@@ -176,7 +178,44 @@ function pruneOverridesForCurrentNodes(
   return next;
 }
 
+function clearPersistTimer() {
+  if (persistTimer !== null) {
+    globalThis.clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+}
+
+function persistPositionsNow() {
+  clearPersistTimer();
+  if (props.mode !== "full" || !props.projectId) return;
+  const pruned = pruneOverridesForCurrentNodes(positionOverrides.value);
+  saveGraphPositions(props.projectId, props.scopeKey, pruned);
+}
+
+function schedulePersistPositions() {
+  clearPersistTimer();
+  persistTimer = globalThis.setTimeout(() => {
+    persistTimer = null;
+    persistPositionsNow();
+  }, 120);
+}
+
+function detachGlobalDragEndListeners() {
+  if (!globalDragListenersAttached || typeof window === "undefined") return;
+  window.removeEventListener("pointerup", endPan);
+  window.removeEventListener("pointercancel", endPan);
+  globalDragListenersAttached = false;
+}
+
+function attachGlobalDragEndListeners() {
+  if (globalDragListenersAttached || typeof window === "undefined") return;
+  window.addEventListener("pointerup", endPan);
+  window.addEventListener("pointercancel", endPan);
+  globalDragListenersAttached = true;
+}
+
 function hydratePositions() {
+  clearPersistTimer();
   if (props.mode !== "full" || !props.projectId) {
     positionOverrides.value = {};
     return;
@@ -185,6 +224,8 @@ function hydratePositions() {
 }
 
 function resetLayout() {
+  clearPersistTimer();
+  detachGlobalDragEndListeners();
   positionOverrides.value = {};
   draggingNodeIds.value = new Set();
   activeNodeDrag = null;
@@ -368,6 +409,7 @@ function onNodePointerDown(payload: {
     nodes: items,
     dragging: false,
   };
+  attachGlobalDragEndListeners();
 }
 
 function onPointerDown(event: PointerEvent) {
@@ -420,6 +462,7 @@ function onPointerMove(event: PointerEvent) {
       }
     }
     positionOverrides.value = nextOverrides;
+    schedulePersistPositions();
     return;
   }
 
@@ -445,11 +488,13 @@ function onPointerMove(event: PointerEvent) {
 function endPan(event: PointerEvent) {
   if (activeNodeDrag && event.pointerId === activeNodeDrag.pointerId) {
     const el = viewportRef.value;
-    if (activeNodeDrag.dragging) {
-      if (props.mode === "full" && props.projectId) {
-        const pruned = pruneOverridesForCurrentNodes(positionOverrides.value);
-        saveGraphPositions(props.projectId, props.scopeKey, pruned);
-      }
+    const wasDragging = activeNodeDrag.dragging;
+    const pointerId = activeNodeDrag.pointerId;
+    activeNodeDrag = null;
+    draggingNodeIds.value = new Set();
+    detachGlobalDragEndListeners();
+    if (wasDragging) {
+      persistPositionsNow();
       suppressNextClick = true;
       clearSuppressTimer();
       suppressTimer = globalThis.setTimeout(() => {
@@ -457,15 +502,13 @@ function endPan(event: PointerEvent) {
         suppressTimer = null;
       }, 0);
       try {
-        if (el?.hasPointerCapture?.(event.pointerId)) {
-          el.releasePointerCapture(event.pointerId);
+        if (el?.hasPointerCapture?.(pointerId)) {
+          el.releasePointerCapture(pointerId);
         }
       } catch {
         // Ignore synthetic events.
       }
     }
-    activeNodeDrag = null;
-    draggingNodeIds.value = new Set();
     return;
   }
 
@@ -545,6 +588,8 @@ watch(viewportRef, (el, _prev, onCleanup) => {
 
 onUnmounted(() => {
   clearSuppressTimer();
+  clearPersistTimer();
+  detachGlobalDragEndListeners();
 });
 </script>
 
@@ -621,6 +666,7 @@ onUnmounted(() => {
       @pointermove="onPointerMove"
       @pointerup="endPan"
       @pointercancel="endPan"
+      @lostpointercapture="endPan"
       @click.capture="onViewportClickCapture"
     >
       <svg

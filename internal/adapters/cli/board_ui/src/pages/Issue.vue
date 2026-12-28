@@ -984,6 +984,8 @@ function setExpanded(key: string, event: Event) {
               <GraphCanvas
                 mode="full"
                 :graph="normalizedIssueGraph"
+                :project-id="props.data.project_id"
+                :scope-key="`issue=${detail.id}`"
                 show-legend
               />
             </div>

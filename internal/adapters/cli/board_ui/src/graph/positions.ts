@@ -18,11 +18,14 @@ export function normalizeGraphPositionScopeKey(
   const params = new URLSearchParams(trimmed);
   const rawEpic = params.get("epic")?.trim() ?? "";
   const rawRoot = params.get("root")?.trim() ?? "";
+  const rawIssue = params.get("issue")?.trim() ?? "";
   let base = "all";
   if (rawEpic) {
     base = `epic:${rawEpic.toUpperCase()}`;
   } else if (rawRoot) {
     base = `root:${rawRoot.toUpperCase()}`;
+  } else if (rawIssue) {
+    base = `issue:${rawIssue.toUpperCase()}`;
   }
 
   const parts = [base];

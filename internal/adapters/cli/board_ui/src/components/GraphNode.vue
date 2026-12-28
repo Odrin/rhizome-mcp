@@ -299,6 +299,8 @@ function onPointerDown(event: PointerEvent): void {
 .graph-node-group.draggable .graph-node-row {
   cursor: grab;
   touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .graph-node-group.dragging .graph-node-row {
   cursor: grabbing;

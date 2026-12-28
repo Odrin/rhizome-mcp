@@ -297,6 +297,7 @@ test("graph position persistence normalizes scope keys, isolates projects, prune
   expect(normalizeGraphPositionScopeKey("epic=issue-1&include_terminal=true")).toBe(
     "epic:ISSUE-1&terminal=1",
   );
+  expect(normalizeGraphPositionScopeKey("issue=01abc")).toBe("issue:01ABC");
   expect(normalizeGraphPositionScopeKey("include_terminal=1&epic=ISSUE-1")).toBe(
     "epic:ISSUE-1&terminal=1",
   );
@@ -982,6 +983,61 @@ test("manual graph positions persist across reload and detail round-trip, isolat
     );
     expect(remainingKeys.some((k) => k.endsWith("::all"))).toBe(false);
     expect(remainingKeys.some((k) => k.includes("::epic:ISSUE-1"))).toBe(true);
+
+    // Dragging and releasing outside .graph-viewport still persists positions.
+    const default2Again = await nodeXY("/issues/ISSUE-2");
+    const box2Outside = await app
+      .locator('.graph-node-row[href="/issues/ISSUE-2"] .node-box')
+      .boundingBox();
+    expect(box2Outside).not.toBeNull();
+    await page.mouse.move(
+      box2Outside!.x + box2Outside!.width / 2,
+      box2Outside!.y + box2Outside!.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(5, 5, { steps: 6 });
+    await page.mouse.up();
+    const afterOutside = await nodeXY("/issues/ISSUE-2");
+    expect(afterOutside).not.toEqual(default2Again);
+    await page.reload();
+    await expect(resetBtn).toBeEnabled();
+    expect(await nodeXY("/issues/ISSUE-2")).toEqual(afterOutside);
+
+    // Issue detail Related graph persists dragged positions across reload.
+    await page.goto(`${fixture.url}/issues/ISSUE-2`);
+    const relatedSummary = app.locator(".issue-side-col .board-panel-body > details > summary").last();
+    await relatedSummary.click();
+    const relReset = app.locator("[data-graph-reset-layout]");
+    const relNodeBox = app.locator('.graph-node-row[href="/issues/ISSUE-2"] .node-box');
+    await relNodeBox.scrollIntoViewIfNeeded();
+    const relDefault = {
+      x: Number.parseFloat((await relNodeBox.getAttribute("x")) ?? "0"),
+      y: Number.parseFloat((await relNodeBox.getAttribute("y")) ?? "0"),
+    };
+    const relBB = await relNodeBox.boundingBox();
+    expect(relBB).not.toBeNull();
+    await page.mouse.move(relBB!.x + relBB!.width / 2, relBB!.y + relBB!.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(
+      relBB!.x + relBB!.width / 2 + 70,
+      relBB!.y + relBB!.height / 2 + 40,
+      { steps: 6 },
+    );
+    await page.mouse.up();
+    const relDragged = {
+      x: Number.parseFloat((await relNodeBox.getAttribute("x")) ?? "0"),
+      y: Number.parseFloat((await relNodeBox.getAttribute("y")) ?? "0"),
+    };
+    expect(Math.abs(relDragged.x - (relDefault.x + 70))).toBeLessThanOrEqual(2);
+    expect(Math.abs(relDragged.y - (relDefault.y + 40))).toBeLessThanOrEqual(2);
+    await expect(relReset).toBeEnabled();
+    await page.reload();
+    await relatedSummary.click();
+    await expect(relReset).toBeEnabled();
+    expect({
+      x: Number.parseFloat((await relNodeBox.getAttribute("x")) ?? "0"),
+      y: Number.parseFloat((await relNodeBox.getAttribute("y")) ?? "0"),
+    }).toEqual(relDragged);
 
     // Denied localStorage degrades gracefully to in-memory drag with zero errors.
     const deniedCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
