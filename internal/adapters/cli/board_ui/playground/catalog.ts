@@ -101,6 +101,12 @@ export const catalog: readonly CatalogItem[] = [
     variants: ["empty", "mixed", "more"],
   },
   {
+    id: "markdown-prose",
+    title: "Markdown prose",
+    example: forSection(IssueDetailExample, "markdown-prose"),
+    variants: ["rich", "hostile", "code-only"],
+  },
+  {
     id: "reservation-list",
     title: "Reservation list",
     example: forSection(IssueDetailExample, "reservation-list"),

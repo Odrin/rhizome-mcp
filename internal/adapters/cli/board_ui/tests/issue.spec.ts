@@ -339,3 +339,177 @@ test("issue detail lease clock ticks live, warns, pauses when hidden, marks stal
     await fixture.close();
   }
 });
+
+test("issue detail renders safe MarkdownProse and keeps authoritative sidebars past >20 activity items", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "empty");
+  const app = page.locator("#board-app");
+  try {
+    await fixture.plan(
+      [
+        {
+          ref: "t1",
+          type: "task",
+          title: "Markdown and sidebars check",
+          status: "ready",
+          priority: "high",
+          description: [
+            "# Context",
+            "#### Subheading",
+            "",
+            "Check **security** and *readability* on ISSUE-1.",
+            "Do not link `ISSUE-99` inside inline code.",
+            "",
+            "- Item one",
+            "1. Step one",
+            "",
+            "> Quoted guidance",
+            "",
+            "```go",
+            'return "ISSUE-88"',
+            "```",
+            "",
+            "<script>window.__issueXss = 1</script>",
+            "<img src=x onerror=\"window.__issueXss = 2\">",
+            "javascript:alert(1)",
+          ].join("\n"),
+        },
+      ],
+      [],
+    );
+
+    // Record a decision and push >20 newer comments so it drops out of Activity.Items.
+    await fixture.call("record_decision", {
+      issue_id: "ISSUE-1",
+      title: "Authoritative sidebar decision",
+      summary: "Keep **decision** visible alongside ISSUE-1.",
+      content: "Full decision body.",
+    });
+    const claim = await fixture.call("claim_issue", {
+      issue_id: "ISSUE-1",
+      lease_seconds: 900,
+    });
+    for (let i = 1; i <= 22; i++) {
+      await fixture.call("add_comment", {
+        issue_id: "ISSUE-1",
+        content: `Newer comment ${i}`,
+      });
+    }
+
+    // Intercept API payload to deterministically assert OpenReviewState freshness/purposes/targetEventId.
+    await page.route("**/api/issues/ISSUE-1", async (route) => {
+      if (route.request().resourceType() !== "fetch") {
+        await route.continue();
+        return;
+      }
+      const headers = { ...route.request().headers() };
+      delete headers["if-none-match"];
+      const resp = await route.fetch({ headers });
+      const body = await resp.json();
+      body.OpenReview = {
+        ID: "01REV000000000000000000001",
+        IssueID: body.Issue.ID,
+        TargetID: "01ATT000000000000000000001",
+        TargetIssueVersion: 3,
+        TargetEventID: 42,
+        Version: 1,
+        Status: "open",
+        SupersedesID: null,
+        ActiveAttemptID: null,
+        ArtifactIDs: [],
+        Purposes: ["security", "correctness"],
+        CreatedAt: "2026-12-28T10:00:00Z",
+        ResolvedAt: null,
+      };
+      body.OpenReviewState = {
+        target_freshness: "stale",
+        review_claimable: false,
+      };
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json; charset=utf-8",
+        headers: { ETag: '"auth-sidebar-test"', "cache-control": "no-store" },
+        body: JSON.stringify(body),
+      });
+    });
+
+    await page.goto(`${fixture.url}/issues/ISSUE-1`);
+    await expect(app.locator(".connection")).toHaveText("Live");
+
+    // MarkdownProse verification.
+    const prose = app.locator(".prose [data-markdown-prose]");
+    await expect(prose.locator("h3")).toContainText("Context");
+    await expect(prose.locator("h4")).toContainText("Subheading");
+    await expect(prose.locator("strong")).toContainText("security");
+    await expect(prose.locator("em")).toContainText("readability");
+    await expect(prose.locator("ul li")).toContainText("Item one");
+    await expect(prose.locator("ol li")).toContainText("Step one");
+    await expect(prose.locator("blockquote")).toContainText("Quoted guidance");
+    await expect(prose.locator("a", { hasText: "ISSUE-1" })).toHaveAttribute(
+      "href",
+      "/issues/ISSUE-1",
+    );
+    await expect(prose.locator("code.md-inline-code")).toContainText("ISSUE-99");
+    await expect(prose.locator("a", { hasText: "ISSUE-99" })).toHaveCount(0);
+    await expect(prose.locator("[data-code-lang]")).toHaveText("go");
+    await expect(prose.locator("[data-code-block] pre code")).toContainText(
+      'return "ISSUE-88"',
+    );
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            (window as unknown as { __copiedCode?: string }).__copiedCode = text;
+          },
+        },
+      });
+    });
+    await prose.locator("[data-code-block]").getByRole("button", { name: "Copy code block" }).click();
+    await expect
+      .poll(() =>
+        page.evaluate(() => (window as unknown as { __copiedCode?: string }).__copiedCode ?? ""),
+      )
+      .toBe('return "ISSUE-88"');
+    await expect(prose.locator("script")).toHaveCount(0);
+    await expect(prose.locator("img")).toHaveCount(0);
+    await expect(prose.locator("a[href^='javascript:']")).toHaveCount(0);
+    expect(
+      await page.evaluate(
+        () => (window as unknown as { __issueXss?: number }).__issueXss ?? null,
+      ),
+    ).toBeNull();
+    await expect(prose).toContainText("<script>window.__issueXss = 1</script>");
+
+    // Trigger fetch route to inject OpenReviewState.
+    await fixture.call("add_comment", {
+      issue_id: "ISSUE-1",
+      content: "Trigger SSE refresh for OpenReviewState",
+    });
+
+    // Authoritative Attempt, Decision, and OpenReview survive >20 activity items.
+    await expect(app.getByRole("heading", { name: "Active attempt" })).toBeVisible();
+    await expect(app.getByText(claim.attempt.id)).toBeAttached();
+    await expect(app.getByText("Authoritative sidebar decision")).toBeVisible();
+    await expect(
+      app.locator('[data-decision-id] [data-markdown-prose] strong'),
+    ).toContainText("decision");
+
+    const freshnessBadge = app.locator("[data-open-review-freshness]");
+    await expect(freshnessBadge).toHaveAttribute(
+      "data-open-review-freshness",
+      "stale",
+    );
+    await expect(freshnessBadge).toHaveText("Stale target");
+    await expect(app.getByText("v3").first()).toBeVisible();
+    await expect(app.getByText("#42").first()).toBeVisible();
+    await expect(app.getByText("security", { exact: true }).first()).toBeVisible();
+    await expect(
+      app.getByText("correctness", { exact: true }).first(),
+    ).toBeVisible();
+  } finally {
+    await fixture.close();
+  }
+});

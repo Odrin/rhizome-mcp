@@ -28,6 +28,7 @@ import GateProgress, {
 import ActivityList from "../components/ActivityList.vue";
 import ReservationList from "../components/ReservationList.vue";
 import GraphCanvas from "../components/GraphCanvas.vue";
+import MarkdownProse from "../components/MarkdownProse.vue";
 
 const props = defineProps<{
   data: IssueDTO;
@@ -120,6 +121,25 @@ watch(
 const expandedSections = ref<Record<string, boolean>>({});
 const gateTarget = ref<ParsedGateHash | null>(null);
 
+const openReviewFreshness = computed<"fresh" | "stale" | "unknown">(() => {
+  const value = detail.value.openReviewState?.targetFreshness;
+  if (value === "fresh" || value === "stale" || value === "unknown") {
+    return value;
+  }
+  return "unknown";
+});
+
+const openReviewFreshnessLabel = computed(() => {
+  if (openReviewFreshness.value === "fresh") return "Fresh";
+  if (openReviewFreshness.value === "stale") return "Stale target";
+  return "Freshness unknown";
+});
+
+const displayDecisions = computed(() => {
+  if (detail.value.decisions.length > 0) return detail.value.decisions;
+  return detail.value.latestDecision ? [detail.value.latestDecision] : [];
+});
+
 // Independent pagination state for activity and reservations (never mutates /api/issues/{id} ETag).
 const olderActivity = ref<NormalizedActivityItem[]>([]);
 const activityCursor = ref<string | null>(null);
@@ -127,6 +147,14 @@ const activityHasMore = ref<boolean>(false);
 const activityLoadedExtra = ref(false);
 const loadingActivity = ref(false);
 const activityError = ref<string | null>(null);
+
+const selectedActivityFilter = ref<string>("all");
+const filteredActivity = ref<NormalizedActivityItem[]>([]);
+const filteredActivityCursor = ref<string | null>(null);
+const filteredActivityHasMore = ref<boolean>(false);
+const loadingFilteredActivity = ref(false);
+const loadingMoreFilteredActivity = ref(false);
+const filteredActivityError = ref<string | null>(null);
 
 const olderReservations = ref<NormalizedReservation[]>([]);
 const reservationsCursor = ref<string | null>(null);
@@ -136,12 +164,28 @@ const loadingReservations = ref(false);
 const reservationsError = ref<string | null>(null);
 
 let activitySeq = 0;
+let filteredActivitySeq = 0;
 let reservationsSeq = 0;
+let activityAbort: AbortController | null = null;
+let filteredActivityAbort: AbortController | null = null;
 let lastActivityHead: NormalizedActivityItem[] = [];
 let lastReservationsHead: NormalizedReservation[] = [];
 
+function abortActivityRequests(): void {
+  if (activityAbort) {
+    activityAbort.abort();
+    activityAbort = null;
+  }
+  if (filteredActivityAbort) {
+    filteredActivityAbort.abort();
+    filteredActivityAbort = null;
+  }
+}
+
 function resetHistoryPagination(): void {
+  abortActivityRequests();
   activitySeq++;
+  filteredActivitySeq++;
   reservationsSeq++;
   olderActivity.value = [];
   activityCursor.value =
@@ -152,6 +196,14 @@ function resetHistoryPagination(): void {
   activityLoadedExtra.value = false;
   loadingActivity.value = false;
   activityError.value = null;
+
+  selectedActivityFilter.value = "all";
+  filteredActivity.value = [];
+  filteredActivityCursor.value = null;
+  filteredActivityHasMore.value = false;
+  loadingFilteredActivity.value = false;
+  loadingMoreFilteredActivity.value = false;
+  filteredActivityError.value = null;
 
   olderReservations.value = [];
   reservationsCursor.value = null;
@@ -233,10 +285,36 @@ const mergedActivity = computed<NormalizedActivityItem[]>(() => {
   return merged;
 });
 
+const displayedActivity = computed<NormalizedActivityItem[]>(() =>
+  selectedActivityFilter.value === "all"
+    ? mergedActivity.value
+    : filteredActivity.value,
+);
+
 const effectiveActivityHasMore = computed(() =>
-  activityLoadedExtra.value
-    ? activityHasMore.value
-    : Boolean(detail.value.hasMoreActivity),
+  selectedActivityFilter.value === "all"
+    ? activityLoadedExtra.value
+      ? activityHasMore.value
+      : Boolean(detail.value.hasMoreActivity)
+    : filteredActivityHasMore.value,
+);
+
+const effectiveActivityLoading = computed(() =>
+  selectedActivityFilter.value === "all"
+    ? false
+    : loadingFilteredActivity.value,
+);
+
+const effectiveActivityLoadingMore = computed(() =>
+  selectedActivityFilter.value === "all"
+    ? loadingActivity.value
+    : loadingMoreFilteredActivity.value,
+);
+
+const effectiveActivityError = computed(() =>
+  selectedActivityFilter.value === "all"
+    ? activityError.value
+    : filteredActivityError.value,
 );
 
 const mergedReservations = computed<NormalizedReservation[]>(() => {
@@ -261,7 +339,111 @@ const effectiveReservationsHasMore = computed(() =>
     : Boolean(detail.value.hasMoreReservations),
 );
 
+async function fetchFilteredActivity(options: { cursor: string | null }): Promise<void> {
+  const entityType = selectedActivityFilter.value;
+  if (entityType === "all") return;
+  if (options.cursor && loadingMoreFilteredActivity.value) return;
+
+  if (filteredActivityAbort) {
+    filteredActivityAbort.abort();
+  }
+  const controller = new AbortController();
+  filteredActivityAbort = controller;
+  const seq = ++filteredActivitySeq;
+  const scrollY = window.scrollY;
+
+  if (options.cursor) {
+    loadingMoreFilteredActivity.value = true;
+  } else {
+    loadingFilteredActivity.value = true;
+  }
+  filteredActivityError.value = null;
+
+  try {
+    const page = await fetchIssueActivityPage(
+      detail.value.id,
+      {
+        cursor: options.cursor,
+        limit: 20,
+        entityTypes: [entityType],
+      },
+      controller.signal,
+    );
+    if (seq !== filteredActivitySeq) return;
+    if (!options.cursor) {
+      filteredActivity.value = page.items;
+    } else {
+      const seen = new Set(
+        filteredActivity.value.map((i) => `${i.entityType}::${i.entityId}`),
+      );
+      for (const item of page.items) {
+        const k = `${item.entityType}::${item.entityId}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          filteredActivity.value.push(item);
+        }
+      }
+      requestAnimationFrame(() => window.scrollTo(window.scrollX, scrollY));
+    }
+    filteredActivityCursor.value = page.nextCursor;
+    filteredActivityHasMore.value = page.hasMore;
+  } catch (err) {
+    if (seq !== filteredActivitySeq) return;
+    if (err instanceof DOMException && err.name === "AbortError") return;
+    filteredActivityError.value =
+      err instanceof Error && err.message.trim()
+        ? err.message.trim()
+        : "Failed to load activity.";
+  } finally {
+    if (seq === filteredActivitySeq) {
+      loadingFilteredActivity.value = false;
+      loadingMoreFilteredActivity.value = false;
+      if (filteredActivityAbort === controller) {
+        filteredActivityAbort = null;
+      }
+    }
+  }
+}
+
+function handleActivityFilterChange(nextFilter: string): void {
+  const normalized = nextFilter.trim() || "all";
+  if (normalized === selectedActivityFilter.value && normalized === "all") {
+    return;
+  }
+  if (filteredActivityAbort) {
+    filteredActivityAbort.abort();
+    filteredActivityAbort = null;
+  }
+  filteredActivitySeq++;
+  loadingFilteredActivity.value = false;
+  loadingMoreFilteredActivity.value = false;
+  filteredActivityError.value = null;
+  filteredActivity.value = [];
+  filteredActivityCursor.value = null;
+  filteredActivityHasMore.value = false;
+  selectedActivityFilter.value = normalized;
+  if (normalized !== "all") {
+    void fetchFilteredActivity({ cursor: null });
+  }
+}
+
+function retryActivity(): void {
+  if (selectedActivityFilter.value === "all") {
+    void loadOlderActivity();
+    return;
+  }
+  void fetchFilteredActivity({
+    cursor:
+      filteredActivity.value.length > 0 ? filteredActivityCursor.value : null,
+  });
+}
+
 async function loadOlderActivity(): Promise<void> {
+  if (selectedActivityFilter.value !== "all") {
+    if (!filteredActivityCursor.value) return;
+    await fetchFilteredActivity({ cursor: filteredActivityCursor.value });
+    return;
+  }
   if (loadingActivity.value) return;
   const cursor = activityLoadedExtra.value
     ? activityCursor.value
@@ -270,15 +452,24 @@ async function loadOlderActivity(): Promise<void> {
       : null;
   if (!cursor && activityLoadedExtra.value) return;
 
+  if (activityAbort) {
+    activityAbort.abort();
+  }
+  const controller = new AbortController();
+  activityAbort = controller;
   const seq = ++activitySeq;
   const scrollY = window.scrollY;
   loadingActivity.value = true;
   activityError.value = null;
   try {
-    const page = await fetchIssueActivityPage(detail.value.id, {
-      cursor,
-      limit: cursor ? 20 : 40,
-    });
+    const page = await fetchIssueActivityPage(
+      detail.value.id,
+      {
+        cursor,
+        limit: cursor ? 20 : 40,
+      },
+      controller.signal,
+    );
     if (seq !== activitySeq) return;
     const seen = new Set(
       olderActivity.value.map((i) => `${i.entityType}::${i.entityId}`),
@@ -296,6 +487,7 @@ async function loadOlderActivity(): Promise<void> {
     requestAnimationFrame(() => window.scrollTo(window.scrollX, scrollY));
   } catch (err) {
     if (seq !== activitySeq) return;
+    if (err instanceof DOMException && err.name === "AbortError") return;
     activityError.value =
       err instanceof Error && err.message.trim()
         ? err.message.trim()
@@ -303,6 +495,9 @@ async function loadOlderActivity(): Promise<void> {
   } finally {
     if (seq === activitySeq) {
       loadingActivity.value = false;
+      if (activityAbort === controller) {
+        activityAbort = null;
+      }
     }
   }
 }
@@ -358,6 +553,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  abortActivityRequests();
   window.removeEventListener("hashchange", syncGateTargetFromHash);
 });
 
@@ -390,25 +586,6 @@ function handleReturnClick(event: MouseEvent) {
       // Fall through to normal href navigation.
     }
   }
-}
-
-function proseBlocks(value: string): { list: boolean; lines: string[] }[] {
-  const blocks: { list: boolean; lines: string[] }[] = [];
-  let separate = false;
-  for (const line of value.split(/\r?\n/)) {
-    if (!line.trim()) {
-      separate = true;
-      continue;
-    }
-    const list = /^[-*]\s+/.test(line.trim());
-    const text = list ? line.trim().replace(/^[-*]\s+/, "") : line;
-    const previous = blocks[blocks.length - 1];
-    if (!separate && previous && previous.list === list)
-      previous.lines.push(text);
-    else blocks.push({ list, lines: [text] });
-    separate = false;
-  }
-  return blocks;
 }
 
 function isExpanded(key: string): boolean {
@@ -506,22 +683,13 @@ function setExpanded(key: string, event: Event) {
           >
             <template v-if="value"
               ><h2>{{ heading }}</h2>
-              <template
-                v-for="(block, index) in proseBlocks(value)"
-                :key="index"
-                ><ul v-if="block.list">
-                  <li v-for="(line, i) in block.lines" :key="i">{{ line }}</li>
-                </ul>
-                <p v-else class="pre-text">
-                  {{ block.lines.join("\n") }}
-                </p></template
-              ></template
+              <MarkdownProse :content="value" /></template
             >
           </template>
         </section>
 
         <SectionPanel v-if="detail.blockedReason" title="Blocked reason">
-          <p class="pre-text blocked-text">{{ detail.blockedReason }}</p>
+          <MarkdownProse :content="detail.blockedReason" class="blocked-text" />
         </SectionPanel>
 
         <SectionPanel
@@ -533,16 +701,21 @@ function setExpanded(key: string, event: Event) {
 
         <SectionPanel
           title="Recent activity"
-          :count="mergedActivity.length"
+          :count="displayedActivity.length"
           class="activity-panel"
         >
           <ActivityList
-            :items="mergedActivity"
+            :items="displayedActivity"
             :has-more="effectiveActivityHasMore"
             :can-load-more="true"
-            :loading-more="loadingActivity"
-            :load-more-error="activityError"
+            :loading="effectiveActivityLoading"
+            :loading-more="effectiveActivityLoadingMore"
+            :load-more-error="effectiveActivityError"
+            :show-filters="true"
+            :active-filter="selectedActivityFilter"
             @load-more="loadOlderActivity"
+            @filter-change="handleActivityFilterChange"
+            @retry="retryActivity"
           />
         </SectionPanel>
       </div>
@@ -709,6 +882,22 @@ function setExpanded(key: string, event: Event) {
           </ul>
         </SectionPanel>
         <SectionPanel v-if="detail.openReview" title="Open review">
+          <div class="open-review-head">
+            <span
+              class="freshness-badge"
+              :class="`freshness-${openReviewFreshness}`"
+              :data-open-review-freshness="openReviewFreshness"
+              >{{ openReviewFreshnessLabel }}</span
+            >
+            <span class="review-target-meta"
+              >v{{ detail.openReview.targetIssueVersion }}</span
+            >
+            <code
+              v-if="detail.openReview.targetEventId !== null"
+              class="review-target-event"
+              >#{{ detail.openReview.targetEventId }}</code
+            >
+          </div>
           <dl class="detail-meta">
             <dt>ID</dt>
             <dd>
@@ -717,19 +906,54 @@ function setExpanded(key: string, event: Event) {
             <dt>Status</dt>
             <dd>{{ detail.openReview.status }}</dd>
             <dt>Target version</dt>
-            <dd>{{ detail.openReview.targetIssueVersion }}</dd>
+            <dd>v{{ detail.openReview.targetIssueVersion }}</dd>
+            <template v-if="detail.openReview.targetEventId !== null">
+              <dt>Target event</dt>
+              <dd>
+                <code>#{{ detail.openReview.targetEventId }}</code>
+              </dd>
+            </template>
+            <template v-if="detail.openReview.purposes.length">
+              <dt>Purposes</dt>
+              <dd class="issue-labels">
+                <span
+                  v-for="purpose in detail.openReview.purposes"
+                  :key="purpose"
+                  class="label-chip"
+                  >{{ purpose }}</span
+                >
+              </dd>
+            </template>
             <dt>Created</dt>
             <dd>{{ detail.openReview.createdAt }}</dd>
           </dl>
         </SectionPanel>
 
-        <SectionPanel v-if="detail.latestDecision" title="Latest decision">
-          <p class="decision-title">
-            <strong>{{ detail.latestDecision.title }}</strong>
-          </p>
-          <p v-if="detail.latestDecision.summary" class="pre-text">
-            {{ detail.latestDecision.summary }}
-          </p>
+        <SectionPanel
+          v-if="displayDecisions.length"
+          :title="detail.decisions.length ? 'Decisions' : 'Latest decision'"
+          :count="detail.decisions.length || undefined"
+        >
+          <ul class="decision-list">
+            <li
+              v-for="decision in displayDecisions"
+              :key="decision.id"
+              class="decision-item"
+              :data-decision-id="decision.id"
+            >
+              <div class="decision-head">
+                <strong class="decision-title">{{ decision.title }}</strong>
+                <span v-if="decision.status" class="decision-status-badge">{{
+                  decision.status
+                }}</span>
+              </div>
+              <MarkdownProse
+                v-if="decision.summary"
+                :content="decision.summary"
+                compact
+              />
+            </li>
+          </ul>
         </SectionPanel>
 
         <SectionPanel title="Reservations" :count="mergedReservations.length">
@@ -915,8 +1139,86 @@ function setExpanded(key: string, event: Event) {
   padding-top: var(--s3);
   border-top: 1px solid var(--line);
 }
+.decision-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--s3);
+}
+.decision-item {
+  display: grid;
+  gap: var(--s1);
+  padding-top: var(--s3);
+  border-top: 1px solid var(--line);
+}
+.decision-item:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+.decision-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s1) var(--s2);
+}
 .decision-title {
-  margin: 0 0 var(--s1);
+  margin: 0;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.decision-status-badge {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--subtle);
+  color: var(--muted);
+  font: var(--small);
+  text-transform: capitalize;
+}
+.open-review-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+  margin-bottom: var(--s3);
+}
+.freshness-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--subtle);
+  color: var(--muted);
+  font: var(--small);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.freshness-badge.freshness-fresh {
+  border-color: color-mix(in srgb, var(--done) 45%, var(--line));
+  background: color-mix(in srgb, var(--done) 10%, var(--panel));
+  color: var(--done);
+}
+.freshness-badge.freshness-stale {
+  border-color: color-mix(in srgb, var(--blocked) 55%, var(--line));
+  background: color-mix(in srgb, var(--blocked) 12%, var(--panel));
+  color: var(--blocked);
+}
+.freshness-badge.freshness-unknown {
+  border-color: var(--line);
+  background: var(--subtle);
+  color: var(--muted);
+}
+.review-target-meta {
+  font: var(--small);
+  color: var(--muted);
+}
+.review-target-event {
+  font: var(--code);
+  color: var(--ink);
 }
 .detail-meta {
   margin: 0;

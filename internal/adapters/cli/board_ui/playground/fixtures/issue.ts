@@ -59,6 +59,44 @@ export const gateFixtures: Record<string, NormalizedGates> = {
   },
 };
 
+export const markdownFixtures: Record<string, string> = {
+  rich: [
+    "# Section overview",
+    "#### Nested heading",
+    "",
+    "Review **critical** details and *edge cases* for ISSUE-42.",
+    "Inline literal `ISSUE-99` must stay code, not a link.",
+    "",
+    "- Unordered item one",
+    "- Unordered item two with ISSUE-7",
+    "",
+    "1. Ordered step one",
+    "2. Ordered step two",
+    "",
+    "> Quoted note mentioning ISSUE-12.",
+    "",
+    "```go",
+    'func check() string { return "ISSUE-88" }',
+    "```",
+  ].join("\n"),
+  hostile: [
+    "Safe reference: ISSUE-42",
+    "",
+    "<script>window.__mdXss = 1</script>",
+    "<img src=x onerror=\"window.__mdXss = 2\">",
+    "[click me](javascript:alert(1))",
+    "javascript:alert(1)",
+    "&lt;b&gt;escaped html&lt;/b&gt;",
+    "Inline `<script>window.__mdXss = 3</script>`",
+  ].join("\n"),
+  "code-only": [
+    "```",
+    'const sample = "ISSUE-7";',
+    "console.log(sample);",
+    "```",
+  ].join("\n"),
+};
+
 export const activityFixtures: Record<
   string,
   { items: NormalizedActivityItem[]; hasMore: boolean }
@@ -71,7 +109,7 @@ export const activityFixtures: Record<
         key: "comment::1",
         entityType: "comment",
         entityId: "01CMT1",
-        summary: "Confirmed webhook retry timeout with the API owner.",
+        summary: "Confirmed **webhook** retry timeout with ISSUE-42.",
         occurredAt: "2026-12-24 10:15:00 UTC",
       },
       {
@@ -80,20 +118,22 @@ export const activityFixtures: Record<
         entityId: "01DEC2",
         summary: "Adopt exponential backoff",
         occurredAt: "2026-12-24 10:10:00 UTC",
+        meta: ["Active"],
       },
       {
         key: "attempt_note::3",
         entityType: "attempt_note",
         entityId: "01NOTE3",
-        summary: "Checkpoint: decoder tests green.",
+        summary: "Checkpoint: `decoder` tests green for ISSUE-42.",
         occurredAt: "2026-12-24 10:05:00 UTC",
       },
       {
         key: "review::4",
         entityType: "review",
         entityId: "01REV4",
-        summary: "open",
+        summary: "Open",
         occurredAt: "2026-12-24 10:00:00 UTC",
+        meta: ["v2", "#14"],
       },
     ],
   },

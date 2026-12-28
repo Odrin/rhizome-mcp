@@ -34,6 +34,20 @@ export interface NormalizedActivityItem {
   entityId: string;
   summary: string;
   occurredAt: string;
+  meta?: string[];
+}
+
+export interface NormalizedDecision {
+  id: string;
+  title: string;
+  summary: string;
+  status: string;
+  createdAt: string;
+}
+
+export interface NormalizedOpenReviewState {
+  targetFreshness: "fresh" | "stale" | "unknown";
+  reviewClaimable: boolean;
 }
 
 export interface NormalizedGraphNode {
@@ -84,14 +98,13 @@ export interface NormalizedIssueDetail {
     id: string;
     status: string;
     targetIssueVersion: number;
+    targetEventId: number | null;
+    purposes: string[];
     createdAt: string;
   } | null;
-  latestDecision: {
-    id: string;
-    title: string;
-    summary: string;
-    status: string;
-  } | null;
+  openReviewState: NormalizedOpenReviewState | null;
+  latestDecision: NormalizedDecision | null;
+  decisions: NormalizedDecision[];
   gates: NormalizedGates;
   reservations: NormalizedReservation[];
   hasMoreReservations: boolean;
@@ -228,6 +241,59 @@ function summarizeActivity(raw: Record<string, unknown>): string {
   }
 }
 
+function summarizeActivityMeta(raw: Record<string, unknown>): string[] {
+  const entityType = nonEmptyString(raw.entity_type) ?? "event";
+  switch (entityType) {
+    case "attempt": {
+      const attempt = asRecord(raw.attempt);
+      if (!attempt) return [];
+      const parts: string[] = [];
+      const kind = nonEmptyString(attempt.Kind);
+      if (kind) parts.push(humanizeActivityText(kind));
+      const status = nonEmptyString(attempt.Status);
+      if (status) parts.push(humanizeActivityText(status));
+      const agent = nonEmptyString(attempt.AgentLabel);
+      if (agent) parts.push(agent);
+      return parts;
+    }
+    case "decision": {
+      const decision = asRecord(raw.decision);
+      const status = nonEmptyString(decision?.status);
+      return status ? [humanizeActivityText(status)] : [];
+    }
+    case "review": {
+      const review = asRecord(raw.review);
+      if (!review) return [];
+      const parts: string[] = [];
+      const version = Number(review.TargetIssueVersion ?? 0);
+      if (Number.isSafeInteger(version) && version > 0) {
+        parts.push(`v${version}`);
+      }
+      const eventId = Number(review.TargetEventID ?? 0);
+      if (Number.isSafeInteger(eventId) && eventId > 0) {
+        parts.push(`#${eventId}`);
+      }
+      return parts;
+    }
+    default:
+      return [];
+  }
+}
+
+function normalizeDecision(raw: unknown): NormalizedDecision | null {
+  const row = asRecord(raw);
+  if (!row) return null;
+  const id = nonEmptyString(row.id);
+  if (!id) return null;
+  return {
+    id,
+    title: String(row.title ?? ""),
+    summary: String(row.summary ?? ""),
+    status: String(row.status ?? ""),
+    createdAt: formatUTC(row.created_at),
+  };
+}
+
 export function normalizeIssueDetail(dto: IssueDTO): NormalizedIssueDetail {
   const issue = dto.Issue as Record<string, unknown>;
   const id = String(issue.ID);
@@ -263,24 +329,45 @@ export function normalizeIssueDetail(dto: IssueDTO): NormalizedIssueDetail {
     : null;
 
   const rawReview = asRecord(dto.OpenReview);
+  const rawTargetEventId = Number(rawReview?.TargetEventID ?? 0);
+  const rawPurposes = Array.isArray(rawReview?.Purposes) ? rawReview.Purposes : [];
   const openReview = rawReview
     ? {
         id: String(rawReview.ID ?? ""),
         status: String(rawReview.Status ?? ""),
         targetIssueVersion: Number(rawReview.TargetIssueVersion ?? 0),
+        targetEventId:
+          Number.isSafeInteger(rawTargetEventId) && rawTargetEventId > 0
+            ? rawTargetEventId
+            : null,
+        purposes: rawPurposes
+          .map((item) => nonEmptyString(item))
+          .filter((item): item is string => Boolean(item)),
         createdAt: formatUTC(rawReview.CreatedAt),
       }
     : null;
 
-  const rawDecision = asRecord(dto.LatestDecision);
-  const latestDecision = rawDecision
-    ? {
-        id: String(rawDecision.id ?? ""),
-        title: String(rawDecision.title ?? ""),
-        summary: String(rawDecision.summary ?? ""),
-        status: String(rawDecision.status ?? ""),
-      }
-    : null;
+  const rawReviewState = asRecord(dto.OpenReviewState);
+  const rawFreshness = rawReviewState?.target_freshness;
+  const openReviewState: NormalizedOpenReviewState | null =
+    openReview && rawReviewState
+      ? {
+          targetFreshness:
+            rawFreshness === "fresh" ||
+            rawFreshness === "stale" ||
+            rawFreshness === "unknown"
+              ? rawFreshness
+              : "unknown",
+          reviewClaimable: rawReviewState.review_claimable === true,
+        }
+      : null;
+
+  const latestDecision = normalizeDecision(dto.LatestDecision);
+  const decisions: NormalizedDecision[] = Array.isArray(dto.Decisions)
+    ? dto.Decisions.map(normalizeDecision).filter(
+        (item): item is NormalizedDecision => item !== null,
+      )
+    : [];
 
   const rawGates = dto.Gates as Record<string, unknown>;
   const reqCount = Number(rawGates.requirement_count ?? 0);
@@ -325,12 +412,14 @@ export function normalizeIssueDetail(dto: IssueDTO): NormalizedIssueDetail {
       const row = entry as Record<string, unknown>;
       const entityType = String(row.entity_type ?? "event");
       const entityId = String(row.entity_id ?? idx);
+      const meta = summarizeActivityMeta(row);
       return {
         key: `${entityType}::${entityId}::${idx}`,
         entityType,
         entityId,
         summary: summarizeActivity(row),
         occurredAt: formatUTC(row.occurred_at),
+        ...(meta.length > 0 ? { meta } : {}),
       };
     },
   );
@@ -382,7 +471,9 @@ export function normalizeIssueDetail(dto: IssueDTO): NormalizedIssueDetail {
     rootIssue,
     latestAttempt,
     openReview,
+    openReviewState,
     latestDecision,
+    decisions,
     gates,
     reservations,
     hasMoreReservations: Boolean(dto.HasMoreReservations),

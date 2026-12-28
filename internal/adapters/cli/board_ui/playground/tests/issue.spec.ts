@@ -55,6 +55,48 @@ test("activity-list and reservation-list handle released times, distinct has-mor
   await page.goto("/playground/?example=activity-list&variant=mixed");
   await expect(page.locator(".activity-row")).toHaveCount(4);
   await expect(page.locator(".activity-more")).toHaveCount(0);
+  await expect(page.locator(".activity-time").first()).toContainText(
+    "2026-12-24 10:15 UTC",
+  );
+  await expect(page.locator(".activity-row").first().getByRole("link", { name: "ISSUE-42" })).toHaveAttribute(
+    "href",
+    "/issues/ISSUE-42",
+  );
+  await expect(page.locator("[data-activity-filter-bar]")).toBeVisible();
+  await page.locator('[data-activity-filter="decision"]').click();
+  await expect(page.locator(".activity-row")).toHaveCount(1);
+  await expect(page.locator(".activity-row").first()).toContainText("Active");
+  await page.locator('[data-activity-filter="all"]').click();
+  await expect(page.locator(".activity-row")).toHaveCount(4);
+
+  await page.goto("/playground/?example=markdown-prose&variant=rich");
+  await expect(page.locator("[data-markdown-prose] h3")).toContainText("Section overview");
+  await expect(page.locator("[data-markdown-prose] h4")).toContainText("Nested heading");
+  await expect(page.locator("[data-markdown-prose] strong")).toContainText("critical");
+  await expect(page.locator("[data-markdown-prose] em")).toContainText("edge cases");
+  await expect(page.locator("[data-markdown-prose] ul li")).toHaveCount(2);
+  await expect(page.locator("[data-markdown-prose] ol li")).toHaveCount(2);
+  await expect(page.locator("[data-markdown-prose] blockquote")).toContainText("ISSUE-12");
+  await expect(page.locator("[data-markdown-prose] a", { hasText: "ISSUE-42" })).toHaveAttribute("href", "/issues/ISSUE-42");
+  // Inline code literal must NOT autolink.
+  await expect(page.locator("[data-markdown-prose] code.md-inline-code")).toContainText("ISSUE-99");
+  await expect(page.locator("[data-markdown-prose] a", { hasText: "ISSUE-99" })).toHaveCount(0);
+  await expect(page.locator("[data-code-lang]")).toHaveText("go");
+  await expect(page.locator("[data-code-block] pre code")).toContainText('return "ISSUE-88"');
+  await expect(page.locator("[data-code-block]").getByRole("button", { name: "Copy code block" })).toBeVisible();
+
+  await page.goto("/playground/?example=markdown-prose&variant=hostile");
+  await expect(page.locator("[data-markdown-prose] script")).toHaveCount(0);
+  await expect(page.locator("[data-markdown-prose] img")).toHaveCount(0);
+  await expect(page.locator("[data-markdown-prose] a[href^='javascript:']")).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { __mdXss?: number }).__mdXss ?? null)).toBeNull();
+  await expect(page.locator("[data-markdown-prose]")).toContainText("<script>window.__mdXss = 1</script>");
+  await expect(page.locator("[data-markdown-prose]")).toContainText("javascript:alert(1)");
+  await expect(page.locator("[data-markdown-prose] a", { hasText: "ISSUE-42" })).toHaveAttribute("href", "/issues/ISSUE-42");
+
+  await page.goto("/playground/?example=markdown-prose&variant=code-only");
+  await expect(page.locator("[data-code-lang]")).toHaveCount(0);
+  await expect(page.locator("[data-code-block] pre code")).toContainText('const sample = "ISSUE-7";');
 
   await page.goto("/playground/?example=activity-list&variant=more");
   await expect(

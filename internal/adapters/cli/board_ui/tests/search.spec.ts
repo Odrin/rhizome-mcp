@@ -424,3 +424,110 @@ test("search live-update banner ignores initial ready, preserves draft typing an
     await fixture.close();
   }
 });
+
+test("search parity filters (Policies, Gate evidence, Epic, Status, Label) sync to URL, Copy link, popstate, and CommandPalette", async ({
+  binary,
+  page,
+}) => {
+  const fixture = await BoardFixture.create(binary, "seeded");
+  const app = page.locator("#board-app");
+  const searchRequests: URL[] = [];
+  page.on("request", (req) => {
+    const url = new URL(req.url());
+    if (url.pathname === "/api/search") {
+      searchRequests.push(url);
+    }
+  });
+  try {
+    await page.goto(`${fixture.url}/search?q=payment`);
+    await expect(app.locator(".connection")).toHaveText("Live");
+
+    // Policies & Gate evidence type buttons are present.
+    await expect(app.getByRole("button", { name: "Policies" })).toBeVisible();
+    await expect(app.getByRole("button", { name: "Gate evidence" })).toBeVisible();
+
+    await app.getByRole("button", { name: "Policies" }).click();
+    await expect(page).toHaveURL(/entity_type=workflow_policy/);
+    await expect.poll(() => searchRequests.length).toBeGreaterThanOrEqual(1);
+    expect(searchRequests.at(-1)!.searchParams.get("entity_type")).toBe("workflow_policy");
+
+    await app.getByRole("button", { name: "Gate evidence" }).click();
+    await expect(page).toHaveURL(/entity_type=gate_evidence/);
+    await expect.poll(() =>
+      searchRequests.some((u) => u.searchParams.get("entity_type") === "gate_evidence"),
+    ).toBe(true);
+
+    // Switch back to All, apply Epic, Status (stored statuses only!), and Label.
+    await app.getByRole("button", { name: "All" }).click();
+    await app.locator("[data-search-epic-input]").fill("ISSUE-1");
+    await app.locator("[data-search-epic-apply]").click();
+    await expect(page).toHaveURL(/epic_id=ISSUE-1/);
+
+    await app.locator('[data-search-status="ready"]').click();
+    await expect(page).toHaveURL(/status=ready/);
+
+    await app.locator("[data-search-label-input]").fill("backend, api");
+    await app.locator("[data-search-label-apply]").click();
+    await expect(page).toHaveURL(/label=backend/);
+    await expect(page).toHaveURL(/label=api/);
+
+    // Copy path reflects all active filters.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            (window as unknown as { __copiedPath?: string }).__copiedPath = text;
+          },
+        },
+      });
+    });
+    await app.getByRole("button", { name: "Copy path" }).click();
+    await expect
+      .poll(() =>
+        page.evaluate(() => (window as unknown as { __copiedPath?: string }).__copiedPath ?? ""),
+      )
+      .toContain("epic_id=ISSUE-1");
+    const copied = await page.evaluate(
+      () => (window as unknown as { __copiedPath?: string }).__copiedPath ?? "",
+    );
+    expect(copied).toContain("status=ready");
+    expect(copied).toContain("label=backend");
+    expect(copied).toContain("label=api");
+
+    // Back button restores prior state.
+    await page.goBack();
+    await expect(page).not.toHaveURL(/label=backend/);
+
+    // Save a view and verify it shows inside CommandPalette.
+    await app.locator("[data-saved-views-toggle]").click();
+    const savedViews = app.locator("[data-saved-views]");
+    await savedViews.getByLabel("View name").fill("Payment view");
+    await savedViews.locator("[data-save-view-btn]").click();
+    await expect(savedViews.locator('[data-saved-view-name="Payment view"]')).toBeVisible();
+
+    // Global CommandPalette: debounced /api/search?limit=8, SavedViews, and ISSUE-2 Enter jump.
+    await page.keyboard.press("Control+k");
+    const palette = page.locator("[data-command-palette]");
+    const paletteInput = page.locator("[data-command-palette-input]");
+    await expect(palette).toBeVisible();
+    await expect(palette.locator('[data-palette-group="views"]')).toContainText("Payment view");
+    await paletteInput.fill("payment");
+    await expect
+      .poll(() =>
+        searchRequests.some(
+          (u) => u.searchParams.get("q") === "payment" && u.searchParams.get("limit") === "8",
+        ),
+      )
+      .toBe(true);
+    await expect(palette.locator('[data-palette-group="search"]').first()).toBeVisible();
+
+    // Direct ISSUE-2 Enter jump navigates to /issues/ISSUE-2.
+    await paletteInput.fill("ISSUE-2");
+    await expect(palette.locator('[data-palette-group="jump"]').first()).toContainText("Go to ISSUE-2");
+    await paletteInput.press("Enter");
+    await expect(page).toHaveURL(/\/issues\/ISSUE-2$/);
+  } finally {
+    await fixture.close();
+  }
+});

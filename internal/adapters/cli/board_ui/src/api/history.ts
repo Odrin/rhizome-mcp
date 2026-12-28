@@ -58,13 +58,20 @@ async function readJSON(url: string, signal?: AbortSignal): Promise<unknown> {
 
 export async function fetchIssueActivityPage(
   identifier: string,
-  options: { cursor?: string | null; limit?: number } = {},
+  options: { cursor?: string | null; limit?: number; entityTypes?: string[] } = {},
   signal?: AbortSignal,
 ): Promise<IssueActivityPageDTO> {
   const params = new URLSearchParams();
   params.set("limit", String(options.limit ?? 20));
   if (options.cursor) {
     params.set("cursor", options.cursor);
+  }
+  const seenTypes = new Set<string>();
+  for (const rawType of options.entityTypes ?? []) {
+    const trimmed = rawType.trim();
+    if (!trimmed || trimmed === "all" || seenTypes.has(trimmed)) continue;
+    seenTypes.add(trimmed);
+    params.append("entity_type", trimmed);
   }
   const encoded = encodeURIComponent(identifier);
   const root = asRecord(

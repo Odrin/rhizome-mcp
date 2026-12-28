@@ -4,6 +4,7 @@ import ThemeSelector from "./ThemeSelector.vue";
 import ConnectionStatus from "./ConnectionStatus.vue";
 import ChangesFeed from "./ChangesFeed.vue";
 import SavedViews from "./SavedViews.vue";
+import CommandPalette from "./CommandPalette.vue";
 import { isIssuesHash } from "../api/issues";
 import { isGraphHash } from "../graph/focus";
 import { useChangesSummary } from "../composables/useChangesSummary";
@@ -18,9 +19,11 @@ const props = withDefaults(
     boardRevision?: string;
     issueDisplayById?: ReadonlyMap<string, string>;
     changesEnabled?: boolean;
+    searchEnabled?: boolean;
   }>(),
   {
     changesEnabled: true,
+    searchEnabled: true,
   },
 );
 const showProjectTools = computed(() => Boolean(props.projectId?.trim()));
@@ -38,6 +41,9 @@ const projectTooltip = computed(() => {
 const changesOpen = ref(false);
 const changesMounted = ref(false);
 const savedViewsOpen = ref(false);
+const paletteOpen = ref(false);
+const paletteInvoker = ref<HTMLElement | null>(null);
+const paletteTriggerRef = ref<HTMLButtonElement | null>(null);
 const changesSummary = useChangesSummary({
   projectId: () => props.projectId,
   boardRevision: () => props.boardRevision ?? "",
@@ -53,6 +59,54 @@ function toggleChanges() {
 function toggleSavedViews() {
   savedViewsOpen.value = !savedViewsOpen.value;
 }
+function openPaletteFromTrigger() {
+  paletteInvoker.value = paletteTriggerRef.value;
+  paletteOpen.value = true;
+}
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+function handleGlobalKeydown(event: KeyboardEvent) {
+  if (
+    (event.metaKey || event.ctrlKey) &&
+    !event.altKey &&
+    !event.shiftKey &&
+    event.key.toLowerCase() === "k"
+  ) {
+    event.preventDefault();
+    if (!paletteOpen.value) {
+      paletteInvoker.value =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : paletteTriggerRef.value;
+    }
+    paletteOpen.value = !paletteOpen.value;
+    return;
+  }
+  if (
+    event.key === "/" &&
+    !event.metaKey &&
+    !event.ctrlKey &&
+    !event.altKey &&
+    !paletteOpen.value
+  ) {
+    if (
+      isEditableElement(document.activeElement) ||
+      isEditableElement(event.target)
+    ) {
+      return;
+    }
+    event.preventDefault();
+    paletteInvoker.value =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : paletteTriggerRef.value;
+    paletteOpen.value = true;
+  }
+}
 function handleUnreadState(payload: { count: number; hasMore: boolean }) {
   changesSummary.syncFromFeed(payload.count, payload.hasMore);
 }
@@ -60,8 +114,14 @@ const hash = ref(props.initialHash ?? location.hash);
 const sync = () => {
   hash.value = location.hash;
 };
-onMounted(() => window.addEventListener("hashchange", sync));
-onUnmounted(() => window.removeEventListener("hashchange", sync));
+onMounted(() => {
+  window.addEventListener("hashchange", sync);
+  window.addEventListener("keydown", handleGlobalKeydown);
+});
+onUnmounted(() => {
+  window.removeEventListener("hashchange", sync);
+  window.removeEventListener("keydown", handleGlobalKeydown);
+});
 const active = computed(() =>
   props.page === "search"
     ? "search"
@@ -156,6 +216,22 @@ const active = computed(() =>
         </nav>
         <div class="board-actions">
           <button
+            ref="paletteTriggerRef"
+            type="button"
+            class="changes-toggle-btn palette-trigger-btn"
+            :aria-expanded="paletteOpen"
+            aria-haspopup="dialog"
+            data-command-palette-trigger
+            @click="openPaletteFromTrigger"
+          >
+            <svg class="icon palette-trigger-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="10" cy="10" r="7" />
+              <path d="m15.2 15.2 5.2 5.2" />
+            </svg>
+            <span>Jump / Search</span>
+            <kbd class="palette-kbd">⌘K</kbd>
+          </button>
+          <button
             v-if="showProjectTools"
             type="button"
             class="changes-toggle-btn"
@@ -209,6 +285,13 @@ const active = computed(() =>
     <footer class="board-wrap board-footer">
       Generated locally by <code>rhizome-mcp board --serve</code>.
     </footer>
+    <CommandPalette
+      :open="paletteOpen"
+      :project-id="projectId"
+      :search-enabled="searchEnabled"
+      :invoker="paletteInvoker"
+      @close="paletteOpen = false"
+    />
   </div>
 </template>
 
@@ -258,12 +341,34 @@ const active = computed(() =>
   .board-actions {
     gap: var(--s2);
   }
+  .palette-kbd {
+    display: none;
+  }
 }
 @media (max-width: 380px) {
   .board-project-name {
     max-width: 10ch;
     padding-left: 6px;
   }
+  .palette-trigger-btn {
+    padding: 4px 8px;
+  }
+}
+.palette-trigger-icon {
+  width: 14px;
+  height: 14px;
+}
+.palette-kbd {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--muted);
+  font: var(--code);
+  font-size: 11px;
+  line-height: 16px;
 }
 .changes-toggle-btn {
   display: inline-flex;

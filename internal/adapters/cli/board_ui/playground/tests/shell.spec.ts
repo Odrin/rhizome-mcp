@@ -174,3 +174,64 @@ test("examples show their prescribed states and active navigation", async ({
       .evaluate((el) => getComputedStyle(el).outlineWidth),
   ).toBe("2px");
 });
+
+test("command palette opens via trigger, Ctrl/Cmd+K, and / outside inputs without calling /api/", async ({
+  page,
+}) => {
+  await page.goto("/playground/?example=shell&variant=overview");
+  const trigger = page.locator("[data-command-palette-trigger]");
+  await expect(trigger).toBeVisible();
+
+  // Trigger opens palette and Escape restores focus.
+  await trigger.click();
+  const dialog = page.locator("[data-command-palette]");
+  const input = page.locator("[data-command-palette-input]");
+  await expect(dialog).toBeVisible();
+  await expect(input).toBeFocused();
+  await expect(dialog.getByRole("option", { name: /Overview/ })).toBeVisible();
+  await expect(dialog.getByRole("option", { name: /Issues/ })).toBeVisible();
+  await expect(dialog.getByRole("option", { name: /Graph/ })).toBeVisible();
+  await expect(dialog.getByRole("option", { name: /Search/ })).toBeVisible();
+
+  // ArrowDown/ArrowUp moves selection across quick-nav options.
+  const firstOpt = dialog.locator('[role="option"]').first();
+  await expect(firstOpt).toHaveAttribute("aria-selected", "true");
+  await input.press("ArrowDown");
+  await expect(firstOpt).toHaveAttribute("aria-selected", "false");
+  await input.press("ArrowUp");
+  await expect(firstOpt).toHaveAttribute("aria-selected", "true");
+
+  // Typing ISSUE-42 shows direct jump first.
+  await input.fill("ISSUE-42");
+  await expect(firstOpt).toContainText("Go to ISSUE-42");
+  await expect(firstOpt).toHaveAttribute("aria-selected", "true");
+
+  // Escape closes and restores focus to trigger.
+  await input.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+
+  // Ctrl+K opens and closes.
+  await page.keyboard.press("Control+k");
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Control+k");
+  await expect(dialog).toHaveCount(0);
+
+  // '/' inside an input does NOT open palette; '/' outside opens it.
+  await page.evaluate(() => {
+    const el = document.createElement("input");
+    el.id = "temp-test-input";
+    document.body.appendChild(el);
+    el.focus();
+  });
+  await page.keyboard.type("/");
+  await expect(dialog).toHaveCount(0);
+  await page.evaluate(() => {
+    document.getElementById("temp-test-input")?.remove();
+    (document.activeElement as HTMLElement | null)?.blur?.();
+  });
+  await page.keyboard.press("/");
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+});

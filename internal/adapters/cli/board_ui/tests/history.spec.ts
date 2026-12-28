@@ -44,6 +44,32 @@ test("loads older activity and reservations independently, retries failures, mer
     await expect(activityRows).toHaveCount(20);
     await expect(resRows).toHaveCount(20);
 
+    // Activity timestamps always include YYYY-MM-DD HH:MM UTC.
+    await expect(app.locator(".activity-time").first()).toHaveText(
+      /^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/,
+    );
+
+    // Entity-type filter bar calls GET /api/issues/{id}/activity?entity_type=... with fresh cursor.
+    const activityUrls: string[] = [];
+    page.on("request", (req) => {
+      if (req.url().includes("/api/issues/") && req.url().includes("/activity")) {
+        activityUrls.push(req.url());
+      }
+    });
+    const filterBar = app.locator("[data-activity-filter-bar]");
+    await expect(filterBar).toBeVisible();
+    await filterBar.locator('[data-activity-filter="comment"]').click();
+    await expect
+      .poll(() =>
+        activityUrls.some((u) => new URL(u).searchParams.get("entity_type") === "comment"),
+      )
+      .toBe(true);
+    await expect(activityRows.first()).toHaveAttribute("data-activity-type", "comment");
+    await expect(activityRows).toHaveCount(20);
+    // Switching back to All restores live head without losing state.
+    await filterBar.locator('[data-activity-filter="all"]').click();
+    await expect(activityRows).toHaveCount(20);
+
     // Induce one transient failure on activity endpoint -> existing 20 rows remain, Retry succeeds.
     let failOnce = true;
     await page.route("**/api/issues/*/activity*", async (route) => {

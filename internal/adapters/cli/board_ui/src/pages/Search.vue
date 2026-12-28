@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { nextTick, onUnmounted, ref, watch } from "vue";
+import { nextTick, onUnmounted, ref, useId, watch } from "vue";
 import { SwitchRoot, SwitchThumb } from "reka-ui";
 import type { SearchDTO } from "../api/decoders";
 import { saveBoardReturnContext } from "../api/issue";
-import { useSearch } from "../composables/useSearch";
+import { SEARCH_UI_STATUSES, useSearch } from "../composables/useSearch";
 import SearchHit from "../components/SearchHit.vue";
 import SectionPanel from "../components/SectionPanel.vue";
 import EmptyState from "../components/EmptyState.vue";
@@ -20,6 +20,8 @@ const props = withDefaults(
 
 const search = useSearch(props.seed);
 const updatesAvailable = ref(false);
+const epicInputId = useId();
+const labelInputId = useId();
 
 const filters = [
   ["all", "All"],
@@ -28,7 +30,13 @@ const filters = [
   ["decision", "Decisions"],
   ["review", "Reviews"],
   ["attempt_note", "Attempt notes"],
+  ["workflow_policy", "Policies"],
+  ["gate_evidence", "Gate evidence"],
 ];
+
+function statusLabel(status: string): string {
+  return status.charAt(0).toUpperCase() + status.slice(1);
+}
 const copyFeedback = ref("");
 const copiedMode = ref<"url" | "path" | null>(null);
 const manualCopyOpen = ref(false);
@@ -257,6 +265,129 @@ function onSearchResultsClick(event: MouseEvent): void {
           role="status"
           >{{ copyFeedback }}</span
         >
+      </div>
+    </div>
+
+    <div class="search-facets" data-search-facets>
+      <div class="facet-field">
+        <label :for="epicInputId">Epic</label>
+        <div class="facet-input-row">
+          <input
+            :id="epicInputId"
+            v-model="search.draftEpicId.value"
+            type="text"
+            placeholder="ISSUE-1"
+            autocomplete="off"
+            data-search-epic-input
+            @keydown.enter.prevent="search.applyEpic()"
+          />
+          <button
+            type="button"
+            class="facet-btn"
+            data-search-epic-apply
+            @click="search.applyEpic()"
+          >
+            Apply
+          </button>
+          <button
+            v-if="search.committedEpicId.value || search.draftEpicId.value"
+            type="button"
+            class="facet-btn secondary"
+            aria-label="Clear epic filter"
+            data-search-epic-clear
+            @click="search.clearEpic()"
+          >
+            Clear
+          </button>
+        </div>
+      </div>
+
+      <div class="facet-field">
+        <label :for="labelInputId">Label</label>
+        <div class="facet-input-row">
+          <input
+            :id="labelInputId"
+            v-model="search.draftLabels.value"
+            type="text"
+            placeholder="backend, api"
+            autocomplete="off"
+            data-search-label-input
+            @keydown.enter.prevent="search.applyLabels()"
+          />
+          <button
+            type="button"
+            class="facet-btn"
+            data-search-label-apply
+            @click="search.applyLabels()"
+          >
+            Apply
+          </button>
+          <button
+            v-if="search.committedLabels.value.length || search.draftLabels.value"
+            type="button"
+            class="facet-btn secondary"
+            aria-label="Clear label filter"
+            data-search-label-clear
+            @click="search.clearLabels()"
+          >
+            Clear
+          </button>
+        </div>
+        <div v-if="search.committedLabels.value.length" class="facet-chips">
+          <button
+            v-for="label in search.committedLabels.value"
+            :key="label"
+            type="button"
+            class="facet-chip"
+            :aria-label="`Remove label ${label}`"
+            @click="search.removeLabel(label)"
+          >
+            {{ label }} ×
+          </button>
+        </div>
+      </div>
+
+      <div class="facet-field facet-status">
+        <span class="facet-group-label">Status</span>
+        <div
+          class="facet-status-pills"
+          role="group"
+          aria-label="Filter results by status"
+          data-search-status-filter
+        >
+          <button
+            v-for="st in SEARCH_UI_STATUSES"
+            :key="st"
+            type="button"
+            class="status-pill"
+            :aria-pressed="search.committedStatuses.value.includes(st)"
+            :data-search-status="st"
+            @click="search.toggleStatus(st)"
+          >
+            {{ statusLabel(st) }}
+          </button>
+          <button
+            v-if="search.committedStatuses.value.length"
+            type="button"
+            class="facet-btn secondary"
+            data-search-status-clear
+            @click="search.clearStatuses()"
+          >
+            Clear
+          </button>
+        </div>
+      </div>
+
+      <div v-if="search.committedIssueId.value" class="facet-chips">
+        <button
+          type="button"
+          class="facet-chip"
+          data-search-issue-chip
+          :aria-label="`Remove issue filter ${search.committedIssueId.value}`"
+          @click="search.clearIssueId()"
+        >
+          Issue: {{ search.committedIssueId.value }} ×
+        </button>
       </div>
     </div>
 
@@ -626,6 +757,121 @@ function onSearchResultsClick(event: MouseEvent): void {
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   font-weight: 600;
+}
+.search-facets {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s3);
+  padding: var(--s3) var(--s4);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  min-width: 0;
+}
+.facet-field {
+  display: grid;
+  gap: var(--s1);
+  min-width: 0;
+}
+.facet-field label,
+.facet-group-label {
+  font: var(--small);
+  font-weight: 500;
+  color: var(--muted);
+}
+.facet-input-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1) var(--s2);
+  min-width: 0;
+}
+.facet-input-row input {
+  flex: 1 1 120px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--canvas);
+  color: var(--ink);
+  font: var(--small);
+}
+.facet-btn {
+  min-height: 30px;
+  padding: 3px 10px;
+  border: 1px solid var(--accent);
+  border-radius: var(--control);
+  background: var(--panel);
+  color: var(--accent);
+  font: var(--small);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.facet-btn.secondary {
+  border-color: var(--line);
+  background: var(--subtle);
+  color: var(--muted);
+}
+.facet-btn:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+.facet-status {
+  grid-column: 1 / -1;
+}
+.facet-status-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1) var(--s2);
+}
+.status-pill {
+  min-height: 28px;
+  padding: 2px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--subtle);
+  color: var(--muted);
+  font: var(--small);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.status-pill:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+.status-pill[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+  color: var(--accent);
+  font-weight: 600;
+}
+.facet-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1);
+}
+.facet-chip {
+  min-height: 24px;
+  padding: 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--subtle);
+  color: var(--ink);
+  font: var(--small);
+  cursor: pointer;
+}
+.facet-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+@media (max-width: 720px) {
+  .search-facets {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .search-field {
   display: grid;

@@ -12,6 +12,7 @@ const fixture = shellFixture(props.variant);
     :initial-hash="variant === 'graph' ? '#graph' : ''"
     :project-id="fixture.projectId"
     :changes-enabled="false"
+    :search-enabled="false"
     connection="connecting"
     ><div class="board-columns">
       <SectionPanel :title="fixture.title" :count="0"
