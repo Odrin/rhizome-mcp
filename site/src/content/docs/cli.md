@@ -287,34 +287,42 @@ Supported flags:
 
 ### `board`
 
-Show a local, read-only status board: issue counts by effective status, currently leased attempts, active reservations, workflow-gate status, blocked issues with reasons, open review requests, and the project's planning graph.
+Print a [terminal summary](/rhizome-mcp/assets/demo/board.png), serve the [live status board](/rhizome-mcp/board/) or export a self-contained HTML snapshot. All three modes are read-only.
 
 ```bash
 rhizome-mcp board
 rhizome-mcp board --format json
 rhizome-mcp board --serve --http-address 127.0.0.1:0
 rhizome-mcp board --output board.html
+rhizome-mcp board --epic ISSUE-42 --preview --format json
+rhizome-mcp board --epic ISSUE-42 --output epic.html
+rhizome-mcp board --root ISSUE-7 --depth 2 --max-nodes 50 --output graph.html
 ```
 
-Supported flags:
+| Flag | Effect |
+| --- | --- |
+| `--format table` or `--format json` | Choose terminal output for the summary or preview. The default is `table`. |
+| `--serve` | Start the local web interface. Incompatible with export, scope and preview flags. |
+| `--http-address HOST:PORT` | Set the loopback listener for `--serve`. Defaults to `127.0.0.1:0`, which selects a free port. |
+| `--output PATH` | Write offline HTML with tables, inline SVG and Mermaid source. |
+| `--epic ID` | Select an unarchived epic and its non-archived children, up to 500 nodes. |
+| `--root ID` | Select a graph fragment around an unarchived issue. |
+| `--depth N` | Limit graph traversal to 0–5 hops. Requires `--root`. |
+| `--max-nodes N` | Limit the fragment to 1–500 nodes. Requires `--root`. |
+| `--preview` | List included issues, truncation and cross-boundary counts. Requires a scope and cannot be combined with `--output`. |
 
-- `--format table|json`
-- `--serve` (serve the board as a loopback-only local UI over HTTP)
-- `--output PATH` (write a fully self-contained HTML board snapshot to this path)
-- `--http-address HOST:PORT` (default `127.0.0.1:0` when `--serve` is used)
+Omit both selectors for a full board. For a subset, provide exactly one of `--epic` or `--root` with an `ISSUE-N` identifier or ULID. Empty, invalid, unknown or archived targets and out-of-range limits exit with code `2` without creating or overwriting the output file.
 
-`--serve` and `--output` are mutually exclusive.
-
-When `--serve` is selected, the process prints a canonical loopback URL (`http://127.0.0.1:<port>/`) to stdout and stays alive until Ctrl+C or SIGTERM. The served server exposes:
+With `--serve`, the process prints a loopback URL (`http://127.0.0.1:<port>/`) to stdout and runs until Ctrl+C or SIGTERM. The main routes include:
 
 - `GET /` — interactive status board UI using Server-Sent Events (`GET /api/events`) for live updates with automatic polling fallback and semantic `ETag` / `If-None-Match` (`304 Not Modified`) conditional refreshes.
 - `GET /search` and `GET /api/search` — FTS5 search interface (`q`, `entity_type`, `limit`, `cursor`, `snippet_length`, `include_archived`).
 - `GET /issues/{id}` and `GET /api/issues/{id}` — issue-detail pages and JSON (including archived issues), attempts, activity, and related issues.
 - `GET /api/board` — full board JSON with semantic `ETag` support.
+- `GET /api/issue-list`, `GET /api/graph` and `GET /api/changes` — filtered issues, scoped graph data and project changes.
+- `GET /api/issues/{id}/activity` and `GET /api/issues/{id}/reservations` — independently paginated history for one issue.
 
 The listener is loopback-only and enforces strict Host/Origin validation and `Content-Security-Policy` headers (see [docs/13-status-board.md](https://github.com/Odrin/rhizome-mcp/blob/main/docs/13-status-board.md)).
-
-`--output` writes a fully self-contained, offline static HTML snapshot with tables, an inline SVG rendering of the planning graph (no JavaScript), and the graph's Mermaid source in a collapsible section, with zero external network dependencies.
 
 ### `maintenance release-attempt`
 

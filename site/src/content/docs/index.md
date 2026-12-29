@@ -15,12 +15,23 @@ It works with agents from different products at once — Claude Code, Codex, Git
 
 *Recorded from real server output by [`demo/record.sh`](https://github.com/Odrin/rhizome-mcp/blob/main/demo/README.md) — nothing staged.*
 
+## See what your agents are working on
+
+Run `rhizome-mcp board --serve` in an initialized project and open the local URL. The **Status board** shows active agents, reserved files and lease times alongside the planning graph. It updates as work changes.
+
+<div class="board-shot">
+  <a class="board-shot-light" href="/rhizome-mcp/assets/demo/board-ui.png"><img src="/rhizome-mcp/assets/demo/board-ui.png" width="2440" height="1634" loading="lazy" alt="Payments board with two active agents, a dependency graph, and separate entry points for implementation and review."></a>
+  <a class="board-shot-dark" href="/rhizome-mcp/assets/demo/board-ui-dark.png"><img src="/rhizome-mcp/assets/demo/board-ui-dark.png" width="2440" height="1634" loading="lazy" alt="Payments board with two active agents, a dependency graph, and separate entry points for implementation and review."></a>
+</div>
+
+Two tasks are **Ready**, but only one appears under **Work**. [Follow the dependency in the graph](/rhizome-mcp/board/#trace-a-blocker) to see why, or [copy a review prompt](/rhizome-mcp/board/#hand-off-a-review) for another agent.
+
 ## Why teams and agents adopt it
 
 - **Crash-safe claiming.** Issues are claimed atomically with renewable leases. `in_progress` is never stored — it is derived from an active lease, so a vanished agent cannot lock an issue forever. A partial unique index guarantees at most one active attempt per issue at the database level.
 - **Token-efficient by contract.** Compact list projections keep a 100-issue page under 64 KiB (enforced by integration tests), graph nodes exclude free-text bodies at the SQL layer, search returns bounded snippets, `get_changes` provides delta sync, and `get_work_context` plus `rhizome://.../brief` resources deliver curated bounded context.
 - **Durable project memory.** Checkpoints with `next_steps`, supersedable decision records, append-only event history, and FTS5 full-text search let a fresh session resume from the last checkpoint instead of re-deriving state.
-- **Version-pinned review workflow.** Review requests freeze an exact issue version and event position, making approval of modified work structurally impossible.
+- **Version-pinned review workflow.** Each request pins an issue version and event position. Rhizome rejects stale approvals. Reviewers verify the code and artifacts.
 
   <details>
   <summary>Watch a stale review approval get refused</summary>
@@ -38,10 +49,6 @@ It works with agents from different products at once — Claude Code, Codex, Git
 
   </details>
 
-- **Human observability without a hosted server.** `rhizome-mcp board` prints live leases, blockers, and the review queue in the terminal, exports a self-contained HTML snapshot (`--output`), or serves a loopback-only live UI (`--serve` with SSE updates).
-
-![rhizome-mcp board on a seeded project: status counts, two live leased attempts, an active directory reservation, and blocked issues with reasons](/rhizome-mcp/assets/demo/board.png)
-
 ## What the runtime looks like
 
 - **One static binary, one SQLite database per project** stored outside the repository in the platform application-data directory (`<application-data>/rhizome-mcp/projects/<project-id>/tasks.db`).
@@ -52,7 +59,8 @@ It works with agents from different products at once — Claude Code, Codex, Git
 
 ## Start here
 
-- [Quick start](/rhizome-mcp/quick-start/) — install via `npx`, Claude Code plugin, VS Code extension, or native binary, initialize `.agent-tracker.json`, and connect 8 MCP clients.
+- [Quick start](/rhizome-mcp/quick-start/) — install Rhizome, initialize your project and connect an MCP client.
+- [Status board](/rhizome-mcp/board/) — find available work, inspect dependencies and share an offline snapshot.
 - [Workflow guide](/rhizome-mcp/workflow/) — safe `open_project`, claim, checkpoint, resource reservation, review, and gate cycles.
 - [Project routing](/rhizome-mcp/project-routing/) — stateless `project_ref` routing across repositories (`project_root` or marker `project_id`).
 - [Why coding agents need leases](/rhizome-mcp/why-agents-need-leases/) — architectural deep dive into expiring leases, derived `in_progress`, and SQLite concurrency.

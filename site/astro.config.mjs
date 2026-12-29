@@ -73,6 +73,7 @@ export default defineConfig({
           label: 'Guides',
           items: [
             { label: 'Quick start', slug: 'quick-start' },
+            { label: 'Status board', slug: 'board' },
             { label: 'Workflow guide', slug: 'workflow' },
             { label: 'Project routing', slug: 'project-routing' },
           ],

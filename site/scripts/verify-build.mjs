@@ -12,6 +12,7 @@ const BASE_ORIGIN = 'https://odrin.github.io/rhizome-mcp/';
 const contentPages = [
   { file: 'index.html', canonical: BASE_ORIGIN },
   { file: 'quick-start/index.html', canonical: `${BASE_ORIGIN}quick-start/` },
+  { file: 'board/index.html', canonical: `${BASE_ORIGIN}board/` },
   { file: 'workflow/index.html', canonical: `${BASE_ORIGIN}workflow/` },
   { file: 'project-routing/index.html', canonical: `${BASE_ORIGIN}project-routing/` },
   { file: 'cli/index.html', canonical: `${BASE_ORIGIN}cli/` },
@@ -33,6 +34,10 @@ const requiredFiles = [
   'assets/demo/review-superseded.gif',
   'assets/demo/reservation-conflict.gif',
   'assets/demo/board.png',
+  'assets/demo/board-ui.png',
+  'assets/demo/board-ui-dark.png',
+  'assets/demo/board-graph.png',
+  'assets/demo/board-graph-dark.png',
   'favicon/site.webmanifest',
   'favicon/favicon.ico',
 ];

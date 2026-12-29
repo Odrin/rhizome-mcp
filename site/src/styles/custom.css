@@ -18,6 +18,24 @@
   box-shadow: 0 12px 30px rgba(15, 76, 129, 0.12);
 }
 
+/* Follow Starlight's manual theme selection as well as the system default. */
+.sl-markdown-content .board-shot a {
+  display: block;
+  margin: 0;
+  cursor: zoom-in;
+}
+
+:root[data-theme='light'] .board-shot-dark,
+:root:not([data-theme='light']) .board-shot-light {
+  display: none;
+}
+
+.sl-markdown-content .board-shot img {
+  width: 100%;
+  height: auto;
+  margin: 0;
+}
+
 .sl-markdown-content img[alt='rhizome-mcp logo'] {
   max-width: 520px;
   width: 100%;

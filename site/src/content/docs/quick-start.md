@@ -176,15 +176,17 @@ For a deeper integrity check:
 rhizome-mcp doctor --full
 ```
 
-To inspect live leases, blockers, open review requests, and the planning graph:
+## Open the status board
+
+From your initialized repository, start the local board and open the URL printed in the terminal.
 
 ```bash
-rhizome-mcp board                        # terminal summary
-rhizome-mcp board --serve                # interactive local UI with SSE live updates
-rhizome-mcp board --output board.html    # self-contained offline HTML snapshot
+rhizome-mcp board --serve
 ```
 
-See [`board`](/rhizome-mcp/cli/#board) in the CLI reference for full details.
+Using npm? Run `npx rhizome-mcp board --serve`. In the VS Code extension, choose **Rhizome: Open Status Board** from the Command Palette.
+
+Start with **Entry points** to see what an agent can claim. The [status board guide](/rhizome-mcp/board/) walks through a blocked task, a review handoff and an offline export. Press `Ctrl+C` to stop the CLI server.
 
 ## Optional loopback HTTP transport
 
