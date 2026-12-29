@@ -1327,6 +1327,42 @@ func (w *sseDeadlineRecorderWriter) SetWriteDeadline(deadline time.Time) error {
 	return w.deadlineErr
 }
 
+func (w *sseDeadlineRecorderWriter) WriteHeader(code int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.ResponseRecorder.WriteHeader(code)
+}
+
+func (w *sseDeadlineRecorderWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *sseDeadlineRecorderWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.ResponseRecorder.Flush()
+}
+
+func (w *sseDeadlineRecorderWriter) BodyString() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.ResponseRecorder.Body.String()
+}
+
+func waitForSSEBodyContains(t *testing.T, rec *sseDeadlineRecorderWriter, substr string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(rec.BodyString(), substr) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("SSE body = %q, want substring %q before timeout", rec.BodyString(), substr)
+}
+
 type sseFailingResponseWriter struct {
 	header          http.Header
 	status          int
@@ -1536,20 +1572,20 @@ func TestBoardHTTPHandlerEventsHeadersMethodAndServiceUnavailable(t *testing.T) 
 				keepaliveInterval: time.Second,
 			}).ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/events", nil).WithContext(streamCtx))
 		}()
-		time.Sleep(15 * time.Millisecond)
+		waitForSSEBodyContains(t, rec2, `"wm-a"`)
 		svc.wmMu.Lock()
 		svc.wmErr = errors.New("transient")
 		svc.wmMu.Unlock()
-		time.Sleep(15 * time.Millisecond)
+		waitForSSEBodyContains(t, rec2, "event: board_error")
 		svc.wmMu.Lock()
 		svc.wmErr = nil
 		svc.watermark = "wm-b"
 		svc.wmMu.Unlock()
-		time.Sleep(20 * time.Millisecond)
+		waitForSSEBodyContains(t, rec2, `"wm-b"`)
 		streamCancel()
 		<-done
-		if !strings.Contains(rec2.Body.String(), `"wm-b"`) {
-			t.Fatalf("SSE body after transient error recovery = %q, want wm-b", rec2.Body.String())
+		if !strings.Contains(rec2.BodyString(), `"wm-b"`) {
+			t.Fatalf("SSE body after transient error recovery = %q, want wm-b", rec2.BodyString())
 		}
 	})
 
@@ -1565,7 +1601,7 @@ func TestBoardHTTPHandlerEventsHeadersMethodAndServiceUnavailable(t *testing.T) 
 				keepaliveInterval: time.Second,
 			}).ServeHTTP(rec, req)
 		}()
-		time.Sleep(25 * time.Millisecond)
+		waitForSSEBodyContains(t, rec, "retry: 2000\n\nevent: ready\n")
 		cancel()
 		<-done
 
@@ -1575,8 +1611,8 @@ func TestBoardHTTPHandlerEventsHeadersMethodAndServiceUnavailable(t *testing.T) 
 		if len(calls) != 1 || !calls[0].IsZero() {
 			t.Fatalf("SetWriteDeadline calls = %v, want single zero time", calls)
 		}
-		if !strings.Contains(rec.Body.String(), "retry: 2000\n\nevent: ready\n") {
-			t.Fatalf("SSE initial body = %q, missing retry/ready frames", rec.Body.String())
+		if !strings.Contains(rec.BodyString(), "retry: 2000\n\nevent: ready\n") {
+			t.Fatalf("SSE initial body = %q, missing retry/ready frames", rec.BodyString())
 		}
 	})
 }
