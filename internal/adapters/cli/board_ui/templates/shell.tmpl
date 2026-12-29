@@ -1,0 +1,22 @@
+{{define "boardAppShell"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}}</title>
+{{template "themePrepaint" .View}}
+<style>{{.Style}}</style>
+<style>{{.AppStyle}}</style>
+</head>
+<body>
+{{template "themeControls" .View}}
+{{template "themeInit" .View}}
+<main data-board-main data-board-endpoint="{{.Endpoint}}" data-board-route="{{.Route}}"{{if .BoardETag}} data-board-etag="{{.BoardETag}}"{{end}}>
+{{if eq .Page "issue"}}{{template "boardIssueContent" .View}}{{else}}{{template "boardServedContent" .View}}{{end}}
+</main>
+<main id="board-app" hidden></main>
+<template id="board-bootstrap">{{.Bootstrap}}</template>
+<footer>Generated locally by <code>rhizome-mcp board --serve</code>.</footer>
+<script>{{.AppScript}}</script>
+</body>
+</html>{{end}}

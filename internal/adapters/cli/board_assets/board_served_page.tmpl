@@ -1,14 +1,4 @@
-{{define "boardServedPage"}}<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{.Title}}</title>
-<style>{{.Style}}</style>
-</head>
-<body>
-<main data-board-main data-board-endpoint="/api/board" data-board-route="/" data-board-etag="{{.BoardETag}}">
-<h1>{{.Title}}</h1>
+{{define "boardServedContent"}}<h1>{{.Title}}</h1>
 <p class="generated">Generated {{.GeneratedAt}}</p>
 <section data-board-search-section>
 <h2>Search</h2>
@@ -51,10 +41,4 @@
 <pre>{{.PlanningGraphMermaid}}</pre>
 </details>
 </section>
-</main>
-<script>{{.LiveRefreshScript}}</script>
-<script>{{.SearchScript}}</script>
-<footer>Generated locally by <code>rhizome-mcp board --serve</code>.</footer>
-</body>
-</html>
 {{end}}

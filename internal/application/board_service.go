@@ -61,7 +61,15 @@ func (service *BoardService) GetBoardWatermark(ctx context.Context) (string, err
 		return "", err
 	}
 	result.GeneratedAt = time.Time{}
-	payload, err := json.Marshal(result)
+	payload, err := json.Marshal(struct {
+		domain.BoardResult
+		IssueDisplayIDs map[string]string `json:"issue_display_ids,omitempty"`
+		IssueTitles     map[string]string `json:"issue_titles,omitempty"`
+	}{
+		BoardResult:     result,
+		IssueDisplayIDs: result.IssueDisplayIDs,
+		IssueTitles:     result.IssueTitles,
+	})
 	if err != nil {
 		return "", err
 	}
@@ -175,6 +183,7 @@ func (loader *composedBoardSnapshotLoader) LoadBoardSnapshot(ctx context.Context
 		reviewRequests[index] = item.Request
 	}
 	issueDisplayIDs := make(map[string]string)
+	issueTitles := make(map[string]string)
 	issueIDs := make([]string, 0, len(reviewRequests)+len(activeReservations))
 	seenIssueIDs := make(map[string]struct{}, cap(issueIDs))
 	addIssueID := func(issueID string) {
@@ -194,6 +203,7 @@ func (loader *composedBoardSnapshotLoader) LoadBoardSnapshot(ctx context.Context
 		if err != nil {
 			return domain.BoardResult{}, err
 		}
+		issueTitles[issueID] = issue.Title
 		displayID := strings.TrimSpace(issue.DisplayID)
 		if displayID == "" && issue.SequenceNo > 0 {
 			identifier, err := domain.ParseIssueIdentifier(fmt.Sprintf("ISSUE-%d", issue.SequenceNo))
@@ -227,6 +237,7 @@ func (loader *composedBoardSnapshotLoader) LoadBoardSnapshot(ctx context.Context
 		ReviewRequests:     reviewRequests,
 		PlanningGraph:      planningGraph,
 		IssueDisplayIDs:    issueDisplayIDs,
+		IssueTitles:        issueTitles,
 		Truncation: domain.BoardTruncation{
 			BlockedIssues:      blockedPage.HasMore,
 			ActiveAttempts:     activeAttemptList.HasMore,

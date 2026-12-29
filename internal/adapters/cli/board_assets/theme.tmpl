@@ -1,0 +1,40 @@
+{{define "themeControls"}}<fieldset class="theme-controls"><legend>Theme</legend>
+<label title="System"><input type="radio" name="theme" id="theme-system" value="system" aria-label="System" checked><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg></label>
+<label title="Light"><input type="radio" name="theme" id="theme-light" value="light" aria-label="Light"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.6 1.6M20 4l-1.6 1.6M4 20l1.6-1.6m12.8 0L20 20"/></svg></label>
+<label title="Dark"><input type="radio" name="theme" id="theme-dark" value="dark" aria-label="Dark"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10Z"/></svg></label>
+</fieldset>{{end}}
+{{define "themePrepaint"}}<script>
+(function () {
+  try {
+    var theme = localStorage.getItem("rhizome.board.theme");
+    if (theme === "light" || theme === "dark") {
+      document.documentElement.dataset.theme = theme;
+    }
+  } catch (error) {
+    // System theme remains available when storage is denied.
+  }
+})();
+</script>{{end}}
+{{define "themeInit"}}<script>
+(function () {
+  var root = document.documentElement;
+  var controls = document.querySelector(".theme-controls");
+  var theme = root.dataset.theme;
+  if (theme === "light" || theme === "dark") {
+    document.getElementById("theme-" + theme).checked = true;
+  }
+  delete root.dataset.theme;
+  controls.addEventListener("change", function (event) {
+    if (event.target.name !== "theme") return;
+    try {
+      if (event.target.value === "system") {
+        localStorage.removeItem("rhizome.board.theme");
+      } else {
+        localStorage.setItem("rhizome.board.theme", event.target.value);
+      }
+    } catch (error) {
+      // The radio still controls this document when storage is denied.
+    }
+  });
+})();
+</script>{{end}}

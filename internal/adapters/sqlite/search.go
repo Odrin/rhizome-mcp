@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 
@@ -85,12 +86,12 @@ func (repository *SearchRepository) Search(ctx context.Context, command ports.Se
 
 		statement := `WITH matches AS MATERIALIZED (
 			SELECT search_index.rowid AS fts_rowid, search_index.entity_type, search_index.entity_id,
-				bm25(search_index) AS score
+				issues.sequence_no, bm25(search_index) AS score
 			FROM search_index
 			LEFT JOIN issues ON issues.id = search_index.issue_id
 			WHERE ` + strings.Join(where, " AND ") + `
 		), page AS MATERIALIZED (
-		SELECT fts_rowid, entity_type, entity_id, score
+		SELECT fts_rowid, entity_type, entity_id, sequence_no, score
 		FROM matches`
 		queryArgs := make([]any, 0, len(args)+6)
 		queryArgs = append(queryArgs, args...)
@@ -102,7 +103,7 @@ func (repository *SearchRepository) Search(ctx context.Context, command ports.Se
 		statement += ` ORDER BY score ASC, entity_type ASC, entity_id ASC LIMIT ?
 		)
 		SELECT page.entity_type, page.entity_id, search_index.issue_id, search_index.title,
-			substr(snippet(search_index, -1, '[', ']', '...', 64), 1, ?) AS snippet, page.score
+			substr(snippet(search_index, -1, '[', ']', '...', 64), 1, ?) AS snippet, page.score, page.sequence_no
 		FROM page CROSS JOIN search_index
 		WHERE search_index.rowid = page.fts_rowid AND search_index MATCH ?
 		ORDER BY page.score ASC, page.entity_type ASC, page.entity_id ASC`
@@ -204,12 +205,72 @@ func (repository *SearchRepository) GetChanges(ctx context.Context, command port
 		} else {
 			result.NextEventID = result.LatestEventID
 		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := populateChangeIssueMetadata(ctx, query, &result); err != nil {
+			return err
+		}
 		return nil
 	})
 	if err != nil {
 		return domain.ChangesPage{}, err
 	}
 	return domain.CloneChangesPage(result), nil
+}
+
+func populateChangeIssueMetadata(ctx context.Context, query Queryer, page *domain.ChangesPage) error {
+	issueIDs := make([]string, 0, len(page.Events))
+	seen := make(map[string]struct{}, len(page.Events))
+	for _, event := range page.Events {
+		if event.IssueID == nil || *event.IssueID == "" {
+			continue
+		}
+		if _, exists := seen[*event.IssueID]; exists {
+			continue
+		}
+		seen[*event.IssueID] = struct{}{}
+		issueIDs = append(issueIDs, *event.IssueID)
+	}
+	if len(issueIDs) == 0 {
+		return nil
+	}
+	displayIDs := make(map[string]string, len(issueIDs))
+	titles := make(map[string]string, len(issueIDs))
+	if err := forEachSQLiteChunk(issueIDs, func(chunk []string) error {
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := query.QueryContext(ctx, `SELECT id, sequence_no, title
+			FROM issues
+			WHERE id IN (`+graphPlaceholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				issueID, title string
+				sequenceNo     int64
+			)
+			if err := rows.Scan(&issueID, &sequenceNo, &title); err != nil {
+				return searchCorrupt(err)
+			}
+			identifier, err := domain.ParseIssueIdentifier(fmt.Sprintf("ISSUE-%d", sequenceNo))
+			if err != nil {
+				return searchCorruptField(err, "sequence_no", "INVALID_VALUE")
+			}
+			displayIDs[issueID] = identifier.Value
+			titles[issueID] = title
+		}
+		return rows.Err()
+	}); err != nil {
+		return err
+	}
+	page.IssueDisplayIDs = displayIDs
+	page.IssueTitles = titles
+	return nil
 }
 
 func resolveSearchIssueID(ctx context.Context, query Queryer, raw string) (string, error) {
@@ -249,7 +310,8 @@ func scanSearchResult(scanner scanner) (domain.SearchResult, error) {
 	var entityType, entityID, title, snippet string
 	var issueID sql.NullString
 	var score float64
-	if err := scanner.Scan(&entityType, &entityID, &issueID, &title, &snippet, &score); err != nil {
+	var sequenceNo sql.NullInt64
+	if err := scanner.Scan(&entityType, &entityID, &issueID, &title, &snippet, &score, &sequenceNo); err != nil {
 		return domain.SearchResult{}, searchCorrupt(err)
 	}
 	kind := domain.SearchEntityType(entityType)
@@ -282,7 +344,12 @@ func scanSearchResult(scanner scanner) (domain.SearchResult, error) {
 	if math.IsNaN(score) || math.IsInf(score, 0) {
 		return domain.SearchResult{}, searchCorruptField(nil, "score", "INVALID_VALUE")
 	}
+	displayID := ""
+	if issueID.Valid && sequenceNo.Valid && sequenceNo.Int64 > 0 {
+		displayID = fmt.Sprintf("ISSUE-%d", sequenceNo.Int64)
+	}
 	return domain.SearchResult{
+		IssueDisplayID: displayID, IssueOwnerMissing: issueID.Valid && !sequenceNo.Valid,
 		EntityType: kind, EntityID: entityID, IssueID: nullableStringPointer(issueID),
 		Title: title, Snippet: snippet, Score: score,
 	}, nil

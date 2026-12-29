@@ -361,3 +361,46 @@ func TestBoardStaticAndServedViewModelsShareCommonContentAndLinkBehavior(t *test
 		}
 	}
 }
+
+func TestBoardViewModelTitlesIncludeProjectNameWhenSet(t *testing.T) {
+	projectName := "  Rhizome Demo  "
+	blankName := "   "
+
+	boardWithName := domain.BoardResult{ProjectName: &projectName}
+	boardBlank := domain.BoardResult{ProjectName: &blankName}
+	boardNil := domain.BoardResult{}
+
+	if got := newBoardServedPageViewModel(boardWithName, servedBoardSearchState{}).Title; got != "Rhizome Demo · Overview — Rhizome" {
+		t.Fatalf("served board title with project = %q", got)
+	}
+	if got := newBoardServedPageViewModel(boardBlank, servedBoardSearchState{}).Title; got != "Overview — Rhizome" {
+		t.Fatalf("served board title with blank project = %q", got)
+	}
+	if got := newBoardServedPageViewModel(boardNil, servedBoardSearchState{}).Title; got != "Overview — Rhizome" {
+		t.Fatalf("served board title without project = %q", got)
+	}
+	if got := newBoardStaticPageViewModel(boardWithName).Title; got != "Rhizome status board" {
+		t.Fatalf("static board title = %q, want %q", got, "Rhizome status board")
+	}
+
+	detailWithName := domain.IssueDetail{
+		ProjectName: &projectName,
+		Issue:       domain.Issue{ID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", DisplayID: "ISSUE-42"},
+	}
+	detailBlank := domain.IssueDetail{
+		ProjectName: &blankName,
+		Issue:       domain.Issue{ID: "01ARZ3NDEKTSV4RRFFQ69G5FAV", DisplayID: "ISSUE-42"},
+	}
+	detailNoDisplay := domain.IssueDetail{
+		Issue: domain.Issue{ID: "01ARZ3NDEKTSV4RRFFQ69G5FAV"},
+	}
+	if got := newIssueDetailPageViewModel(detailWithName).Title; got != "ISSUE-42 · Rhizome Demo — Rhizome" {
+		t.Fatalf("issue detail title with project = %q", got)
+	}
+	if got := newIssueDetailPageViewModel(detailBlank).Title; got != "ISSUE-42 — Rhizome" {
+		t.Fatalf("issue detail title with blank project = %q", got)
+	}
+	if got := newIssueDetailPageViewModel(detailNoDisplay).Title; got != "01ARZ3NDEKTSV4RRFFQ69G5FAV — Rhizome" {
+		t.Fatalf("issue detail title without display ID = %q", got)
+	}
+}

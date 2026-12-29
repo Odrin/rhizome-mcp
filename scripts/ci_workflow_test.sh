@@ -51,7 +51,13 @@ raise "ci.yml: pull_request fuzz budget is not 10s" unless ci.include?('FUZZTIME
 raise "ci.yml: push fuzz budget is not 30s" unless ci.include?('FUZZTIME=30s')
 
 required_ci_steps = [
-  "node --test \\\n            internal/adapters/cli/board_live_refresh_test.js \\\n            internal/adapters/cli/board_search_test.js",
+  'CGO_ENABLED=0 go build -o "$RUNNER_TEMP/rhizome-mcp" .',
+  "npm ci",
+  "npm run build",
+  "git status --porcelain --untracked-files=all -- dist",
+  "npx --no-install playwright install --with-deps chromium",
+  "npm run test:playground",
+  "npm run test:e2e",
   "node --test packages/npm/scripts/publish.test.mjs",
   "bash scripts/install_test.sh",
   "bash demo/demo_state_test.sh",
@@ -63,6 +69,9 @@ required_ci_steps = [
   "--enable-only=govet,ineffassign",
 ]
 required_ci_steps.each { |needle| raise "ci.yml: missing #{needle}" unless ci.include?(needle) }
+%w[board_live_refresh_test.js board_search_test.js BOARD_TEST_RENDERER].each do |retired|
+  raise "ci.yml: stale retired reference #{retired}" if ci.include?(retired)
+end
 raise "ci.yml: hosted lint step must not override GOOS/GOARCH" if ci.include?("GOOS: linux\n          GOARCH: arm64")
 raise "ci.yml: missing pinned govulncheck" unless ci.include?("golang.org/x/vuln/cmd/govulncheck@v1.11.0")
 

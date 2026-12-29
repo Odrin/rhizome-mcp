@@ -268,7 +268,8 @@ func (server *Server) Run(ctx context.Context, transport sdkmcp.Transport) error
 	select {
 	case <-ctx.Done():
 		closeErr := sdkSession.Close()
-		return errors.Join(ctx.Err(), closeErr, <-done)
+		<-done
+		return errors.Join(ctx.Err(), closeErr)
 	case err := <-done:
 		return errors.Join(err, sdkSession.Close())
 	}

@@ -25,14 +25,19 @@ AI coding agents are concurrent, context-limited, and interruptible. A checklist
 
 That's it. The database lives outside your repo, in your OS's standard application-data directory (e.g. `~/Library/Application Support/rhizome-mcp` on macOS, `~/.local/share/rhizome-mcp` on Linux, `%LOCALAPPDATA%\rhizome-mcp` on Windows), and all data stays local.
 
-To see what your agents are doing, run `rhizome-mcp board` in a terminal — live leases, blockers, reservations, and the review queue, no server or login:
+To see what your agents are doing, run `Rhizome: Open Status Board` from the Command Palette (or click the **Rhizome Board** status bar button shown whenever a workspace folder contains `.agent-tracker.json`), or run `rhizome-mcp board` in a terminal — live leases, blockers, reservations, and the review queue, no server or login:
 
 ![rhizome-mcp board on a busy project: status counts, two live leased attempts, an active directory reservation, and blocked issues with reasons](https://raw.githubusercontent.com/Odrin/rhizome-mcp/main/site/assets/demo/board.png)
+
+When opened from VS Code, the extension runs one `rhizome-mcp board --serve` server per workspace folder, reuses that live server on subsequent opens, resolves loopback URLs through `vscode.env.asExternalUri` (for remote/tunneled workspaces), and can open either in your external browser or in VS Code's built-in Simple Browser. Run `Rhizome: Stop Status Board` to stop a running status board server.
 
 ## Settings
 
 **`rhizome.serverPath`** (string, optional)  
 Absolute path to a custom `rhizome-mcp` binary. Leave empty to use the binary bundled with this extension, or to search PATH. Use this only if you need a different version or build than what ships with the extension.
+
+**`rhizome.board.openLocation`** (`"external"` | `"beside"` | `"active"`, default `"external"`)  
+Where to open the Rhizome status board when running `Rhizome: Open Status Board`: in the default external browser (`"external"`), or in VS Code's built-in Simple Browser beside the active editor (`"beside"`) or in the active editor group (`"active"`), falling back to the external browser if Simple Browser is unavailable.
 
 ## How detection works
 

@@ -13,15 +13,17 @@ type EffectiveStatusCount struct {
 // ActiveAttemptSummary is one bounded, project-wide active (leased) attempt
 // projection used for read-only status displays.
 type ActiveAttemptSummary struct {
-	AttemptID      string      `json:"attempt_id"`
-	IssueID        string      `json:"issue_id"`
-	IssueDisplayID string      `json:"issue_display_id"`
-	IssueTitle     string      `json:"issue_title"`
-	Kind           AttemptKind `json:"kind"`
-	SessionID      *string     `json:"session_id,omitempty"`
-	SessionLabel   *string     `json:"session_label,omitempty"`
-	StartedAt      time.Time   `json:"started_at"`
-	LeaseExpiresAt time.Time   `json:"lease_expires_at"`
+	AttemptID        string      `json:"attempt_id"`
+	IssueID          string      `json:"issue_id"`
+	IssueDisplayID   string      `json:"issue_display_id"`
+	IssueTitle       string      `json:"issue_title"`
+	Kind             AttemptKind `json:"kind"`
+	SessionID        *string     `json:"session_id,omitempty"`
+	SessionLabel     *string     `json:"session_label,omitempty"`
+	StartedAt        time.Time   `json:"started_at"`
+	LeaseExpiresAt   time.Time   `json:"lease_expires_at"`
+	CheckpointCount  int         `json:"checkpoint_count"`
+	LastCheckpointAt *time.Time  `json:"last_checkpoint_at,omitempty"`
 }
 
 // ActiveAttemptList is one bounded page of active attempts. HasMore reports
@@ -60,6 +62,46 @@ type AttemptGateProgress struct {
 	Gates          WorkContextGateSummary `json:"gates"`
 }
 
+// ReviewTargetFreshness describes whether a frozen review target still matches
+// the reviewed issue's current state.
+type ReviewTargetFreshness string
+
+const (
+	ReviewTargetFreshnessFresh   ReviewTargetFreshness = "fresh"
+	ReviewTargetFreshnessStale   ReviewTargetFreshness = "stale"
+	ReviewTargetFreshnessUnknown ReviewTargetFreshness = "unknown"
+)
+
+// Valid reports whether f is a supported review target freshness value.
+func (f ReviewTargetFreshness) Valid() bool {
+	switch f {
+	case ReviewTargetFreshnessFresh, ReviewTargetFreshnessStale, ReviewTargetFreshnessUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+// BoardReviewState holds computed freshness and claimability for one review
+// request projected on the board.
+type BoardReviewState struct {
+	TargetFreshness ReviewTargetFreshness `json:"target_freshness"`
+	ReviewClaimable bool                  `json:"review_claimable"`
+}
+
+// BoardEntryPointPrompt holds safe, server-computed prompt eligibility for one
+// planning-graph entry point. It never contains checkpoint bodies, lease
+// tokens, or token hashes.
+type BoardEntryPointPrompt struct {
+	IssueID         string             `json:"issue_id"`
+	DisplayID       string             `json:"display_id"`
+	IssueType       Type               `json:"issue_type"`
+	IsClaimable     bool               `json:"is_claimable"`
+	IsBlocked       bool               `json:"is_blocked"`
+	ResumeAttemptID *string            `json:"resume_attempt_id,omitempty"`
+	Review          *IssuePromptReview `json:"-"`
+}
+
 // BoardResult is the bounded read-only project status board aggregate: issue
 // counts by effective status, currently leased attempts, active resource
 // reservations, blocked issues, open review requests, and the planning
@@ -75,16 +117,21 @@ type AttemptGateProgress struct {
 // MaxBoardCollectionLimit. Each flag means "first MaxBoardCollectionLimit
 // shown; more exist", not a total.
 type BoardResult struct {
-	GeneratedAt        time.Time              `json:"generated_at"`
-	StatusCounts       []EffectiveStatusCount `json:"status_counts"`
-	ActiveAttempts     []ActiveAttemptSummary `json:"active_attempts"`
-	AttemptGates       []AttemptGateProgress  `json:"attempt_gates"`
-	ActiveReservations []Reservation          `json:"active_reservations"`
-	BlockedIssues      []IssueProjection      `json:"blocked_issues"`
-	ReviewRequests     []ReviewRequest        `json:"review_requests"`
-	PlanningGraph      GraphResult            `json:"planning_graph"`
-	Truncation         BoardTruncation        `json:"truncation"`
-	IssueDisplayIDs    map[string]string      `json:"-"`
+	ProjectID          string                      `json:"project_id,omitempty"`
+	ProjectName        *string                     `json:"project_name,omitempty"`
+	GeneratedAt        time.Time                   `json:"generated_at"`
+	StatusCounts       []EffectiveStatusCount      `json:"status_counts"`
+	ActiveAttempts     []ActiveAttemptSummary      `json:"active_attempts"`
+	AttemptGates       []AttemptGateProgress       `json:"attempt_gates"`
+	ActiveReservations []Reservation               `json:"active_reservations"`
+	BlockedIssues      []IssueProjection           `json:"blocked_issues"`
+	ReviewRequests     []ReviewRequest             `json:"review_requests"`
+	ReviewStates       map[string]BoardReviewState `json:"review_states,omitempty"`
+	EntryPointPrompts  []BoardEntryPointPrompt     `json:"entry_point_prompts,omitempty"`
+	PlanningGraph      GraphResult                 `json:"planning_graph"`
+	Truncation         BoardTruncation             `json:"truncation"`
+	IssueDisplayIDs    map[string]string           `json:"-"`
+	IssueTitles        map[string]string           `json:"-"`
 }
 
 // FilterReservationsByActiveAttempts drops any reservation whose owning

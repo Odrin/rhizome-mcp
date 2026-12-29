@@ -13,11 +13,12 @@ threshold:
 exclude:
   paths:
     - ^editors/vscode/node_modules/
-# Measured statement coverage in this profile, rounded down to the nearest 5.
+# Per-package floors for the merged integration profile.
 override:
-  # measured 73.4% (package main)
-  - path: ^rhizome-mcp$
+  - path: ^rhizome-mcp/internal/command$
     threshold: 70
+  - path: ^rhizome-mcp/internal/connect$
+    threshold: 65
   # measured 77.1%
   - path: ^rhizome-mcp/internal/adapters/mcp$
     threshold: 75

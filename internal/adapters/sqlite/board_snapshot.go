@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -110,6 +111,11 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 			repository.afterFirstReadForTest()
 		}
 
+		projectID, projectName, err := readBoardProjectMetadata(ctx, query)
+		if err != nil {
+			return err
+		}
+
 		blockedIssues, hasMoreBlocked, err := loadBoardBlockedIssues(ctx, query, now)
 		if err != nil {
 			return err
@@ -117,6 +123,9 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 
 		activeAttempts, err := listActiveAttemptsSnapshot(ctx, query, now, domain.MaxBoardCollectionLimit)
 		if err != nil {
+			return err
+		}
+		if err := enrichActiveAttemptCheckpointProgress(ctx, query, activeAttempts.Items); err != nil {
 			return err
 		}
 
@@ -130,11 +139,11 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 			return err
 		}
 
-		reviewRequests, hasMoreReviews, err := loadOpenReviewRequestsSnapshot(ctx, query, domain.MaxBoardCollectionLimit)
+		reviewRequests, reviewStates, hasMoreReviews, err := loadOpenReviewRequestsWithStatesSnapshot(ctx, query, domain.MaxBoardCollectionLimit, now)
 		if err != nil {
 			return err
 		}
-		issueDisplayIDs, err := loadBoardIssueDisplayIDs(ctx, query, reviewRequests, activeReservations)
+		issueDisplayIDs, issueTitles, err := loadBoardIssueDisplayIDs(ctx, query, reviewRequests, activeReservations)
 		if err != nil {
 			return err
 		}
@@ -144,7 +153,14 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 			return err
 		}
 
+		entryPointPrompts, err := loadBoardEntryPointPromptsSnapshot(ctx, query, planningGraph.EntryPoints, now)
+		if err != nil {
+			return err
+		}
+
 		result = domain.BoardResult{
+			ProjectID:          projectID,
+			ProjectName:        projectName,
 			GeneratedAt:        now,
 			StatusCounts:       statusCounts,
 			ActiveAttempts:     activeAttempts.Items,
@@ -152,8 +168,11 @@ func (repository *BoardSnapshotRepository) LoadBoardSnapshot(ctx context.Context
 			ActiveReservations: activeReservations,
 			BlockedIssues:      blockedIssues,
 			ReviewRequests:     reviewRequests,
+			ReviewStates:       reviewStates,
+			EntryPointPrompts:  entryPointPrompts,
 			PlanningGraph:      planningGraph,
 			IssueDisplayIDs:    issueDisplayIDs,
+			IssueTitles:        issueTitles,
 			Truncation: domain.BoardTruncation{
 				BlockedIssues:      hasMoreBlocked,
 				ActiveAttempts:     activeAttempts.HasMore,
@@ -192,6 +211,11 @@ func (repository *BoardSnapshotRepository) LoadIssueDetailSnapshot(ctx context.C
 			return err
 		}
 
+		projectID, projectName, err := readBoardProjectMetadata(ctx, query)
+		if err != nil {
+			return err
+		}
+
 		graph, err := loadIssueDetailGraphSnapshot(ctx, query, issue, now)
 		if err != nil {
 			return err
@@ -220,10 +244,24 @@ func (repository *BoardSnapshotRepository) LoadIssueDetailSnapshot(ctx context.C
 			return err
 		}
 
+		promptContext, err := loadIssuePromptContextSnapshot(ctx, query, issue, now)
+		if err != nil {
+			return err
+		}
+
+		summaries, err := loadIssueDetailSummariesSnapshot(ctx, query, issue.ID, promptContext)
+		if err != nil {
+			return err
+		}
+
 		assembled, err := domain.AssembleIssueDetail(issue, graph, activity, reservationRows, hasMoreReservations, gates)
 		if err != nil {
 			return err
 		}
+		domain.ApplyIssueDetailSummaries(&assembled, summaries)
+		assembled.ProjectID = projectID
+		assembled.ProjectName = projectName
+		assembled.PromptContext = promptContext
 		detail = assembled
 		return nil
 	})
@@ -231,6 +269,157 @@ func (repository *BoardSnapshotRepository) LoadIssueDetailSnapshot(ctx context.C
 		return domain.IssueDetail{}, err
 	}
 	return detail, nil
+}
+
+func enrichActiveAttemptCheckpointProgress(ctx context.Context, query Queryer, activeAttempts []domain.ActiveAttemptSummary) error {
+	if len(activeAttempts) == 0 {
+		return nil
+	}
+	uniqueAttemptIDs := make([]string, 0, len(activeAttempts))
+	seen := make(map[string]struct{}, len(activeAttempts))
+	for _, attempt := range activeAttempts {
+		if _, exists := seen[attempt.AttemptID]; exists {
+			continue
+		}
+		seen[attempt.AttemptID] = struct{}{}
+		uniqueAttemptIDs = append(uniqueAttemptIDs, attempt.AttemptID)
+	}
+	type progress struct {
+		count int
+		last  *time.Time
+	}
+	byAttempt := make(map[string]progress, len(uniqueAttemptIDs))
+	if err := forEachSQLiteChunk(uniqueAttemptIDs, func(chunk []string) error {
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := query.QueryContext(ctx, `SELECT attempt_id, COUNT(*), MAX(created_at)
+			FROM attempt_notes
+			WHERE attempt_id IN (`+graphPlaceholders(len(chunk))+`)
+			GROUP BY attempt_id`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				attemptID string
+				count     int
+				lastText  sql.NullString
+			)
+			if err := rows.Scan(&attemptID, &count, &lastText); err != nil {
+				return err
+			}
+			var last *time.Time
+			if lastText.Valid && strings.TrimSpace(lastText.String) != "" {
+				parsed, err := parseStorageTime(lastText.String)
+				if err != nil {
+					return wrapProjectionCorrupt(err, "stored attempt note timestamp is invalid")
+				}
+				utc := parsed.UTC()
+				last = &utc
+			}
+			byAttempt[attemptID] = progress{count: count, last: last}
+		}
+		return rows.Err()
+	}); err != nil {
+		return err
+	}
+	for i := range activeAttempts {
+		entry, ok := byAttempt[activeAttempts[i].AttemptID]
+		if !ok {
+			continue
+		}
+		activeAttempts[i].CheckpointCount = entry.count
+		if entry.last != nil {
+			utc := entry.last.UTC()
+			activeAttempts[i].LastCheckpointAt = &utc
+		}
+	}
+	return nil
+}
+
+func loadIssueDetailSummariesSnapshot(ctx context.Context, query Queryer, issueID string, promptContext *domain.IssuePromptContext) (domain.IssueDetailSummaries, error) {
+	var summaries domain.IssueDetailSummaries
+	attempt, err := scanActivityAttempt(query.QueryRowContext(ctx, `SELECT id, issue_id, session_id, agent_label, kind, status,
+			issue_version_at_start, context_event_id_at_start, lease_expires_at,
+			started_at, last_heartbeat_at, finished_at, result_summary, next_steps_json,
+			verification_json, failure_reason_code, interruption_reason_code, reason_details
+		FROM work_attempts
+		WHERE issue_id = ?
+		ORDER BY started_at DESC, id DESC
+		LIMIT 1`, issueID))
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return domain.IssueDetailSummaries{}, err
+		}
+	} else {
+		summaries.LatestAttempt = &attempt
+	}
+
+	if promptContext != nil && promptContext.Review != nil {
+		rev := promptContext.Review.Request
+		rev.ArtifactIDs = slices.Clone(rev.ArtifactIDs)
+		rev.Purposes = slices.Clone(rev.Purposes)
+		rev.SupersedesID = copyOptionalString(rev.SupersedesID)
+		rev.ActiveAttemptID = copyOptionalString(rev.ActiveAttemptID)
+		if rev.ResolvedAt != nil {
+			t := rev.ResolvedAt.UTC()
+			rev.ResolvedAt = &t
+		}
+		summaries.OpenReview = &rev
+		summaries.OpenReviewState = &domain.BoardReviewState{
+			TargetFreshness: promptContext.Review.TargetFreshness,
+			ReviewClaimable: promptContext.Review.ReviewClaimable,
+		}
+	}
+
+	rows, err := query.QueryContext(ctx, `SELECT id, issue_id, title, summary, content, status, supersedes_id, created_by_session_id, created_at
+		FROM decisions
+		WHERE issue_id = ? AND status = 'active'
+		ORDER BY created_at DESC, id DESC
+		LIMIT 20`, issueID)
+	if err != nil {
+		return domain.IssueDetailSummaries{}, err
+	}
+	decisions := make([]domain.Decision, 0)
+	for rows.Next() {
+		decision, err := scanActivityDecision(rows)
+		if err != nil {
+			rows.Close()
+			return domain.IssueDetailSummaries{}, err
+		}
+		decisions = append(decisions, decision)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return domain.IssueDetailSummaries{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return domain.IssueDetailSummaries{}, err
+	}
+	summaries.Decisions = decisions
+
+	if len(decisions) > 0 {
+		latest := domain.CloneDecision(decisions[0])
+		summaries.LatestDecision = &latest
+	} else {
+		latest, err := scanActivityDecision(query.QueryRowContext(ctx, `SELECT id, issue_id, title, summary, content, status, supersedes_id, created_by_session_id, created_at
+			FROM decisions
+			WHERE issue_id = ?
+			ORDER BY created_at DESC, id DESC
+			LIMIT 1`, issueID))
+		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return domain.IssueDetailSummaries{}, err
+			}
+		} else {
+			summaries.LatestDecision = &latest
+		}
+	}
+
+	return summaries, nil
 }
 
 func loadBoardBlockedIssues(ctx context.Context, query Queryer, now time.Time) ([]domain.IssueProjection, bool, error) {
@@ -530,7 +719,7 @@ func cloneWorkContextGateSummary(summary domain.WorkContextGateSummary) domain.W
 	return cloned
 }
 
-func loadOpenReviewRequestsSnapshot(ctx context.Context, query Queryer, limit int) ([]domain.ReviewRequest, bool, error) {
+func queryOpenReviewRequestsSnapshot(ctx context.Context, query Queryer, limit int) ([]domain.ReviewRequest, bool, error) {
 	rows, err := query.QueryContext(ctx, `SELECT `+reviewRequestColumnsQualified+`
 		FROM review_requests
 		WHERE review_requests.status = 'open'
@@ -561,14 +750,35 @@ func loadOpenReviewRequestsSnapshot(ctx context.Context, query Queryer, limit in
 	if hasMore {
 		items = items[:limit]
 	}
+	return items, hasMore, nil
+}
+
+func loadOpenReviewRequestsSnapshot(ctx context.Context, query Queryer, limit int) ([]domain.ReviewRequest, bool, error) {
+	items, hasMore, err := queryOpenReviewRequestsSnapshot(ctx, query, limit)
+	if err != nil {
+		return nil, false, err
+	}
 	if err := validateBatchReviewTargets(ctx, query, items); err != nil {
 		return nil, false, err
 	}
 	return items, hasMore, nil
 }
 
-func loadBoardIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests []domain.ReviewRequest, reservations []domain.Reservation) (map[string]string, error) {
+func loadOpenReviewRequestsWithStatesSnapshot(ctx context.Context, query Queryer, limit int, now time.Time) ([]domain.ReviewRequest, map[string]domain.BoardReviewState, bool, error) {
+	items, hasMore, err := queryOpenReviewRequestsSnapshot(ctx, query, limit)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	reviewStates, err := evaluateBoardReviewRequests(ctx, query, items, now)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return items, reviewStates, hasMore, nil
+}
+
+func loadBoardIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests []domain.ReviewRequest, reservations []domain.Reservation) (map[string]string, map[string]string, error) {
 	mapping := make(map[string]string)
+	titles := make(map[string]string)
 	issueIDs := make([]string, 0, len(reviewRequests)+len(reservations))
 	seen := make(map[string]struct{}, cap(issueIDs))
 	addIssue := func(id string) {
@@ -584,7 +794,7 @@ func loadBoardIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests
 		addIssue(reservation.IssueID)
 	}
 	if len(issueIDs) == 0 {
-		return mapping, nil
+		return mapping, titles, nil
 	}
 
 	args := make([]any, len(issueIDs))
@@ -593,30 +803,31 @@ func loadBoardIssueDisplayIDs(ctx context.Context, query Queryer, reviewRequests
 	}
 	rows, err := query.QueryContext(
 		ctx,
-		`SELECT id, sequence_no FROM issues WHERE id IN (`+graphPlaceholders(len(issueIDs))+`)`,
+		`SELECT id, sequence_no, title FROM issues WHERE id IN (`+graphPlaceholders(len(issueIDs))+`)`,
 		args...,
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 
 	for rows.Next() {
-		var issueID string
+		var issueID, title string
 		var sequenceNo int64
-		if err := rows.Scan(&issueID, &sequenceNo); err != nil {
-			return nil, err
+		if err := rows.Scan(&issueID, &sequenceNo, &title); err != nil {
+			return nil, nil, err
 		}
 		identifier, err := domain.ParseIssueIdentifier(fmt.Sprintf("ISSUE-%d", sequenceNo))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		mapping[issueID] = identifier.Value
+		titles[issueID] = title
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return mapping, nil
+	return mapping, titles, nil
 }
 
 func loadBoardPlanningGraphSnapshot(ctx context.Context, query Queryer, now time.Time) (domain.GraphResult, error) {

@@ -1,0 +1,116 @@
+[
+  {
+    "name": "empty",
+    "nodes": [],
+    "edges": [],
+    "expected_layers": {},
+    "expected_mermaid": "```mermaid\ngraph TD\n```\n"
+  },
+  {
+    "name": "disconnected",
+    "nodes": [
+      { "id": "a", "display_id": "ISSUE-1", "title": "Alpha", "effective_status": "ready" },
+      { "id": "b", "display_id": "ISSUE-2", "title": "Beta", "effective_status": "open" }
+    ],
+    "edges": [],
+    "expected_layers": { "a": 0, "b": 0 },
+    "expected_mermaid": "```mermaid\ngraph TD\n  ISSUE_1[\"ISSUE-1\"]\n  ISSUE_2[\"ISSUE-2\"]\n```\n"
+  },
+  {
+    "name": "dependency_and_hierarchy",
+    "nodes": [
+      { "id": "epic", "display_id": "ISSUE-1", "title": "Epic", "effective_status": "open" },
+      { "id": "t1", "display_id": "ISSUE-2", "title": "Blocker", "effective_status": "in_progress" },
+      { "id": "t2", "display_id": "ISSUE-3", "title": "Blocked", "effective_status": "blocked" },
+      { "id": "t3", "display_id": "ISSUE-4", "title": "Dup", "effective_status": "review" }
+    ],
+    "edges": [
+      { "source_issue_id": "epic", "target_issue_id": "t1", "type": "contains" },
+      { "source_issue_id": "t1", "target_issue_id": "t2", "type": "blocks" },
+      { "source_issue_id": "t1", "target_issue_id": "t3", "type": "related_to" },
+      { "source_issue_id": "t2", "target_issue_id": "t3", "type": "duplicates" }
+    ],
+    "expected_layers": { "epic": 0, "t1": 1, "t2": 2, "t3": 3 },
+    "expected_mermaid": "```mermaid\ngraph TD\n  ISSUE_1[\"ISSUE-1\"]\n  ISSUE_2[\"ISSUE-2\"]\n  ISSUE_3[\"ISSUE-3\"]\n  ISSUE_4[\"ISSUE-4\"]\n  ISSUE_1 -->|contains| ISSUE_2\n  ISSUE_2 -->|blocks| ISSUE_3\n  ISSUE_2 -->|related_to| ISSUE_4\n  ISSUE_3 -->|duplicates| ISSUE_4\n```\n"
+  },
+  {
+    "name": "cycle_and_related_cycle",
+    "nodes": [
+      { "id": "x", "display_id": "ISSUE-20", "title": "Cycle A", "effective_status": "ready" },
+      { "id": "y", "display_id": "ISSUE-21", "title": "Cycle B", "effective_status": "blocked" },
+      { "id": "z", "display_id": "ISSUE-22", "title": "Related only", "effective_status": "ready" }
+    ],
+    "edges": [
+      { "source_issue_id": "x", "target_issue_id": "y", "type": "contains" },
+      { "source_issue_id": "y", "target_issue_id": "x", "type": "blocks" },
+      { "source_issue_id": "x", "target_issue_id": "z", "type": "related_to" },
+      { "source_issue_id": "z", "target_issue_id": "x", "type": "related_to" }
+    ],
+    "expected_layers": { "x": 1, "y": 1, "z": 0 },
+    "expected_mermaid": "```mermaid\ngraph TD\n  ISSUE_20[\"ISSUE-20\"]\n  ISSUE_21[\"ISSUE-21\"]\n  ISSUE_22[\"ISSUE-22\"]\n  ISSUE_20 -->|contains| ISSUE_21\n  ISSUE_21 -->|blocks| ISSUE_20\n  ISSUE_20 -->|related_to| ISSUE_22\n  ISSUE_22 -->|related_to| ISSUE_20\n```\n"
+  },
+  {
+    "name": "filtered_endpoints",
+    "nodes": [
+      { "id": "a", "display_id": "ISSUE-1", "title": "Only", "effective_status": "ready" }
+    ],
+    "edges": [
+      { "source_issue_id": "a", "target_issue_id": "a", "type": "blocks" },
+      { "source_issue_id": "a", "target_issue_id": "missing", "type": "blocks" },
+      { "source_issue_id": "missing", "target_issue_id": "a", "type": "contains" }
+    ],
+    "expected_layers": { "a": 0 },
+    "expected_mermaid": "```mermaid\ngraph TD\n  ISSUE_1[\"ISSUE-1\"]\n  ISSUE_1 -->|blocks| ISSUE_1\n```\n"
+  },
+  {
+    "name": "wrap_nine_peers",
+    "nodes": [
+      { "id": "r", "display_id": "ISSUE-1", "title": "Root", "effective_status": "open" },
+      { "id": "p1", "display_id": "ISSUE-2", "title": "P1", "effective_status": "ready" },
+      { "id": "p2", "display_id": "ISSUE-3", "title": "P2", "effective_status": "ready" },
+      { "id": "p3", "display_id": "ISSUE-4", "title": "P3", "effective_status": "ready" },
+      { "id": "p4", "display_id": "ISSUE-5", "title": "P4", "effective_status": "ready" },
+      { "id": "p5", "display_id": "ISSUE-6", "title": "P5", "effective_status": "ready" },
+      { "id": "p6", "display_id": "ISSUE-7", "title": "P6", "effective_status": "ready" },
+      { "id": "p7", "display_id": "ISSUE-8", "title": "P7", "effective_status": "ready" },
+      { "id": "p8", "display_id": "ISSUE-9", "title": "P8", "effective_status": "ready" },
+      { "id": "p9", "display_id": "ISSUE-10", "title": "P9", "effective_status": "ready" }
+    ],
+    "edges": [
+      { "source_issue_id": "r", "target_issue_id": "p1", "type": "contains" },
+      { "source_issue_id": "r", "target_issue_id": "p2", "type": "contains" },
+      { "source_issue_id": "r", "target_issue_id": "p3", "type": "contains" },
+      { "source_issue_id": "r", "target_issue_id": "p4", "type": "contains" },
+      { "source_issue_id": "r", "target_issue_id": "p5", "type": "contains" },
+      { "source_issue_id": "r", "target_issue_id": "p6", "type": "contains" },
+      { "source_issue_id": "r", "target_issue_id": "p7", "type": "contains" },
+      { "source_issue_id": "r", "target_issue_id": "p8", "type": "contains" },
+      { "source_issue_id": "r", "target_issue_id": "p9", "type": "contains" }
+    ],
+    "expected_layers": {
+      "r": 0,
+      "p1": 1,
+      "p2": 1,
+      "p3": 1,
+      "p4": 1,
+      "p5": 1,
+      "p6": 1,
+      "p7": 1,
+      "p8": 1,
+      "p9": 1
+    },
+    "expected_mermaid": "```mermaid\ngraph TD\n  ISSUE_1[\"ISSUE-1\"]\n  ISSUE_2[\"ISSUE-2\"]\n  ISSUE_3[\"ISSUE-3\"]\n  ISSUE_4[\"ISSUE-4\"]\n  ISSUE_5[\"ISSUE-5\"]\n  ISSUE_6[\"ISSUE-6\"]\n  ISSUE_7[\"ISSUE-7\"]\n  ISSUE_8[\"ISSUE-8\"]\n  ISSUE_9[\"ISSUE-9\"]\n  ISSUE_10[\"ISSUE-10\"]\n  ISSUE_1 -->|contains| ISSUE_2\n  ISSUE_1 -->|contains| ISSUE_3\n  ISSUE_1 -->|contains| ISSUE_4\n  ISSUE_1 -->|contains| ISSUE_5\n  ISSUE_1 -->|contains| ISSUE_6\n  ISSUE_1 -->|contains| ISSUE_7\n  ISSUE_1 -->|contains| ISSUE_8\n  ISSUE_1 -->|contains| ISSUE_9\n  ISSUE_1 -->|contains| ISSUE_10\n```\n"
+  },
+  {
+    "name": "hostile_labels",
+    "nodes": [
+      { "id": "h1", "display_id": "9<script>\"\\a\nb", "title": "<img src=x onerror=alert(1)>", "effective_status": "ready" },
+      { "id": "h2", "display_id": "", "title": "こんにちは世界", "effective_status": "done" }
+    ],
+    "edges": [
+      { "source_issue_id": "h1", "target_issue_id": "h2", "type": "blocks" }
+    ],
+    "expected_layers": { "h1": 0, "h2": 1 },
+    "expected_mermaid": "```mermaid\ngraph TD\n  n9_script___a_b[\"9<script>\\\"\\\\a b\"]\n  h2[\"h2\"]\n  n9_script___a_b -->|blocks| h2\n```\n"
+  }
+]

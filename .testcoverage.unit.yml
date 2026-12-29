@@ -4,13 +4,12 @@ threshold:
 exclude:
   paths:
     - ^editors/vscode/node_modules/
-# Per-package floors keep thin adapter and CLI coverage from hiding behind the
-# project-wide number. Each is the package's measured statement coverage in
-# this profile, rounded down to the nearest 5, so the gate ratchets what
-# already exists rather than failing on the day it lands.
+# Per-package floors keep adapter and CLI coverage visible alongside the
+# project-wide number.
 override:
-  # measured 69.7% (package main)
-  - path: ^rhizome-mcp$
+  - path: ^rhizome-mcp/internal/command$
+    threshold: 65
+  - path: ^rhizome-mcp/internal/connect$
     threshold: 65
   # measured 85.3%
   - path: ^rhizome-mcp/internal/adapters/mcp$

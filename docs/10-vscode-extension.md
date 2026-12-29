@@ -12,7 +12,16 @@ The extension watches each open workspace folder's root for `.agent-tracker.json
 
 ## Status board UI
 
-The extension can also launch a local status board for human inspection. When the extension opens the board, it starts `rhizome-mcp board --serve`, opens the reported loopback URL, keeps the child process alive for extension use, and terminates it again when the board is reopened or the extension is deactivated. The manual `rhizome-mcp board --output` flow remains available as an offline snapshot for cases where the user wants a self-contained HTML file without a running server. See [docs/13-status-board.md](docs/13-status-board.md) for the authoritative contract of routes, response shapes, security posture, and data bounds.
+The extension can also launch a local status board for human inspection. Running `Rhizome: Open Status Board` (`rhizome-mcp.showBoard`) starts one `rhizome-mcp board --serve` child process per workspace folder, keeps it alive across repeated opens for that folder (automatically spawning a fresh server if an earlier process exited), resolves the loopback URL through `vscode.env.asExternalUri` for remote-friendly forwarding, and opens it according to `rhizome.board.openLocation`:
+
+- `external` (default): opens the board in the OS default browser via `vscode.env.openExternal`.
+- `beside` / `active`: opens the board inside VS Code's built-in Simple Browser (`simpleBrowser.api.open`) beside the active editor or in the active editor group, falling back to `openExternal` if Simple Browser is unavailable.
+
+Running `Rhizome: Stop Status Board` (`rhizome-mcp.stopBoard`) terminates a running board server (prompting with a folder picker and a "Stop all running status boards" option when multiple folders have active servers). Removing a workspace folder automatically stops its board server, and extension deactivation terminates all remaining board servers.
+
+When at least one open workspace folder contains `.agent-tracker.json`, the extension also displays a **Rhizome Board** quick-launch button in the status bar (`$(pulse) Rhizome Board`, updating to `$(pulse) Rhizome Board (Live)` while one or more board servers are running).
+
+The manual `rhizome-mcp board --output` flow remains available as an offline snapshot for cases where the user wants a self-contained HTML file without a running server. See [docs/13-status-board.md](docs/13-status-board.md) for the authoritative contract of routes, response shapes, security posture, and data bounds.
 
 ## Binary resolution
 

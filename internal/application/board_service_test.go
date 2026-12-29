@@ -2,8 +2,10 @@ package application
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -896,6 +898,7 @@ func TestBoardServiceWithSnapshotLoaderDelegatesToSingleSnapshot(t *testing.T) {
 	fakeClock := clock.NewFakeClock(localNow)
 
 	want := domain.BoardResult{
+		ProjectID:   "01ARZ3NDEKTSV4RRFFQ69G5FA0",
 		GeneratedAt: expectedNow,
 		StatusCounts: []domain.EffectiveStatusCount{
 			{EffectiveStatus: domain.EffectiveStatusReady, Count: 3},
@@ -905,7 +908,10 @@ func TestBoardServiceWithSnapshotLoaderDelegatesToSingleSnapshot(t *testing.T) {
 		ActiveReservations: []domain.Reservation{},
 		BlockedIssues:      []domain.IssueProjection{},
 		ReviewRequests:     []domain.ReviewRequest{},
-		PlanningGraph:      domain.GraphResult{Nodes: []domain.IssueProjection{}, Edges: []domain.GraphEdge{}},
+		ReviewStates: map[string]domain.BoardReviewState{
+			"01ARZ3NDEKTSV4RRFFQ69G5FA1": {TargetFreshness: domain.ReviewTargetFreshnessFresh, ReviewClaimable: true},
+		},
+		PlanningGraph: domain.GraphResult{Nodes: []domain.IssueProjection{}, Edges: []domain.GraphEdge{}},
 	}
 	loader := &stubBoardSnapshotLoader{result: want}
 	if _, err := NewBoardService(nil, nil, fakeClock); !errors.Is(err, &domain.Error{Code: domain.CodeInvalidArgument}) {
@@ -956,6 +962,41 @@ func TestBoardServiceWithSnapshotLoaderDelegatesToSingleSnapshot(t *testing.T) {
 	d1, err := fallbackService.GetBoardWatermark(context.Background())
 	if err != nil || d1 != d0 {
 		t.Fatalf("fallback watermark drifted across GeneratedAt change: %q vs %q, err=%v", d1, d0, err)
+	}
+	loader.result.ProjectID = "01ARZ3NDEKTSV4RRFFQ69G5FA9"
+	d2, err := fallbackService.GetBoardWatermark(context.Background())
+	if err != nil || d2 == d0 {
+		t.Fatalf("fallback watermark failed to change on ProjectID update: %q vs %q, err=%v", d2, d0, err)
+	}
+	loader.result.ReviewStates = map[string]domain.BoardReviewState{
+		"01ARZ3NDEKTSV4RRFFQ69G5FA1": {TargetFreshness: domain.ReviewTargetFreshnessStale, ReviewClaimable: false},
+	}
+	d3, err := fallbackService.GetBoardWatermark(context.Background())
+	if err != nil || d3 == d2 {
+		t.Fatalf("fallback watermark failed to change on ReviewStates update: %q vs %q, err=%v", d3, d2, err)
+	}
+	loader.result.IssueTitles = map[string]string{
+		"01ARZ3NDEKTSV4RRFFQ69G5FA1": "Renamed off-graph review owner",
+	}
+	d4, err := fallbackService.GetBoardWatermark(context.Background())
+	if err != nil || d4 == d3 {
+		t.Fatalf("fallback watermark failed to change on IssueTitles update: %q vs %q, err=%v", d4, d3, err)
+	}
+	loader.result.IssueDisplayIDs = map[string]string{
+		"01ARZ3NDEKTSV4RRFFQ69G5FA1": "ISSUE-42",
+	}
+	d5, err := fallbackService.GetBoardWatermark(context.Background())
+	if err != nil || d5 == d4 {
+		t.Fatalf("fallback watermark failed to change on IssueDisplayIDs update: %q vs %q, err=%v", d5, d4, err)
+	}
+	publicJSON, err := json.Marshal(loader.result)
+	if err != nil {
+		t.Fatalf("json.Marshal(BoardResult) error = %v", err)
+	}
+	for _, forbidden := range []string{"IssueTitles", "issue_titles", "IssueDisplayIDs", "issue_display_ids"} {
+		if strings.Contains(string(publicJSON), forbidden) {
+			t.Fatalf("public BoardResult JSON unexpectedly contains %q: %s", forbidden, publicJSON)
+		}
 	}
 
 	loader.err = errors.New("snapshot failure")

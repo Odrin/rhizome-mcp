@@ -40,6 +40,7 @@ function runInitProcess(binaryPath: string, cwd: string, outputChannel: vscode.O
  */
 export function registerInitCommand(
   getProvider: () => RhizomeMcpServerProvider | undefined,
+  onInitialized?: () => void,
 ): vscode.Disposable {
   return vscode.commands.registerCommand('rhizome-mcp.init', async () => {
     const target = await resolveTargetWorkspaceFolder();
@@ -73,6 +74,7 @@ export function registerInitCommand(
       const code = await runInitProcess(resolution.binaryPath, folder.uri.fsPath, outputChannel);
       if (code === 0) {
         getProvider()?.refresh();
+        onInitialized?.();
         await vscode.window.showInformationMessage('Rhizome project initialized.');
       } else {
         outputChannel.appendLine(`[error] "rhizome-mcp init" exited with code ${code}`);

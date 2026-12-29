@@ -19,6 +19,11 @@ func renderBoardHTML(result domain.BoardResult) (string, error) {
 	return renderBoardTemplate("boardStaticPage", vm)
 }
 
+func renderScopedBoardHTML(result domain.BoardResult, scope boardExportScope) (string, error) {
+	vm := newScopedBoardStaticPageViewModel(result, scope)
+	return renderBoardTemplate("boardStaticPage", vm)
+}
+
 func renderServedBoardHTML(result domain.BoardResult) (string, error) {
 	return renderServedBoardHTMLWithSearchStateAndETag(result, servedBoardSearchState{}, "")
 }
@@ -32,8 +37,14 @@ func renderServedBoardHTMLWithSearchState(result domain.BoardResult, state serve
 }
 
 func renderServedBoardHTMLWithSearchStateAndETag(result domain.BoardResult, state servedBoardSearchState, etag string) (string, error) {
-	vm := newBoardServedPageViewModelWithETag(result, state, etag)
-	return renderBoardTemplate("boardServedPage", vm)
+	if state.Query == "" && !state.Invalid && !state.Error && len(state.Results) == 0 && state.StatusMessage == "" {
+		return renderServedBoardAppHTML(result, etag)
+	}
+	input := domain.SearchInput{Query: state.Query}
+	if state.EntityType != "" && state.EntityType != "all" {
+		input.EntityTypes = []domain.SearchEntityType{domain.SearchEntityType(state.EntityType)}
+	}
+	return renderSearchPageAppHTML(result, input, domain.SearchPage{Results: state.Results, HasMore: state.HasMore}, state, etag)
 }
 
 type servedBoardSearchState struct {
@@ -47,8 +58,7 @@ type servedBoardSearchState struct {
 }
 
 func renderIssueDetailHTML(detail domain.IssueDetail) (string, error) {
-	vm := newIssueDetailPageViewModel(detail)
-	return renderBoardTemplate("boardIssueDetailPage", vm)
+	return renderIssueDetailAppHTML(detail)
 }
 
 func renderBoardTemplate(name string, data any) (string, error) {

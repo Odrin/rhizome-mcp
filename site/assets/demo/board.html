@@ -4,51 +4,409 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rhizome status board</title>
-<style>:root { color-scheme: light dark; }
-* { box-sizing: border-box; }
-body {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-  margin: 2rem auto; max-width: 980px; padding: 0 1rem; line-height: 1.5;
-  color: #0f172a; background: #ffffff;
+<style>/* Rhizome Board · semantic tokens, system theme by default */
+:root {
+  color-scheme: light dark;
+
+  --canvas: #f7f8fa;
+  --panel: #ffffff;
+  --subtle: #f3f5f7;
+  --line: #e1e5e9;
+  --ink: #1b2128;
+  --muted: #606b78;
+  --accent: #087545;
+  --focus: #096aca;
+  --open: var(--muted);
+  --ready: #2066c2;
+  --running: #9d5400;
+  --blocked: #c23547;
+  --review: #754bc8;
+  --done: var(--accent);
+  --cancelled: var(--muted);
+  --edge: #8895a2;
+
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  --small: 400 12px/18px var(--sans);
+  --body: 400 14px/21px var(--sans);
+  --heading: 600 16px/22px var(--sans);
+  --title: 650 28px/36px var(--sans);
+  --code: 500 12px/18px var(--mono);
+
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 20px;
+  --s6: 24px;
+  --s8: 32px;
+  --control: 7px;
+  --card: 12px;
+  --shadow: 0 1px 2px #14263408;
 }
-h1 { font-size: 1.5rem; margin-bottom: 0.25rem; }
-h2 { font-size: 1.125rem; margin-top: 2rem; border-bottom: 1px solid #e2e8f0; padding-bottom: 0.25rem; }
-.generated { color: #64748b; font-size: 0.875rem; margin-top: 0; }
-table { border-collapse: collapse; width: 100%; margin-top: 0.75rem; font-size: 0.9rem; }
-th, td { text-align: left; padding: 0.4rem 0.6rem; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
-th { color: #475569; font-weight: 600; }
-.empty { color: #64748b; font-style: italic; }
-.table-scroll { overflow-x: auto; }
+:root[data-theme="light"], :root:has(#theme-light:checked) { color-scheme: light; }
+:root[data-theme="dark"], :root:has(#theme-dark:checked) { color-scheme: dark; }
+
+@supports (color: light-dark(white, black)) {
+  :root {
+    --canvas: light-dark(#f7f8fa, #101214);
+    --panel: light-dark(#ffffff, #181b1e);
+    --subtle: light-dark(#f3f5f7, #22262b);
+    --line: light-dark(#e1e5e9, #30353a);
+    --ink: light-dark(#1b2128, #f1f3f5);
+    --muted: light-dark(#606b78, #a6b0bb);
+    --accent: light-dark(#087545, #60d39c);
+    --focus: light-dark(#096aca, #83bcff);
+    --ready: light-dark(#2066c2, #80b7ff);
+    --running: light-dark(#9d5400, #ffba58);
+    --blocked: light-dark(#c23547, #ff8894);
+    --review: light-dark(#754bc8, #ba9aff);
+    --edge: light-dark(#8895a2, #85919d);
+    --shadow: 0 1px 2px light-dark(#14263408, #0002);
+  }
+}
+
+* { box-sizing: border-box; }
+body { font: var(--body); margin: var(--s8) auto; width: min(1184px, 92%); max-width: 1184px; padding: 0 var(--s4); color: var(--ink); background: var(--canvas); overflow-wrap: anywhere; }
+h1 { font: var(--title); margin: 0 0 var(--s1); }
+h2 { font: var(--heading); margin-top: var(--s8); border-bottom: 1px solid var(--line); padding-bottom: var(--s1); }
+.generated, .empty { color: var(--muted); font: var(--small); }
+.generated { margin-top: 0; }
+.empty { font-style: italic; }
+a, details summary { color: var(--accent); }
+:focus-visible, label:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 3px; }
+table { border-collapse: collapse; width: 100%; margin-top: var(--s3); font: var(--body); }
+th, td { text-align: left; padding: var(--s2) var(--s3); border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+td { max-width: 32rem; overflow-wrap: break-word; }
+td:first-child, td:nth-child(2) { white-space: nowrap; }
+td:nth-child(3) { min-width: 200px; }
+.table-scroll, .graph { overflow-x: auto; }
 ul.reservations { list-style: none; margin: 0; padding: 0; }
 ul.reservations li { overflow-wrap: anywhere; }
-.graph { overflow-x: auto; border: 1px solid #e2e8f0; border-radius: 8px; padding: 0.5rem; margin-top: 0.75rem; }
+.graph { border: 1px solid var(--line); border-radius: var(--control); padding: var(--s2); margin-top: var(--s3); }
 .graph svg { display: block; }
-pre { background: #0f172a; color: #e2e8f0; padding: 1rem; border-radius: 8px; overflow-x: auto; font-size: 0.8rem; white-space: pre-wrap; word-break: break-word; }
-details summary { cursor: pointer; color: #2563eb; margin-top: 0.5rem; }
-footer { color: #94a3b8; font-size: 0.8rem; margin-top: 3rem; }
+pre { background: var(--subtle); color: var(--ink); padding: var(--s4); border-radius: var(--control); overflow-x: auto; font: var(--code); white-space: pre-wrap; word-break: break-word; }
+details summary { cursor: pointer; margin-top: var(--s2); }
+footer { color: var(--muted); font: var(--small); margin-top: var(--s8); }
+.theme-controls { display: flex; gap: 2px; background: var(--subtle); border: 1px solid var(--line); border-radius: 9px; padding: 3px; margin: 0 0 var(--s4); width: fit-content; }
+.theme-controls legend { font: var(--small); color: var(--muted); }
+.theme-controls label { display: grid; place-items: center; width: 32px; height: 28px; color: var(--muted); border-radius: var(--control); position: relative; }
+.theme-controls input { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%; margin: 0; }
+.theme-controls label:has(:checked) { background: var(--panel); box-shadow: 0 1px 4px #10192320; color: var(--ink); }
+.theme-controls label:hover { color: var(--accent); }
+.icon { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; vertical-align: middle; }
+button, input, select { font: inherit; }
+.graph-background { fill: var(--canvas); }
+.graph-node { fill: var(--panel); stroke: var(--line); }
+.graph-label { fill: var(--ink); font-family: var(--sans); }
+.graph-empty { fill: var(--muted); font-family: var(--sans); }
+.graph-edge { stroke: var(--edge); }
+.graph-arrow { fill: var(--edge); }
+.status-icon { fill: none; stroke: currentColor; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; vertical-align: middle; color: var(--muted); }
+.graph-status-ready { color: var(--ready); }
+.graph-status-in-progress { color: var(--running); }
+.graph-status-blocked { color: var(--blocked); }
+.graph-status-review { color: var(--review); }
+.graph-status-done { color: var(--done); }
 
-@media (prefers-color-scheme: dark) {
-  body { background: #0b1220; color: #e2e8f0; }
-  h2 { border-bottom-color: #1e293b; }
-  th, td { border-bottom-color: #1e293b; }
-  th { color: #94a3b8; }
-  .graph { border-color: #1e293b; }
+#board-refresh-status { color: var(--ink) !important; }
+
+.graph-edge-blocks { stroke: var(--blocked); stroke-dasharray: 5 4; }
+
+body.board-snapshot {
+  background: var(--canvas);
+  color: var(--ink);
+  font: var(--body);
+  margin: var(--s6) auto var(--s8);
+  width: min(1184px, 100%);
+  max-width: 1184px;
+  padding: 0 var(--s4);
+  overflow-wrap: anywhere;
+}
+
+body.board-snapshot .snapshot-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--s4);
+  padding-bottom: var(--s4);
+  border-bottom: 1px solid var(--line);
+}
+
+body.board-snapshot .snapshot-header h1 {
+  font: var(--title);
+  letter-spacing: -0.02em;
+  margin: 0 0 var(--s1);
+}
+
+body.board-snapshot .snapshot-header .generated {
+  margin: 0;
+  color: var(--muted);
+  font: var(--small);
+}
+
+body.board-snapshot .theme-controls {
+  margin: 0;
+  flex: none;
+  align-items: center;
+}
+
+body.board-snapshot .theme-controls legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+body.board-snapshot main {
+  display: grid;
+  gap: var(--s5);
+  margin-top: var(--s5);
+}
+
+body.board-snapshot section {
+  min-width: 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--card);
+  box-shadow: var(--shadow);
+  padding: var(--s4) var(--s5);
+}
+
+body.board-snapshot section > h2 {
+  font: var(--heading);
+  margin: 0 0 var(--s3);
+  padding: 0 0 var(--s2);
+  border-bottom: 1px solid var(--line);
+}
+
+body.board-snapshot section > h3 {
+  font: var(--body);
+  font-weight: 600;
+  color: var(--ink);
+  margin: var(--s4) 0 var(--s2);
+}
+
+body.board-snapshot section > p {
+  margin: 0 0 var(--s3);
+}
+
+body.board-snapshot section > p:last-child {
+  margin-bottom: 0;
+}
+
+body.board-snapshot .table-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  margin-top: var(--s2);
+  background: var(--panel);
+}
+
+body.board-snapshot table {
+  margin-top: 0;
+  width: 100%;
+  border-collapse: collapse;
+}
+
+body.board-snapshot thead th {
+  background: var(--subtle);
+  color: var(--muted);
+  font: var(--small);
+  font-weight: 600;
+  text-align: left;
+  padding: var(--s2) var(--s3);
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+body.board-snapshot tbody td {
+  padding: var(--s2) var(--s3);
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+  max-width: 32rem;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+body.board-snapshot tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+body.board-snapshot ul.reservations,
+body.board-snapshot ul.gates {
+  list-style: none;
+  margin: var(--s1) 0 0;
+  padding: 0;
+}
+
+body.board-snapshot ul.reservations {
+  margin-top: 0;
+}
+
+body.board-snapshot ul.reservations li,
+body.board-snapshot ul.gates li {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+body.board-snapshot ul.gates li {
+  color: var(--muted);
+  font: var(--small);
+}
+
+body.board-snapshot .graph {
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  padding: var(--s3);
+  margin-top: var(--s2);
+  overflow-x: auto;
+}
+
+body.board-snapshot details {
+  margin-top: var(--s3);
+}
+
+body.board-snapshot details summary {
+  color: var(--accent);
+  font: var(--small);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+body.board-snapshot pre {
+  margin: var(--s2) 0 0;
+  padding: var(--s3) var(--s4);
+  background: var(--subtle);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  font: var(--code);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+body.board-snapshot footer {
+  margin-top: var(--s6);
+  padding-top: var(--s3);
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font: var(--small);
+}
+
+@media (max-width: 640px) {
+  body.board-snapshot {
+    margin: var(--s4) auto var(--s6);
+    padding: 0 var(--s3);
+  }
+
+  body.board-snapshot .snapshot-header {
+    gap: var(--s3);
+  }
+
+  body.board-snapshot section {
+    padding: var(--s3) var(--s4);
+  }
+
+  body.board-snapshot td:first-child,
+  body.board-snapshot td:nth-child(2) {
+    white-space: normal;
+  }
+
+  body.board-snapshot td:nth-child(3) {
+    min-width: 0;
+  }
+}
+
+@media print {
+  :root,
+  :root[data-theme="dark"],
+  :root:has(#theme-dark:checked) {
+    color-scheme: light;
+    --canvas: #ffffff;
+    --panel: #ffffff;
+    --subtle: #f3f5f7;
+    --line: #d0d7de;
+    --ink: #1b2128;
+    --muted: #4b5563;
+    --accent: #087545;
+    --focus: #096aca;
+    --ready: #2066c2;
+    --running: #9d5400;
+    --blocked: #c23547;
+    --review: #754bc8;
+    --done: #087545;
+    --edge: #6b7280;
+    --shadow: none;
+  }
+
+  body.board-snapshot {
+    width: 100%;
+    max-width: none;
+    margin: 0;
+    padding: 0;
+    background: #ffffff;
+    color: #1b2128;
+  }
+
+  body.board-snapshot .theme-controls {
+    display: none;
+  }
+
+  body.board-snapshot section {
+    box-shadow: none;
+    border-color: #d0d7de;
+    break-inside: avoid;
+  }
+
+  body.board-snapshot tr,
+  body.board-snapshot pre {
+    break-inside: avoid;
+  }
+
+  .table-scroll,
+  .graph {
+    overflow: visible;
+  }
+
+  body.board-snapshot .graph svg {
+    max-width: 100%;
+    height: auto;
+  }
 }
 </style>
 </head>
-<body>
+<body class="board-snapshot">
+<header class="snapshot-header">
+<div>
 <h1>Rhizome status board</h1>
-<p class="generated">Generated 2026-08-28T18:58:15Z</p>
+<p class="generated">Generated 2026-12-25T10:14:44Z</p>
+</div>
+<fieldset class="theme-controls"><legend>Theme</legend>
+<label title="System"><input type="radio" name="theme" id="theme-system" value="system" aria-label="System" checked><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/></svg></label>
+<label title="Light"><input type="radio" name="theme" id="theme-light" value="light" aria-label="Light"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.6 1.6M20 4l-1.6 1.6M4 20l1.6-1.6m12.8 0L20 20"/></svg></label>
+<label title="Dark"><input type="radio" name="theme" id="theme-dark" value="dark" aria-label="Dark"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10Z"/></svg></label>
+</fieldset>
+</header>
+<main>
 <section>
 <h2>Status counts</h2>
 
 <div class="table-scroll"><table>
 <thead><tr><th>Effective status</th><th>Count</th></tr></thead>
 <tbody>
-<tr><td>blocked</td><td>1</td></tr>
-<tr><td>in_progress</td><td>2</td></tr>
-<tr><td>open</td><td>1</td></tr>
-<tr><td>ready</td><td>2</td></tr>
+<tr><td><svg class="status-icon graph-status-blocked" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m6 18 12-12"/></svg> blocked</td><td>1</td></tr>
+<tr><td><svg class="status-icon graph-status-in-progress" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path fill="currentColor" stroke="none" d="M12 5.5a6.5 6.5 0 0 1 0 13Z"/></svg> in_progress</td><td>2</td></tr>
+<tr><td><svg class="status-icon graph-status-open" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="2 4.28"/></svg> open</td><td>1</td></tr>
+<tr><td><svg class="status-icon graph-status-ready" width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/></svg> ready</td><td>2</td></tr>
 </tbody>
 </table></div>
 
@@ -60,11 +418,12 @@ footer { color: #94a3b8; font-size: 0.8rem; margin-top: 3rem; }
 <div class="table-scroll"><table>
 <thead><tr><th>Attempt</th><th>Issue</th><th>Title</th><th>Kind</th><th>Session label</th><th>Started</th><th>Lease expires</th><th>Reservations</th><th>Gates</th></tr></thead>
 <tbody>
-<tr><td>01M14VS9P79ZWBFK6DZN7D1TXQ</td><td>ISSUE-2</td><td>Add payment provider abstraction</td><td>work</td><td>—</td><td>2026-08-28T18:58:15Z</td><td>2026-08-28T19:13:15Z</td><td><ul class="reservations"><li>directory: internal/payments</li>
+<tr><td>01MAPB48ACHAT1W5C462CWWTCM</td><td>ISSUE-2</td><td>Add payment provider abstraction</td><td>work</td><td>—</td><td>2026-12-25T10:14:44Z</td><td>2026-12-25T10:29:44Z</td><td><ul class="reservations"><li>directory: internal/payments</li>
 </ul></td><td>none apply</td></tr>
-<tr><td>01M14VS9PTBCHBZDRV5PJW72ZM</td><td>ISSUE-6</td><td>Fix rounding error in refunds</td><td>work</td><td>—</td><td>2026-08-28T18:58:15Z</td><td>2026-08-28T19:13:15Z</td><td>—</td><td>none apply</td></tr>
+<tr><td>01MAPB48B2Y403K31R4ENAF5N3</td><td>ISSUE-6</td><td>Fix rounding error in refunds</td><td>work</td><td>—</td><td>2026-12-25T10:14:44Z</td><td>2026-12-25T10:29:44Z</td><td>—</td><td>none apply</td></tr>
 </tbody>
 </table></div>
+
 
 
 
@@ -91,7 +450,7 @@ footer { color: #94a3b8; font-size: 0.8rem; margin-top: 3rem; }
 <section>
 <h2>Planning graph</h2>
 <p>6 nodes, 5 edges, 1 entry points, 1 blocking nodes.</p>
-<div class="graph"><svg viewBox="0 0 612 294" width="612" height="294" role="img" aria-label="Planning graph"><defs><marker id="board-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#64748b"/></marker></defs><rect x="0" y="0" width="612" height="294" fill="#f8fafc"/><line x1="110" y1="147" x2="306" y2="247" stroke="#dc2626" stroke-width="1.5" marker-end="url(#board-arrow)"/><line x1="208" y1="47" x2="110" y2="147" stroke="#64748b" stroke-width="1.5" marker-end="url(#board-arrow)"/><line x1="208" y1="47" x2="306" y2="247" stroke="#64748b" stroke-width="1.5" marker-end="url(#board-arrow)"/><line x1="208" y1="47" x2="306" y2="147" stroke="#64748b" stroke-width="1.5" marker-end="url(#board-arrow)"/><line x1="208" y1="47" x2="502" y2="147" stroke="#64748b" stroke-width="1.5" marker-end="url(#board-arrow)"/><g><rect x="122" y="24" width="172" height="46" rx="6" fill="#e2e8f0" stroke="#33415580" stroke-width="1"/><text x="208" y="43" font-family="sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="middle">ISSUE-1</text><text x="208" y="58" font-family="sans-serif" font-size="10" fill="#1f2937" text-anchor="middle">Payments v2</text></g><g><rect x="318" y="24" width="172" height="46" rx="6" fill="#bfdbfe" stroke="#33415580" stroke-width="1"/><text x="404" y="43" font-family="sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="middle">ISSUE-6</text><text x="404" y="58" font-family="sans-serif" font-size="10" fill="#1f2937" text-anchor="middle">Fix rounding error in…</text></g><g><rect x="24" y="124" width="172" height="46" rx="6" fill="#bfdbfe" stroke="#33415580" stroke-width="1"/><text x="110" y="143" font-family="sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="middle">ISSUE-2</text><text x="110" y="158" font-family="sans-serif" font-size="10" fill="#1f2937" text-anchor="middle">Add payment provider …</text></g><g><rect x="220" y="124" width="172" height="46" rx="6" fill="#fecaca" stroke="#33415580" stroke-width="1"/><text x="306" y="143" font-family="sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="middle">ISSUE-4</text><text x="306" y="158" font-family="sans-serif" font-size="10" fill="#1f2937" text-anchor="middle">Migrate invoices table</text></g><g><rect x="416" y="124" width="172" height="46" rx="6" fill="#ddd6fe" stroke="#33415580" stroke-width="1"/><text x="502" y="143" font-family="sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="middle">ISSUE-5</text><text x="502" y="158" font-family="sans-serif" font-size="10" fill="#1f2937" text-anchor="middle">Update payment API do…</text></g><g><rect x="220" y="224" width="172" height="46" rx="6" fill="#ddd6fe" stroke="#33415580" stroke-width="1"/><text x="306" y="243" font-family="sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="middle">ISSUE-3</text><text x="306" y="258" font-family="sans-serif" font-size="10" fill="#1f2937" text-anchor="middle">Rate-limit webhook re…</text></g></svg></div>
+<div class="graph"><svg viewBox="0 0 612 294" width="612" height="294" role="img" aria-label="Planning graph"><defs><marker id="board-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="graph-arrow"/></marker></defs><rect x="0" y="0" width="612" height="294" class="graph-background"/><line x1="110" y1="147" x2="306" y2="247" class="graph-edge graph-edge-blocks" stroke-width="1.5" marker-end="url(#board-arrow)"/><line x1="208" y1="47" x2="110" y2="147" class="graph-edge " stroke-width="1.5" marker-end="url(#board-arrow)"/><line x1="208" y1="47" x2="306" y2="247" class="graph-edge " stroke-width="1.5" marker-end="url(#board-arrow)"/><line x1="208" y1="47" x2="306" y2="147" class="graph-edge " stroke-width="1.5" marker-end="url(#board-arrow)"/><line x1="208" y1="47" x2="502" y2="147" class="graph-edge " stroke-width="1.5" marker-end="url(#board-arrow)"/><g class="graph-status-open"><rect x="122" y="24" width="172" height="46" rx="6" class="graph-node" stroke-width="1"/><svg x="130" y="29" width="14" height="14" viewBox="0 0 24 24" class="status-icon graph-status-open" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke-dasharray="2 4.28"/></svg><text x="208" y="43" class="graph-label" font-size="12" font-weight="600" text-anchor="middle">ISSUE-1</text><text x="208" y="58" class="graph-label" font-size="10" text-anchor="middle">Payments v2</text></g><g class="graph-status-in-progress"><rect x="318" y="24" width="172" height="46" rx="6" class="graph-node" stroke-width="1"/><svg x="326" y="29" width="14" height="14" viewBox="0 0 24 24" class="status-icon graph-status-in-progress" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path fill="currentColor" stroke="none" d="M12 5.5a6.5 6.5 0 0 1 0 13Z"/></svg><text x="404" y="43" class="graph-label" font-size="12" font-weight="600" text-anchor="middle">ISSUE-6</text><text x="404" y="58" class="graph-label" font-size="10" text-anchor="middle">Fix rounding error in…</text></g><g class="graph-status-in-progress"><rect x="24" y="124" width="172" height="46" rx="6" class="graph-node" stroke-width="1"/><svg x="32" y="129" width="14" height="14" viewBox="0 0 24 24" class="status-icon graph-status-in-progress" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path fill="currentColor" stroke="none" d="M12 5.5a6.5 6.5 0 0 1 0 13Z"/></svg><text x="110" y="143" class="graph-label" font-size="12" font-weight="600" text-anchor="middle">ISSUE-2</text><text x="110" y="158" class="graph-label" font-size="10" text-anchor="middle">Add payment provider …</text></g><g class="graph-status-blocked"><rect x="220" y="124" width="172" height="46" rx="6" class="graph-node" stroke-width="1"/><svg x="228" y="129" width="14" height="14" viewBox="0 0 24 24" class="status-icon graph-status-blocked" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m6 18 12-12"/></svg><text x="306" y="143" class="graph-label" font-size="12" font-weight="600" text-anchor="middle">ISSUE-4</text><text x="306" y="158" class="graph-label" font-size="10" text-anchor="middle">Migrate invoices table</text></g><g class="graph-status-ready"><rect x="416" y="124" width="172" height="46" rx="6" class="graph-node" stroke-width="1"/><svg x="424" y="129" width="14" height="14" viewBox="0 0 24 24" class="status-icon graph-status-ready" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/></svg><text x="502" y="143" class="graph-label" font-size="12" font-weight="600" text-anchor="middle">ISSUE-5</text><text x="502" y="158" class="graph-label" font-size="10" text-anchor="middle">Update payment API do…</text></g><g class="graph-status-ready"><rect x="220" y="224" width="172" height="46" rx="6" class="graph-node" stroke-width="1"/><svg x="228" y="229" width="14" height="14" viewBox="0 0 24 24" class="status-icon graph-status-ready" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/></svg><text x="306" y="243" class="graph-label" font-size="12" font-weight="600" text-anchor="middle">ISSUE-3</text><text x="306" y="258" class="graph-label" font-size="10" text-anchor="middle">Rate-limit webhook re…</text></g></svg></div>
 <details>
 <summary>Mermaid source (copy into any Mermaid renderer)</summary>
 <pre>```mermaid
@@ -111,6 +470,7 @@ graph TD
 </pre>
 </details>
 </section>
+</main>
 <footer>Generated locally by <code>rhizome-mcp board --output</code>. No network access is required to view this file.</footer>
 </body>
 </html>

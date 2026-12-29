@@ -1,7 +1,12 @@
 import * as vscode from 'vscode';
 import { activateRhizome, getOutputChannel } from './activation';
 import { registerInitCommand } from './initCommand';
-import { disposeBoardProcess, registerShowBoardCommand } from './boardCommand';
+import {
+  disposeBoardProcess,
+  registerShowBoardCommand,
+  registerStopBoardCommand,
+} from './boardCommand';
+import { registerBoardStatusBar } from './boardStatusBar';
 import { registerRhizomeMcpServerProvider, type RhizomeMcpServerProvider } from './mcpServerProvider';
 
 // Module-level reference to the registered MCP server definition provider
@@ -13,13 +18,20 @@ import { registerRhizomeMcpServerProvider, type RhizomeMcpServerProvider } from 
 let mcpServerProvider: RhizomeMcpServerProvider | undefined;
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
+  const boardStatusBar = registerBoardStatusBar();
+
   // Registered unconditionally (independent of whether binary resolution
   // below succeeds) so the commands always exist in the Command Palette;
   // each command re-checks `getLastResolution()` itself at invocation time
   // and shows the standard failure UX if there's still no binary.
   context.subscriptions.push(
-    registerInitCommand(() => mcpServerProvider),
+    registerInitCommand(
+      () => mcpServerProvider,
+      () => boardStatusBar.refresh(),
+    ),
     registerShowBoardCommand(),
+    registerStopBoardCommand(),
+    boardStatusBar,
   );
 
   try {

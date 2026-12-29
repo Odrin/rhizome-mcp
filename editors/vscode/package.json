@@ -47,6 +47,10 @@
       {
         "command": "rhizome-mcp.showBoard",
         "title": "Rhizome: Open Status Board"
+      },
+      {
+        "command": "rhizome-mcp.stopBoard",
+        "title": "Rhizome: Stop Status Board"
       }
     ],
     "mcpServerDefinitionProviders": [
@@ -62,6 +66,17 @@
           "type": "string",
           "default": "",
           "description": "Absolute path to the rhizome-mcp binary. Leave empty to use the binary bundled with this extension or fall back to PATH."
+        },
+        "rhizome.board.openLocation": {
+          "type": "string",
+          "enum": ["external", "beside", "active"],
+          "default": "external",
+          "description": "Where to open the Rhizome status board when running 'Rhizome: Open Status Board'.",
+          "enumDescriptions": [
+            "Open the status board in the default external browser.",
+            "Open the status board in VS Code's built-in Simple Browser beside the active editor.",
+            "Open the status board in VS Code's built-in Simple Browser in the active editor group."
+          ]
         }
       }
     }

@@ -1,0 +1,61 @@
+/* Rhizome Board · semantic tokens, system theme by default */
+:root {
+  color-scheme: light dark;
+
+  --canvas: #f7f8fa;
+  --panel: #ffffff;
+  --subtle: #f3f5f7;
+  --line: #e1e5e9;
+  --ink: #1b2128;
+  --muted: #606b78;
+  --accent: #087545;
+  --focus: #096aca;
+  --open: var(--muted);
+  --ready: #2066c2;
+  --running: #9d5400;
+  --blocked: #c23547;
+  --review: #754bc8;
+  --done: var(--accent);
+  --cancelled: var(--muted);
+  --edge: #8895a2;
+
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  --small: 400 12px/18px var(--sans);
+  --body: 400 14px/21px var(--sans);
+  --heading: 600 16px/22px var(--sans);
+  --title: 650 28px/36px var(--sans);
+  --code: 500 12px/18px var(--mono);
+
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 20px;
+  --s6: 24px;
+  --s8: 32px;
+  --control: 7px;
+  --card: 12px;
+  --shadow: 0 1px 2px #14263408;
+}
+:root[data-theme="light"], :root:has(#theme-light:checked) { color-scheme: light; }
+:root[data-theme="dark"], :root:has(#theme-dark:checked) { color-scheme: dark; }
+
+@supports (color: light-dark(white, black)) {
+  :root {
+    --canvas: light-dark(#f7f8fa, #101214);
+    --panel: light-dark(#ffffff, #181b1e);
+    --subtle: light-dark(#f3f5f7, #22262b);
+    --line: light-dark(#e1e5e9, #30353a);
+    --ink: light-dark(#1b2128, #f1f3f5);
+    --muted: light-dark(#606b78, #a6b0bb);
+    --accent: light-dark(#087545, #60d39c);
+    --focus: light-dark(#096aca, #83bcff);
+    --ready: light-dark(#2066c2, #80b7ff);
+    --running: light-dark(#9d5400, #ffba58);
+    --blocked: light-dark(#c23547, #ff8894);
+    --review: light-dark(#754bc8, #ba9aff);
+    --edge: light-dark(#8895a2, #85919d);
+    --shadow: 0 1px 2px light-dark(#14263408, #0002);
+  }
+}

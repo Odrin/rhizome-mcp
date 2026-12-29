@@ -252,7 +252,7 @@ rhizome-mcp doctor --full
   <img src="site/assets/demo/board.png" alt="rhizome-mcp board on a seeded project: status counts, two live leased attempts, an active directory reservation, and blocked issues with reasons" width="820">
 </p>
 
-The status board reports live lease counts, blocked issues and their reasons, open review requests, and the project-wide planning graph. The planning graph excludes finished work (done, cancelled) from the node budget, so the entry-point count always reflects claimable work. When the graph is truncated due to the 100-node budget, the board marks it as truncated and reports the retained node count in both table and JSON formats.
+The status board reports live lease counts, blocked issues and their reasons, open review requests, and the project-wide planning graph. `board --serve` serves a loopback-only, read-only Vue interface hydrated from one validated inline snapshot with live JSON/SSE updates, system/light/dark themes, and a no-JS Go HTML fallback; `board --output` writes a self-contained offline HTML snapshot with CSS-only theme controls and print styles. A clean checkout still builds the single Go binary without Node; frontend build and Playground instructions live in [CONTRIBUTING.md](CONTRIBUTING.md#board-ui-and-playground). The planning graph excludes finished work (done, cancelled) from the node budget, so the entry-point count always reflects claimable work. When the graph is truncated due to the 100-node budget, the board marks it as truncated and reports the retained node count in both table and JSON formats.
 
 ### Optional: local HTTP transport
 
