@@ -259,8 +259,20 @@ func (c *CLI) runBoard(ctx context.Context, args []string) error {
 	output := fs.String("output", "", "write a fully self-contained HTML status board to this path")
 	serve := fs.Bool("serve", false, "serve the board over loopback HTTP")
 	httpAddress := fs.String("http-address", "127.0.0.1:0", "loopback HTTP address for served board mode")
-	epicFlag := fs.String("epic", "", "scope export to an unarchived epic and its descendants")
-	rootFlag := fs.String("root", "", "scope export to a graph fragment rooted at this issue")
+	// Only omitted selectors may default to a full export.
+	var epicID, rootID string
+	scopeID := func(dst *string) func(string) error {
+		return func(raw string) error {
+			id, err := domain.ParseIssueIdentifier(strings.TrimSpace(raw))
+			if err != nil {
+				return err
+			}
+			*dst = id.Value
+			return nil
+		}
+	}
+	fs.Func("epic", "scope export to an unarchived epic and its descendants", scopeID(&epicID))
+	fs.Func("root", "scope export to a graph fragment rooted at this issue", scopeID(&rootID))
 	depth := newOptionalIntValue()
 	maxNodes := newOptionalIntValue()
 	fs.Var(depth, "depth", "graph traversal depth (requires --root)")
@@ -276,8 +288,6 @@ func (c *CLI) runBoard(ctx context.Context, args []string) error {
 	if *format != "table" && *format != "json" {
 		return NewUsageError(fmt.Sprintf("unsupported format %q", *format))
 	}
-	epicID := strings.TrimSpace(*epicFlag)
-	rootID := strings.TrimSpace(*rootFlag)
 	hasScope := epicID != "" || rootID != ""
 	if *serve && *output != "" {
 		return NewUsageError("--serve and --output are mutually exclusive")
@@ -291,8 +301,8 @@ func (c *CLI) runBoard(ctx context.Context, args []string) error {
 	if (depth.set || maxNodes.set) && rootID == "" {
 		return NewUsageError("--depth and --max-nodes require --root")
 	}
-	if depth.set && *depth.value < 0 {
-		return NewUsageError("--depth must be zero or greater")
+	if depth.set && (*depth.value < 0 || *depth.value > domain.MaxGraphDepth) {
+		return NewUsageError(fmt.Sprintf("--depth must be between 0 and %d", domain.MaxGraphDepth))
 	}
 	if maxNodes.set && (*maxNodes.value < 1 || *maxNodes.value > 500) {
 		return NewUsageError("--max-nodes must be between 1 and 500")
@@ -727,6 +737,10 @@ func (c *CLI) buildScopedBoardSnapshot(ctx context.Context, base domain.BoardRes
 		IncludeTerminal:  true,
 	})
 	if err != nil {
+		var domainErr *domain.Error
+		if errors.As(err, &domainErr) && domainErr.Code == domain.CodeIssueNotFound {
+			return domain.BoardResult{}, boardExportScope{}, wrapUsageError(err)
+		}
 		var valErr scopedGraphValidationError
 		if errors.As(err, &valErr) {
 			switch valErr.kind {

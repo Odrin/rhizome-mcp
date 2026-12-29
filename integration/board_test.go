@@ -2418,8 +2418,29 @@ func TestIntegrationBoardScopedExport(t *testing.T) {
 		t.Fatalf("default unscoped HTML unexpectedly contained scope notice")
 	}
 
-	// 5. Invalid flag combinations and non-epic/unknown/archived targets fail clearly.
+	// 5. Both ends of the supported graph depth range are inclusive.
+	for _, depth := range []string{"0", "5"} {
+		runIntegrationCommand(t, env, "--data-root", env.dataRoot, "board", "--root", epic.DisplayID, "--depth", depth, "--preview")
+	}
+
+	// 6. An explicit blank scope must never fall back to exporting the whole board.
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "existing.html")
+	missing := filepath.Join(dir, "missing.html")
+	const original = "previous export"
+	if err := os.WriteFile(existing, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, badArgs := range [][]string{
+		{"board", "--epic", "", "--output", existing},
+		{"board", "--root", " \t ", "--output", existing},
+		{"board", "--epic=  ", "--output", missing},
+		{"board", "--root=", "--output", missing},
+		{"board", "--root", "invalid-id", "--output", existing},
+		{"board", "--root", "ISSUE-99999", "--output", missing},
+		{"board", "--root", epic.DisplayID, "--depth", "6", "--preview"},
+		{"board", "--root", epic.DisplayID, "--depth", "-1", "--preview"},
+		{"board", "--epic", "ISSUE-99999", "--preview"},
 		{"board", "--epic", epic.DisplayID, "--root", child.DisplayID},
 		{"board", "--serve", "--epic", epic.DisplayID},
 		{"board", "--depth", "1"},
@@ -2428,10 +2449,19 @@ func TestIntegrationBoardScopedExport(t *testing.T) {
 		{"board", "--epic", child.DisplayID},
 		{"board", "--epic", archivedEpic.DisplayID},
 		{"board", "--root", archivedTask.DisplayID},
-		{"board", "--root", "ISSUE-99999"},
 	} {
 		args := append([]string{"--data-root", env.dataRoot}, badArgs...)
-		runIntegrationCommandExpectingFailure(t, env.repository, args...)
+		stdout, stderr, err := runIntegrationCommandExpectingFailure(t, env.repository, args...)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 || stdout != "" || stderr == "" {
+			t.Errorf("%q: want usage error (exit 2) and stderr only, got %v, stdout=%q stderr=%q", badArgs, err, stdout, stderr)
+		}
+	}
+	if data, err := os.ReadFile(existing); err != nil || string(data) != original {
+		t.Fatalf("invalid export changed existing file: %v", err)
+	}
+	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no output file after invalid export, stat error: %v", err)
 	}
 }
 
