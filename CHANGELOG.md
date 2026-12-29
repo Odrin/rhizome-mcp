@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-29
+
+### Added
+
+- **Find work an agent can claim** — The [live board](https://odrin.github.io/rhizome-mcp/board/) separates available work and reviews from status counts. See which blockers hold up the most issues, inspect unmet gates, and check whether a review still targets the current version.
+
+- **Follow active agents** — Group attempts by session, look up reserved paths, and spot expiring leases. Checkpoint counts and timestamps show progress without exposing note bodies.
+
+- **Hand off a task from the board** — Preview and copy English prompts for implementation, review, resuming an attempt, analyzing blockers or gates, and coordinating an epic. Review prompts identify the exact request, version, and event position. Copying a prompt leaves the tracker unchanged.
+
+- **Explore dependencies interactively** — Scope the graph to an epic or a root issue, inspect a node, and share a link to the selection. Drag a node or Shift-drag a subtree. The browser remembers layouts per project and scope without changing dependencies.
+
+- **Catch up on project changes** — Browse the Changes feed, filter the paginated Issues list including completed and cancelled work, or search archived items. Save searches, filters, and graph views locally in the browser.
+
+- **Share a scoped offline snapshot** — Run `rhizome-mcp board --epic ISSUE-1 --preview` to check included issues, truncation, and counts of links crossing the boundary. Replace `--preview` with `--output epic.html` to export, or use `--root` with `--depth` and `--max-nodes` for a graph neighborhood. Invalid selectors and depths outside `0..5` exit with code `2` before writing the file.
+
+- **Read board data through new JSON endpoints** — Use `/api/issue-list`, `/api/graph`, and `/api/changes` for filtered issues, scoped graphs, and recent changes. Issue activity and reservation history now paginate independently.
+
+### Changed
+
+- **The live board has a new interface** — Run `rhizome-mcp board --serve` and open the printed URL for a responsive, read-only board with live updates, a command palette (`Ctrl+K` or `Cmd+K`), and light and dark themes that follow the system by default. The Vue interface ships inside the binary. No Node.js installation is required.
+
+- **VS Code reuses one board server per workspace folder** — Open the board from the status bar, choose an external browser or an editor group with `rhizome.board.openLocation`, and stop the server with `Rhizome: Stop Status Board`. Remote workspaces use VS Code's forwarded URL.
+
+### Fixed
+
+- **MCP shutdown reports cancellation accurately** — When cancellation closes a session, the server waits for teardown and preserves close errors without reporting a second transport error caused by shutdown.
+
+### Internal
+
+- **Board development and verification** — A Vite playground, browser tests, accessibility checks, and a reproducible bundle check cover the embedded UI. Go command and connection setup code moved into internal packages.
+
+- **Release publishing** — The npm workflow allows more time for staged versions to become visible and handles version conflicts on reruns.
+
 ## [1.9.0] - 2026-12-22
 
 ### Added
