@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="420" viewBox="0 0 1000 420" role="img" aria-labelledby="title desc">
+  <title id="title">What broke? Rhizome MCP, v1.0 to v1.10</title>
+  <desc id="desc">Two agents compete to claim a task in SQLite. One succeeds and the other is turned away.</desc>
+  <defs>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1.1" fill="#587290" opacity=".34"/>
+    </pattern>
+    <linearGradient id="field" x2="1" y2=".6">
+      <stop stop-color="#0a1526"/>
+      <stop offset="1" stop-color="#11283a"/>
+    </linearGradient>
+    <linearGradient id="shade">
+      <stop stop-color="#26495d"/>
+      <stop offset="1" stop-color="#18334b"/>
+    </linearGradient>
+    <g id="terminal" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="-52" y="-38" width="104" height="76" rx="11" fill="#122638"/>
+      <path d="M-51-17H51" opacity=".6"/>
+      <circle cx="-39" cy="-27" r="1" />
+      <circle cx="-29" cy="-27" r="1" />
+      <circle cx="-19" cy="-27" r="1" />
+      <path d="M-23-2L-9 10-23 22 M0 22H22" fill="none" stroke-width="5"/>
+    </g>
+  </defs>
+  <path fill="url(#field)" d="M0 0H1000V420H0Z"/>
+  <path fill="url(#grid)" d="M0 0H1000V420H0Z"/>
+  <g font-family="Arial, Helvetica, sans-serif" font-weight="900" font-size="110" letter-spacing="-5" fill="#f2f7fd">
+    <text x="53" y="164">WHAT</text>
+    <text x="53" y="266">BROKE<tspan fill="#63ebbd">?</tspan></text>
+  </g>
+  <text x="61" y="337" font-family="Menlo, monospace" font-size="23" fill="#b5cbe1"><tspan font-weight="bold" fill="#eff5ff">Rhizome MCP</tspan> · v1.0 → v1.10</text>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="4">
+    <path d="M620 110H723Q740 110 744 126L754 158Q758 174 774 174H800" stroke="#63ebbd"/>
+    <path d="M788 164L800 174 788 184" stroke="#63ebbd"/>
+    <path d="M620 290H723Q740 290 744 274L754 242Q758 226 774 226H800" stroke="#ff917f" stroke-dasharray="8 9"/>
+    <circle cx="690" cy="110" r="19" fill="#102d34" stroke="#63ebbd" stroke-width="3"/>
+    <path d="M681 110L688 117 700 103" stroke="#63ebbd"/>
+    <circle cx="690" cy="290" r="19" fill="#352835" stroke="#ff917f" stroke-width="3"/>
+    <path d="M683 283L697 297M683 297L697 283" stroke="#ff917f"/>
+  </g>
+  <use href="#terminal" x="568" y="110" color="#63ebbd"/>
+  <use href="#terminal" x="568" y="290" color="#ff917f"/>
+  <g transform="translate(873 195)" stroke="#c6e3fa" stroke-width="3.2">
+    <path d="M-61-48V54A61 21 0 0 0 61 54V-48Z" fill="url(#shade)"/>
+    <path d="M-61-14A61 21 0 0 0 61-14M-61 20A61 21 0 0 0 61 20" fill="none"/>
+    <ellipse cy="-48" rx="61" ry="21" fill="#315978"/>
+  </g>
+  <g font-family="Menlo, monospace" text-anchor="middle" font-size="20" font-weight="bold">
+    <text x="568" y="180" fill="#96f4d4">Agent A</text>
+    <text x="568" y="360" fill="#ffb5a4">Agent B</text>
+    <text x="873" y="308" fill="#d2e7f9">SQLite</text>
+  </g>
+</svg>
